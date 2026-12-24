@@ -132,9 +132,20 @@ export interface ResponseThinkingText {
   content: string;
 }
 
+/** A failed turn. `error` is one line as the backend words it; the optional
+ *  fields describe a failed model request so the UI can word it in the user's
+ *  language (they are absent for other errors). */
 export interface ResponseError {
   conversation_id: string;
   error: string;
+  /** "http" | "network" | "timeout" | "interrupted" | "other" */
+  kind?: string;
+  /** HTTP status of a non-2xx model reply. */
+  status?: number;
+  /** The model endpoint's own wording. Never contains the API key. */
+  detail?: string;
+  /** Why a rejected gateway key could not be swapped for a fresh one. */
+  renew_error?: string;
 }
 
 export interface WorkspaceState {

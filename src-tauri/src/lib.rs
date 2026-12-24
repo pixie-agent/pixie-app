@@ -1,4 +1,5 @@
 mod engine;
+mod pixie_gateway;
 mod search;
 mod summarizer;
 
@@ -143,11 +144,36 @@ pub struct ResponseUsage {
     pub stop_reason: Option<String>,
 }
 
-/// Live thinking-budget token estimate.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A failed turn, reported to the UI. `error` is one line as the backend words
+/// it; `kind` / `status` / `detail` describe a failed model request
+/// (`engine::builtin::ApiFailure`) so the UI can word it in the user's language.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResponseError {
     pub conversation_id: String,
     pub error: String,
+    /// "http" | "network" | "timeout" | "interrupted" | "other". Absent for
+    /// errors that are not a failed model request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// HTTP status of a non-2xx model reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// The model endpoint's own wording. Never contains the API key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Why a rejected gateway key could not be swapped for a fresh one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renew_error: Option<String>,
+}
+
+impl ResponseError {
+    fn new(conversation_id: &str, error: impl Into<String>) -> Self {
+        Self {
+            conversation_id: conversation_id.to_string(),
+            error: error.into(),
+            ..Self::default()
+        }
+    }
 }
 
 /// A chunk of the model's private reasoning (extended thinking) text.
@@ -339,11 +365,23 @@ fn emit_agent_events(app: &AppHandle, conversation_id: &str, events: &[Normalize
         }
 
         if let NormalizedEvent::Error { message } = evt {
+            let _ = app.emit("agent-error", ResponseError::new(conversation_id, message));
+        }
+
+        if let NormalizedEvent::ApiError {
+            failure,
+            renew_error,
+        } = evt
+        {
             let _ = app.emit(
                 "agent-error",
                 ResponseError {
                     conversation_id: conversation_id.to_string(),
-                    error: message.clone(),
+                    error: failure.summary(),
+                    kind: Some(failure.kind.label().to_string()),
+                    status: failure.status,
+                    detail: failure.detail.clone(),
+                    renew_error: renew_error.clone(),
                 },
             );
         }
@@ -394,27 +432,38 @@ async fn send_message(
 
     // --- Builtin engine path ---
     if engine_id == "builtin" {
+        // One snapshot for key + base URL + model: the user's own configuration
+        // when any of it is set, else the gateway key claimed on first launch.
+        let mut config = engine::builtin::resolve_config();
+        if config.api_key.is_empty() && config.source == engine::builtin::ModelSource::Missing {
+            // Not claimed yet (first launch while offline). The UI normally
+            // does this before sending; a failed attempt cools down, so this
+            // second chance stays cheap.
+            pixie_gateway::ensure_key(&app, false).await;
+            config = engine::builtin::resolve_config();
+        }
+        if config.api_key.is_empty() {
+            return Err(config.not_configured_error());
+        }
+
         let builtin_sessions = state.builtin_sessions.clone();
         let mut sessions = builtin_sessions.lock().await;
 
         let needs_create = !sessions.contains_key(&conversation_id);
         if needs_create {
-            let api_key = engine::builtin::get_api_key();
-            if api_key.is_empty() {
-                return Err("No ANTHROPIC_API_KEY configured for builtin engine".to_string());
-            }
-            let base_url = engine::builtin::get_base_url();
             let cwd = workspace.clone().unwrap_or_else(|| {
                 get_data_dir(&app)
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|_| ".".to_string())
             });
-            let session =
-                BuiltinSession::new(model.as_deref(), None, &cwd, &api_key, base_url.as_deref());
+            let session = BuiltinSession::new(model.as_deref(), None, &cwd, &config);
             sessions.insert(conversation_id.clone(), session);
         }
 
         let session = sessions.get_mut(&conversation_id).unwrap();
+        // Apply what is in effect now — a custom ↔ automatic switch, a renewed
+        // gateway key, a changed per-conversation model — to this conversation.
+        session.refresh_config(model.as_deref());
         let app_h = app.clone();
         let conv_c = conversation_id.clone();
         let result = session
@@ -452,10 +501,7 @@ async fn send_message(
                 log::error!("[send_message] builtin error: {}", e);
                 let _ = app.emit(
                     "agent-error",
-                    ResponseError {
-                        conversation_id: conversation_id.clone(),
-                        error: e.to_string(),
-                    },
+                    ResponseError::new(&conversation_id, e.to_string()),
                 );
                 return Err(e.to_string());
             }
@@ -1303,9 +1349,17 @@ async fn run_builtin_task_headless(
 ) {
     use tauri_plugin_notification::NotificationExt;
 
-    let api_key = engine::builtin::get_api_key();
-    if api_key.is_empty() {
-        let error = "No ANTHROPIC_API_KEY configured for builtin engine".to_string();
+    // Same resolution as interactive chat: the user's own configuration, else
+    // the gateway key.
+    let mut config = engine::builtin::resolve_config();
+    if config.api_key.is_empty() && config.source == engine::builtin::ModelSource::Missing {
+        // A task can fire before the UI ever claimed a key (or while it was
+        // offline). Non-forced: a recent failure is still cooling down.
+        pixie_gateway::ensure_key(&app, false).await;
+        config = engine::builtin::resolve_config();
+    }
+    if config.api_key.is_empty() {
+        let error = config.not_configured_error();
         let _ = app
             .notification()
             .builder()
@@ -1333,9 +1387,7 @@ async fn run_builtin_task_headless(
         return;
     }
 
-    let base_url = engine::builtin::get_base_url();
-    let mut session =
-        BuiltinSession::new(None, None, &task.workspace, &api_key, base_url.as_deref());
+    let mut session = BuiltinSession::new(None, None, &task.workspace, &config);
     let result = session.run_turn(&task.prompt, &[], |_event| {}).await;
     let finished = Utc::now();
 
@@ -1376,7 +1428,14 @@ async fn run_builtin_task_headless(
                 .notification()
                 .builder()
                 .title(&title)
-                .body("Error: builtin engine returned an error event")
+                .body(
+                    session
+                        .last_error()
+                        .map(|e| format!("Error: {e}"))
+                        .unwrap_or_else(|| {
+                            "Error: builtin engine returned an error event".to_string()
+                        }),
+                )
                 .show();
             record_task_run(
                 &app,
@@ -1716,6 +1775,14 @@ pub fn run() {
                 }
             }
 
+            // --- Model gateway ---
+            // Load the gateway key claimed on an earlier launch (no network);
+            // the first launch claims one from the UI once it is up.
+            if let Ok(dir) = get_data_dir(app.handle()) {
+                pixie_gateway::preload_from_dir(&dir);
+            }
+            pixie_gateway::register(app.handle().clone());
+
             // --- Scheduled tasks background loop ---
             // Tick every 60s and fire any enabled task whose next_run is due.
             let scheduler_handle = app.handle().clone();
@@ -1757,6 +1824,11 @@ pub fn run() {
             check_engines_available,
             probe_engine,
             list_models,
+            pixie_gateway::pixie_gateway_ensure,
+            pixie_gateway::pixie_gateway_reissue,
+            pixie_gateway::pixie_gateway_status,
+            pixie_gateway::pixie_gateway_quota,
+            pixie_gateway::pixie_gateway_copy_key,
             update_conversation_model,
             list_scheduled_tasks,
             create_scheduled_task,

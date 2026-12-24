@@ -1,8 +1,9 @@
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect, useCallback, useSyncExternalStore } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import type { AgentEngineId, EngineModelConfigs, ModelEntry } from "../types";
 import { ENGINE_MODEL_ENV_KEY } from "../types";
 import { getExtension, IMAGE_EXTENSIONS } from "../preview";
+import { gatewayStatus, subscribeGateway } from "../lib/gateway";
 
 interface InputBarProps {
   onSend: (message: string, images?: string[]) => void;
@@ -347,11 +348,15 @@ export default function InputBar({
   }, []);
 
   // Keep a model list for the active engine so the default model label can be
-  // shown even when the dropdown is closed.
+  // shown even when the dropdown is closed. That label says where the model
+  // comes from ("model gateway: standard", "not configured", …), so it is read
+  // again whenever that changes — e.g. when the key claimed at startup arrives.
+  const gateway = useSyncExternalStore(subscribeGateway, gatewayStatus, gatewayStatus);
+  const modelOrigin = gateway ? `${gateway.activeSource}:${gateway.model ?? ""}` : "";
   useEffect(() => {
     if (!engine) return;
     fetchModelsForEngine(engine);
-  }, [engine, fetchModelsForEngine]);
+  }, [engine, fetchModelsForEngine, modelOrigin]);
 
   useEffect(() => {
     if (modelDropdownOpen && engine) {

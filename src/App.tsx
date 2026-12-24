@@ -1,11 +1,13 @@
-import { useState, useEffect, useCallback, useRef, lazy, Suspense } from "react";
+import { useState, useEffect, useCallback, useRef, lazy, Suspense, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-shell";
+import { useTranslation } from "react-i18next";
 import { useIsMobile } from "./hooks/useIsMobile";
 import Sidebar from "./components/Sidebar";
 import InputBar from "./components/InputBar";
 import { useChat } from "./hooks/useChat";
 import EngineBadge from "./components/EngineBadge";
+import { gatewayClaiming, gatewayStatus, subscribeGateway } from "./lib/gateway";
 
 // Lazy-load heavy panels that aren't needed on initial render or during
 // workspace/conversation switches.  React renders the fallback (loading
@@ -67,10 +69,12 @@ function SplashScreen() {
 /// Builtin engine setup information shown on the setup screen.
 const ENGINE_SETUP_INFO: Record<
   AgentEngineId,
-  { loginHint?: string; docs: string }
+  /** `loginHint` is an i18n key, shown while the engine is not ready. */
+  { loginHint: string; docs: string }
 > = {
   builtin: {
-    loginHint: "在设置页面配置 ANTHROPIC_API_KEY 即可使用",
+    // The model key is claimed automatically; a model of the user's own is optional.
+    loginHint: "setup.loginHint",
     docs: "https://docs.anthropic.com/en/api",
   },
 };
@@ -80,19 +84,43 @@ function EngineCard({
   label,
   status,
   onProbe,
+  onClaimKey,
 }: {
   engineId: AgentEngineId;
   label: string;
   status: EngineStatus | undefined;
   onProbe: (id: AgentEngineId) => void;
+  /** Claim the model gateway key now, outside the cool-down. */
+  onClaimKey: () => void;
 }) {
+  const { t } = useTranslation();
   const isBuiltin = engineId === "builtin";
   const info = ENGINE_SETUP_INFO[engineId];
+  // The builtin engine has no login of its own: its "account" is the gateway
+  // key, which the app claims for this device by itself.
+  const claiming = useSyncExternalStore(subscribeGateway, gatewayClaiming);
+  const gateway = useSyncExternalStore(subscribeGateway, gatewayStatus, gatewayStatus);
   const installed = isBuiltin || !!status?.available;
   const authState: AuthState = status?.auth_state ?? "unknown";
   const ready = installed && authState === "ready";
   const notReady = installed && !ready;
   const probing = installed && authState === "unknown" && (!isBuiltin || !!status?.available);
+
+  const badge = !installed
+    ? {
+        text: t("setup.notInstalled"),
+        className: "text-[var(--text-secondary)] bg-[var(--bg-tertiary)]",
+      }
+    : ready
+      ? { text: t("setup.ready"), className: "text-emerald-400 bg-emerald-500/10" }
+      : {
+          text: claiming
+            ? t("setup.configuring")
+            : probing
+              ? t("setup.checking")
+              : t("setup.notReady"),
+          className: "text-amber-400 bg-amber-500/10",
+        };
 
   return (
     <div className="border border-[var(--border-color)] rounded-xl p-4 bg-[var(--bg-primary)]">
@@ -103,52 +131,64 @@ function EngineCard({
             <span className="text-[10px] text-[var(--text-secondary)] shrink-0">v{status.version}</span>
           )}
         </div>
-        {installed ? (
-          <span
-            className={`text-xs font-medium px-2 py-0.5 rounded-full shrink-0 ${
-              ready
-                ? "text-emerald-400 bg-emerald-500/10"
-                : "text-amber-400 bg-amber-500/10"
-            }`}
-          >
-            {isBuiltin ? "内置" : ready ? "就绪" : probing ? "检测中…" : "未就绪"}
-          </span>
-        ) : (
-          <span className="text-xs font-medium px-2 py-0.5 rounded-full text-[var(--text-secondary)] bg-[var(--bg-tertiary)] shrink-0">
-            未安装
-          </span>
-        )}
+        <span
+          className={`text-xs font-medium px-2 py-0.5 rounded-full shrink-0 ${badge.className}`}
+        >
+          {badge.text}
+        </span>
       </div>
 
-      {isBuiltin && notReady && !probing && (
+      {/* Zero-config model: the key is being claimed for this device right now. */}
+      {isBuiltin && claiming && (
         <div className="space-y-2">
-          <p className="text-xs text-amber-400">
-            请在设置页面 → 引擎配置 → Builtin 中配置 ANTHROPIC_API_KEY。
-          </p>
-          <p className="text-[11px] text-[var(--text-secondary)]">
-            内置引擎直接调用 Anthropic Messages API，无需安装 CLI，只需配置 API Key。
-          </p>
-          <button
-            onClick={() => onProbe(engineId)}
-            className="px-3 py-1.5 rounded-lg bg-[var(--bg-tertiary)] text-[var(--text-primary)] text-xs font-medium transition-colors hover:opacity-80"
-          >
-            重新检测
-          </button>
+          <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
+            <div className="w-3.5 h-3.5 border-2 border-[var(--accent)] border-t-transparent rounded-full animate-spin" />
+            {t("setup.claiming")}
+          </div>
+          <p className="text-[11px] text-[var(--text-secondary)]">{t("setup.claimingHint")}</p>
+        </div>
+      )}
+
+      {isBuiltin && notReady && !probing && !claiming && (
+        <div className="space-y-2">
+          {gateway?.activeSource === "custom" ? (
+            // The user's own model is in use but has no key: claiming one would not help.
+            <p className="text-xs text-amber-400">{t("modelError.customMissingKey")}</p>
+          ) : gateway?.error ? (
+            <p className="text-xs text-amber-400" role="status">
+              {t("setup.claimFailed", { reason: gateway.error })}
+            </p>
+          ) : (
+            <p className="text-xs text-amber-400">{t("setup.noKey")}</p>
+          )}
+          <p className="text-[11px] text-[var(--text-secondary)]">{t(info.loginHint)}</p>
+          <div className="flex flex-wrap gap-2">
+            {gateway?.activeSource !== "custom" && (
+              <button
+                onClick={onClaimKey}
+                className="px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium transition-colors"
+              >
+                {gateway?.error ? t("setup.retry") : t("setup.getKey")}
+              </button>
+            )}
+            <button
+              onClick={() => onProbe(engineId)}
+              className="px-3 py-1.5 rounded-lg bg-[var(--bg-tertiary)] text-[var(--text-primary)] text-xs font-medium transition-colors hover:opacity-80"
+            >
+              {t("setup.recheck")}
+            </button>
+          </div>
         </div>
       )}
 
       {probing && (
         <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
           <div className="w-3.5 h-3.5 border-2 border-[var(--accent)] border-t-transparent rounded-full animate-spin" />
-          正在发送 ping 检测就绪状态…
+          {t("setup.probing")}
         </div>
       )}
 
-      {ready && <p className="text-xs text-emerald-400">已就绪，可以使用。</p>}
-
-      {isBuiltin && notReady && !probing && info.loginHint && (
-        <p className="text-[11px] text-[var(--text-secondary)]">{info.loginHint}</p>
-      )}
+      {ready && <p className="text-xs text-emerald-400">{t("setup.readyBody")}</p>}
 
       {installed && ready && (
         <div className="flex justify-end mt-1">
@@ -156,7 +196,7 @@ function EngineCard({
             onClick={() => onProbe(engineId)}
             className="text-xs px-3 py-1.5 rounded-lg bg-[var(--bg-tertiary)] text-[var(--text-primary)] font-medium transition-colors hover:opacity-80"
           >
-            重新检测
+            {t("setup.recheck")}
           </button>
         </div>
       )}
@@ -167,12 +207,15 @@ function EngineCard({
 function EngineSetup({
   statuses,
   onProbe,
+  onClaimKey,
   onClose,
 }: {
   statuses: EngineStatus[];
   onProbe: (id: AgentEngineId) => void;
+  onClaimKey: () => void;
   onClose: () => void;
 }) {
+  const { t } = useTranslation();
   const anyReady = statuses.some((s) => s.available && s.auth_state === "ready");
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
@@ -180,12 +223,12 @@ function EngineSetup({
         <div className="shrink-0 flex items-center justify-between px-5 py-4 border-b border-[var(--border-color)]">
           <div className="flex items-center gap-2">
             <img src={iconUrl} alt="Pixie" className="w-7 h-7 rounded-lg" />
-            <h2 className="text-base font-semibold text-[var(--text-primary)]">配置 Agent 引擎</h2>
+            <h2 className="text-base font-semibold text-[var(--text-primary)]">{t("setup.title")}</h2>
           </div>
           <button
             onClick={onClose}
             className="p-1.5 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] transition-colors"
-            aria-label="关闭"
+            aria-label={t("setup.close")}
           >
             <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
               <path d="M4 4L14 14M14 4L4 14" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
@@ -194,9 +237,7 @@ function EngineSetup({
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-3">
-          <p className="text-sm text-[var(--text-secondary)] mb-2">
-            Pixie 不自带模型，安装并登录一个引擎即可。检测就绪 = 能成功 ping 通该模型。
-          </p>
+          <p className="text-sm text-[var(--text-secondary)] mb-2">{t("setup.intro")}</p>
           {AGENT_ENGINES.map((e) => (
             <EngineCard
               key={e.id}
@@ -204,22 +245,21 @@ function EngineSetup({
               label={e.label}
               status={statuses.find((s) => s.id === e.id)}
               onProbe={onProbe}
+              onClaimKey={onClaimKey}
             />
           ))}
-          <p className="text-[11px] text-[var(--text-secondary)] pt-1">
-            提示：检测会向引擎发送一条 ping 消息，可能产生极少量调用费用。
-          </p>
+          <p className="text-[11px] text-[var(--text-secondary)] pt-1">{t("setup.probeHint")}</p>
         </div>
 
         <div className="shrink-0 flex items-center justify-between px-5 py-3 border-t border-[var(--border-color)]">
           <span className={`text-xs ${anyReady ? "text-emerald-400" : "text-[var(--text-secondary)]"}`}>
-            {anyReady ? "已有引擎就绪" : "还没有就绪的引擎"}
+            {anyReady ? t("setup.engineReady") : t("setup.noneReady")}
           </span>
           <button
             onClick={onClose}
             className="px-4 py-2 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-sm font-medium transition-colors"
           >
-            进入应用
+            {t("setup.enter")}
           </button>
         </div>
       </div>
@@ -228,6 +268,7 @@ function EngineSetup({
 }
 
 function AppShell() {
+  const { t } = useTranslation();
   const isMobile = useIsMobile();
   // On mobile the sidebar is a full-screen overlay — start closed so the chat
   // view is visible immediately. Desktop uses an inline sidebar, start open.
@@ -285,6 +326,7 @@ function AppShell() {
     workspaceFilter,
     setWorkspaceFilter,
     error,
+    claimGatewayKey,
     removeWorkspace,
     createConversation,
     switchConversation,
@@ -405,6 +447,26 @@ function AppShell() {
     },
     [],
   );
+
+  /** The user gave up on their own model: back to the automatically claimed
+   *  gateway key. Clearing the fields also has the effect re-claim a key when
+   *  this device has none (see the sync step in `useChat`). */
+  const handleResetCustomModel = useCallback(() => {
+    setEngineModelConfigs((prev) => ({
+      ...prev,
+      builtin: {
+        ...prev.builtin,
+        ANTHROPIC_API_KEY: undefined,
+        ANTHROPIC_BASE_URL: undefined,
+        ANTHROPIC_MODEL: undefined,
+      },
+    }));
+  }, []);
+
+  const openSettings = useCallback(() => {
+    setMainView("settings");
+    if (isMobile) setSidebarOpen(false);
+  }, [isMobile]);
 
   const handleModelChange = useCallback((model: string | undefined) => {
     if (activeConversation) setConversationModel(activeConversation.id, model);
@@ -569,6 +631,7 @@ ${entries}
         <EngineSetup
           statuses={engineStatuses}
           onProbe={probeEngineStatus}
+          onClaimKey={() => void claimGatewayKey()}
           onClose={() => setSetupOpen(false)}
         />
       )}
@@ -597,7 +660,7 @@ ${entries}
         onRename={renameConversation}
         onRemoveWorkspace={removeWorkspace}
         onSetWorkspaceFilter={setWorkspaceFilter}
-        onOpenSettings={() => { setMainView("settings"); if (isMobile) setSidebarOpen(false); }}
+        onOpenSettings={openSettings}
         onOpenTasks={() => { setMainView("tasks"); if (isMobile) setSidebarOpen(false); }}
         isOpen={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
@@ -718,9 +781,32 @@ ${entries}
             </header>
 
             {error && (
-              <div className="shrink-0 px-4 py-2 bg-red-900/30 border-b border-red-800/50 text-red-300 text-xs flex items-center justify-between">
-                <span>{error}</span>
-                <button onClick={clearError} className="text-red-400 hover:text-red-200 transition-colors">Dismiss</button>
+              <div
+                className="shrink-0 px-4 py-2 bg-red-900/30 border-b border-red-800/50 text-red-300 text-xs flex flex-wrap items-center justify-between gap-x-4 gap-y-1"
+                role="alert"
+              >
+                <span className="min-w-0 break-words">{error.text}</span>
+                <span className="flex items-center gap-4 shrink-0">
+                  {error.action === "claim-key" && (
+                    <button
+                      onClick={() => void claimGatewayKey()}
+                      className="text-red-200 hover:text-white font-medium transition-colors"
+                    >
+                      {t("modelError.retry")}
+                    </button>
+                  )}
+                  {error.action === "settings" && (
+                    <button
+                      onClick={openSettings}
+                      className="text-red-200 hover:text-white font-medium transition-colors"
+                    >
+                      {t("modelError.openSettings")}
+                    </button>
+                  )}
+                  <button onClick={clearError} className="text-red-400 hover:text-red-200 transition-colors">
+                    {t("modelError.dismiss")}
+                  </button>
+                </span>
               </div>
             )}
 
@@ -819,6 +905,7 @@ ${entries}
             onSystemPromptChange={handleSystemPromptChange}
             engineModelConfigs={engineModelConfigs}
             onEngineModelConfigChange={handleEngineModelConfigChange}
+            onResetCustomModel={handleResetCustomModel}
             defaultWorkspacePath={defaultWorkspacePath}
             onPickDefaultWorkspace={handlePickDefaultWorkspace}
             onResetDefaultWorkspace={handleResetDefaultWorkspace}

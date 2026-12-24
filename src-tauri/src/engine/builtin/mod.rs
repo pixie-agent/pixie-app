@@ -4,8 +4,19 @@
 //! and parse its NDJSON. The builtin engine instead runs the agent loop directly
 //! in Rust, driving [`pixie_pi::AgentSession`] and mapping its [`AgentEvent`]s
 //! onto pixie's engine-agnostic [`NormalizedEvent`]s over an mpsc channel.
+//!
+//! Where the model comes from is decided by [`model_source`]: the user's own
+//! configuration (Settings → custom model, or `ANTHROPIC_*` env vars) wins, then
+//! the key claimed automatically from the model gateway on first launch
+//! (`crate::pixie_gateway`), otherwise nothing is configured.
+//!
+//! A model request can fail after the turn has started. `pixie-pi` reports that as
+//! a terminal error message that carries no text, so this module surfaces it as
+//! [`NormalizedEvent::ApiError`] — and, when a gateway key was rejected as
+//! expired / out of quota, silently swaps in a fresh key and retries once.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -15,13 +26,311 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use pixie_pi::ai::stream::AssistantMessageEvent;
-use pixie_pi::ai::types::{Api, ToolResultContent};
+use pixie_pi::ai::types::{Api, StopReason, ToolResultContent};
 use pixie_pi::{AgentEvent, AgentSession, Message, Model, ThinkingLevel, UserMessage};
 
 use super::{EngineStatus, NormalizedEvent, ToolEvent, ToolEventKind, UsageInfo};
+use crate::pixie_gateway::{self, mask_key, GatewayFailure};
 
 /// Fallback Anthropic model for the builtin engine when no model is configured.
 pub const DEFAULT_MODEL: &str = "claude-sonnet-4-20250514";
+/// The Anthropic endpoint used when nothing else is configured.
+const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+/// How `pixie-pi` words a non-2xx reply: `Anthropic API error (<status>): <body>`.
+const API_ERROR_PREFIX: &str = "Anthropic API error (";
+/// Stable marker inside the "nothing configured" error, so the UI can word that
+/// error in the user's language instead of matching on prose.
+pub const NOT_CONFIGURED_MARKER: &str = "builtin_model_not_configured";
+/// Longest model-side error text kept for the UI and the log.
+const MAX_DETAIL_CHARS: usize = 300;
+
+// ---------------------------------------------------------------------------
+// Model source
+// ---------------------------------------------------------------------------
+
+/// The three settings fields (also the env var names) that make up a custom
+/// model configuration. Filling in any one of them means the whole set is the
+/// user's — the gateway key never fills in a gap.
+const CONFIG_KEYS: [&str; 3] = ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL"];
+
+/// Where the builtin engine's model configuration comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelSource {
+    /// The user's own configuration: any of the three settings has a value
+    /// (Settings → custom model, or an `ANTHROPIC_*` env var).
+    User,
+    /// The key claimed automatically from the model gateway on first launch
+    /// (see `crate::pixie_gateway`).
+    Gateway,
+    /// Neither.
+    Missing,
+}
+
+/// Priority: the user's own configuration > gateway key > not configured.
+fn pick_source(has_user_value: impl Fn(&str) -> bool, gateway_present: bool) -> ModelSource {
+    if CONFIG_KEYS.iter().any(|key| has_user_value(key)) {
+        ModelSource::User
+    } else if gateway_present {
+        ModelSource::Gateway
+    } else {
+        ModelSource::Missing
+    }
+}
+
+/// The user's own value for `key`: Settings → environment variable, trimmed.
+/// `None` when unset or blank.
+fn user_value(key: &str) -> Option<String> {
+    super::shared::get_model_config_value("builtin", key)
+        .or_else(|| env_value(key))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// A variable of the process environment.
+fn env_value(key: &str) -> Option<String> {
+    // Tests use a stand-in environment (see `set_test_env`).
+    #[cfg(test)]
+    if let Some(env) = test_env_cell()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+    {
+        return env.get(key).cloned();
+    }
+    std::env::var(key).ok()
+}
+
+/// Tests only: the stand-in for the process environment, or `None` for the real one.
+#[cfg(test)]
+type TestEnv = std::collections::HashMap<String, String>;
+
+#[cfg(test)]
+fn test_env_cell() -> &'static std::sync::Mutex<Option<TestEnv>> {
+    static ENV: std::sync::Mutex<Option<TestEnv>> = std::sync::Mutex::new(None);
+    &ENV
+}
+
+/// Tests only: replace the environment the engine reads, so the tests neither
+/// depend on nor touch a developer's real `ANTHROPIC_*` variables. The stand-in
+/// lasts until the next call and must only be set while holding
+/// `shared::lock_model_configs_for_tests`.
+#[cfg(test)]
+pub(crate) fn set_test_env(pairs: &[(&str, &str)]) {
+    let env: TestEnv = pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    *test_env_cell()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(env);
+}
+
+pub fn model_source() -> ModelSource {
+    pick_source(|key| user_value(key).is_some(), pixie_gateway::is_present())
+}
+
+/// Everything a builtin session needs to reach a model, resolved in one go so
+/// the key, base URL and model always come from the same source.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedModel {
+    pub source: ModelSource,
+    /// Empty when nothing is configured.
+    pub api_key: String,
+    /// `None` = the default Anthropic endpoint.
+    pub base_url: Option<String>,
+    /// The engine-level model; a per-conversation override is applied on top.
+    pub model: String,
+}
+
+// Never print the key, not even in masked form: `Debug` may end up in a log.
+impl fmt::Debug for ResolvedModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedModel")
+            .field("source", &self.source)
+            .field("has_api_key", &!self.api_key.is_empty())
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+impl ResolvedModel {
+    fn missing() -> Self {
+        Self {
+            source: ModelSource::Missing,
+            api_key: String::new(),
+            base_url: None,
+            model: DEFAULT_MODEL.to_string(),
+        }
+    }
+
+    /// The error shown when no key could be resolved. Ends with
+    /// [`NOT_CONFIGURED_MARKER`] so the UI can localize it.
+    pub fn not_configured_error(&self) -> String {
+        if self.source == ModelSource::User {
+            format!("Custom model configuration has no API key ({NOT_CONFIGURED_MARKER})")
+        } else {
+            format!(
+                "No model available: no custom API key and no model gateway key ({NOT_CONFIGURED_MARKER})"
+            )
+        }
+    }
+}
+
+/// Resolve the model configuration: user configuration > gateway key (the
+/// issuing gateway's URL + key + model, `standard` by default) > not configured
+/// (key empty; the default model is kept as a placeholder).
+pub fn resolve_config() -> ResolvedModel {
+    match model_source() {
+        ModelSource::User => ResolvedModel {
+            source: ModelSource::User,
+            api_key: user_value("ANTHROPIC_API_KEY").unwrap_or_default(),
+            base_url: user_value("ANTHROPIC_BASE_URL"),
+            model: user_value("ANTHROPIC_MODEL").unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+        },
+        ModelSource::Gateway => pixie_gateway::current()
+            .map(|cfg| ResolvedModel {
+                source: ModelSource::Gateway,
+                api_key: cfg.key,
+                base_url: Some(cfg.url),
+                model: cfg.model,
+            })
+            .unwrap_or_else(ResolvedModel::missing),
+        ModelSource::Missing => ResolvedModel::missing(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Failed model requests
+// ---------------------------------------------------------------------------
+
+/// What kind of thing went wrong when a model request did not answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiFailureKind {
+    /// The endpoint answered with a non-2xx status.
+    Http,
+    /// The endpoint could not be connected to.
+    Network,
+    /// The endpoint did not answer in time.
+    Timeout,
+    /// The answer started and broke off before it was complete.
+    Interrupted,
+    /// Anything else (e.g. an error event inside the stream).
+    Other,
+}
+
+impl ApiFailureKind {
+    /// Stable label for the UI (`"http"` | `"network"` | `"timeout"` |
+    /// `"interrupted"` | `"other"`).
+    pub fn label(self) -> &'static str {
+        match self {
+            ApiFailureKind::Http => "http",
+            ApiFailureKind::Network => "network",
+            ApiFailureKind::Timeout => "timeout",
+            ApiFailureKind::Interrupted => "interrupted",
+            ApiFailureKind::Other => "other",
+        }
+    }
+}
+
+/// A model request that failed. Never contains the API key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiFailure {
+    pub kind: ApiFailureKind,
+    pub status: Option<u16>,
+    /// The model endpoint's own wording (one line, bounded), when there is one.
+    pub detail: Option<String>,
+}
+
+impl ApiFailure {
+    /// Read `pixie-pi`'s terminal error message. `secret` (the key the request
+    /// was sent with) is scrubbed from everything kept.
+    pub(crate) fn parse(raw: &str, secret: &str) -> Self {
+        let failure = if let Some(rest) = raw.strip_prefix(API_ERROR_PREFIX) {
+            let status = rest
+                .split(')')
+                .next()
+                .and_then(|code| code.split_whitespace().next())
+                .and_then(|code| code.parse::<u16>().ok());
+            let body = rest.split_once("): ").map(|(_, body)| body).unwrap_or(rest);
+            Self {
+                kind: ApiFailureKind::Http,
+                status,
+                // Prefer the sentence the endpoint wrote for humans.
+                detail: Some(endpoint_message(body).unwrap_or_else(|| brief(body))),
+            }
+        } else {
+            let lower = raw.to_ascii_lowercase();
+            let kind = if lower.contains("timed out") || lower.contains("timeout") {
+                ApiFailureKind::Timeout
+            } else if raw.starts_with("Request failed:") {
+                ApiFailureKind::Network
+            } else if raw.contains("ended before") {
+                ApiFailureKind::Interrupted
+            } else {
+                ApiFailureKind::Other
+            };
+            Self {
+                kind,
+                status: None,
+                detail: endpoint_message(raw).or_else(|| Some(brief(raw))),
+            }
+        };
+        failure.without(secret)
+    }
+
+    /// Drop every occurrence of `secret` from the detail.
+    fn without(mut self, secret: &str) -> Self {
+        if secret.chars().count() >= 8 {
+            if let Some(detail) = &mut self.detail {
+                *detail = detail.replace(secret, "***");
+            }
+        }
+        self
+    }
+
+    /// One bounded line for logs and as a fallback for the UI.
+    pub fn summary(&self) -> String {
+        match (self.kind, self.status, self.detail.as_deref()) {
+            (ApiFailureKind::Http, Some(status), Some(detail)) => {
+                format!("Anthropic API error ({status}): {detail}")
+            }
+            (ApiFailureKind::Http, Some(status), None) => {
+                format!("Anthropic API error ({status})")
+            }
+            (_, _, Some(detail)) => detail.to_string(),
+            _ => "Model request failed".to_string(),
+        }
+    }
+}
+
+/// The human-readable sentence inside an error body: JSON is searched for the
+/// usual message keys (`error.message`, `message`, …) before giving up.
+fn endpoint_message(raw: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    message_in(&value)
+}
+
+fn message_in(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Object(map) => {
+            for key in ["error", "message", "msg", "detail"] {
+                if let Some(found) = map.get(key).and_then(message_in) {
+                    return Some(found);
+                }
+            }
+            map.values().find_map(message_in)
+        }
+        _ => None,
+    }
+}
+
+/// One line, at most [`MAX_DETAIL_CHARS`] characters.
+fn brief(raw: &str) -> String {
+    let line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    line.chars().take(MAX_DETAIL_CHARS).collect()
+}
 
 // ---------------------------------------------------------------------------
 // BuiltinSession — wraps a pixie_pi::AgentSession
@@ -30,26 +339,48 @@ pub const DEFAULT_MODEL: &str = "claude-sonnet-4-20250514";
 pub struct BuiltinSession {
     session: AgentSession,
     cancel_token: CancellationToken,
+    /// The model configuration this session last ran with.
+    config: ResolvedModel,
+    /// Per-conversation model override (`None` = the engine-level model).
+    model_override: Option<String>,
+    /// The last failed model request, for callers that only read the result.
+    last_error: Option<String>,
+}
+
+/// What ended one pass of [`BuiltinSession::run_round`].
+enum RoundOutcome {
+    /// The agent loop ran to its end.
+    Done,
+    /// The turn was cancelled.
+    Aborted,
+    /// A model request failed.
+    Failed(ApiFailure),
+}
+
+/// The model for a turn: a per-conversation override wins; the UI's `"builtin"`
+/// placeholder and blanks mean "the engine's default".
+fn effective_model(model_override: Option<&str>, engine_model: &str) -> String {
+    match model_override.map(str::trim) {
+        None | Some("") | Some("builtin") => engine_model.to_string(),
+        Some(model) => model.to_string(),
+    }
 }
 
 impl BuiltinSession {
-    /// Create a new session. Signature matches the old hand-rolled builtin so
-    /// `lib.rs` is unchanged.
+    /// Create a new session running `config` (see [`resolve_config`]).
     pub fn new(
         model: Option<&str>,
         system_prompt: Option<&str>,
         cwd: &str,
-        api_key: &str,
-        base_url: Option<&str>,
+        config: &ResolvedModel,
     ) -> Self {
-        // A caller-provided model wins; otherwise fall back to the configured
-        // (ANTHROPIC_MODEL) or default model.
-        let model_pattern = model.map(str::to_string).unwrap_or_else(get_model);
-        let resolved = resolve_builtin_model(Some(&model_pattern), base_url);
+        let model_id = effective_model(model, &config.model);
+        let resolved = resolve_builtin_model(&model_id, config.base_url.as_deref());
         log::info!(
-            "[builtin] new session: model={}, base_url={}, cwd={}",
+            "[builtin] new session: model={}, base_url={}, source={:?}, cwd={}",
             resolved.id,
             resolved.base_url,
+            config.source,
             cwd
         );
 
@@ -81,16 +412,48 @@ impl BuiltinSession {
             tools,
             reqwest::Client::new(),
         );
-        session.api_key = if api_key.is_empty() {
-            None
-        } else {
-            Some(api_key.to_string())
-        };
+        session.api_key = (!config.api_key.is_empty()).then(|| config.api_key.clone());
 
         Self {
             session,
             cancel_token: CancellationToken::new(),
+            config: config.clone(),
+            model_override: model.map(str::to_string),
+            last_error: None,
         }
+    }
+
+    /// Pick up the model configuration that is in effect right now — the user
+    /// switched between custom and automatic, or another session renewed the
+    /// gateway key — without losing this session's transcript.
+    pub fn refresh_config(&mut self, model: Option<&str>) {
+        self.apply(resolve_config(), model);
+    }
+
+    fn apply(&mut self, config: ResolvedModel, model: Option<&str>) {
+        let model_id = effective_model(model, &config.model);
+        let resolved = resolve_builtin_model(&model_id, config.base_url.as_deref());
+        let api_key = (!config.api_key.is_empty()).then(|| config.api_key.clone());
+        if self.session.model.id != resolved.id
+            || self.session.model.base_url != resolved.base_url
+            || self.session.api_key != api_key
+        {
+            log::info!(
+                "[builtin] session now uses model={}, base_url={}, source={:?}",
+                resolved.id,
+                resolved.base_url,
+                config.source
+            );
+        }
+        self.session.model = resolved;
+        self.session.api_key = api_key;
+        self.config = config;
+        self.model_override = model.map(str::to_string);
+    }
+
+    /// The last failed model request, if any (see [`ApiFailure::summary`]).
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
     }
 
     /// Run a single turn: feed the user message to the agent loop and stream its
@@ -117,74 +480,56 @@ impl BuiltinSession {
         mut emit: impl FnMut(NormalizedEvent),
     ) -> Result<(String, bool)> {
         self.cancel_token = cancel_token;
+        self.last_error = None;
 
-        let model_id = self.session.model.id.clone();
+        // Length of the transcript before this turn, to recognise what the turn added.
+        let history_len = self.session.messages.len();
         let prompts = vec![Message::User(UserMessage::text(message))];
-
-        // `run` clones the live transcript into the loop; the loop appends to its
-        // copy and ends with `AgentEnd { messages }`. We capture that final
-        // transcript and write it back so the next turn has the full history.
-        let mut stream = self.session.run(prompts, self.cancel_token.clone());
 
         let mut final_text = String::new();
         let mut had_error = false;
-        let mut final_messages: Option<Vec<Message>> = None;
+        let mut renew_error: Option<GatewayFailure> = None;
 
-        // Emit each event IMMEDIATELY via the caller's closure so deltas reach
-        // the frontend in real time — NOT buffered in a channel until the turn
-        // ends (which caused the long "no response" gap before text appeared).
-        while let Some(ev) = stream.next().await {
-            let ev_name = match &ev {
-                AgentEvent::AgentStart => "AgentStart",
-                AgentEvent::AgentEnd { .. } => "AgentEnd",
-                AgentEvent::TurnStart => "TurnStart",
-                AgentEvent::TurnEnd { .. } => "TurnEnd",
-                AgentEvent::MessageStart(_) => "MessageStart",
-                AgentEvent::MessageUpdate { event } => match event {
-                    AssistantMessageEvent::TextDelta { delta, .. } => {
-                        log::info!("[builtin] TextDelta len={}", delta.len());
-                        "MessageUpdate/TextDelta"
-                    }
-                    AssistantMessageEvent::ThinkingDelta { .. } => "MessageUpdate/ThinkingDelta",
-                    AssistantMessageEvent::Done { message, .. } => {
-                        log::info!(
-                            "[builtin] Done event, text_len={}",
-                            message.text_content().len()
-                        );
-                        "MessageUpdate/Done"
-                    }
-                    AssistantMessageEvent::Error { message, .. } => {
-                        log::info!(
-                            "[builtin] Error event, text_len={}",
-                            message.text_content().len()
-                        );
-                        "MessageUpdate/Error"
-                    }
-                    _ => "MessageUpdate/other",
-                },
-                AgentEvent::MessageEnd(msg) => {
-                    let text_len = match msg {
-                        Message::Assistant(a) => a.text_content().len(),
-                        _ => 0,
-                    };
-                    log::info!("[builtin] MessageEnd text_len={}", text_len);
-                    "MessageEnd"
-                }
-                AgentEvent::ToolExecutionStart { .. } => "ToolExecutionStart",
-                AgentEvent::ToolExecutionEnd { .. } => "ToolExecutionEnd",
-                AgentEvent::Usage(_) => "Usage",
-                AgentEvent::Error(_) => "Error",
+        // Pass 1 runs the turn. Pass 2 only happens when a rejected gateway key
+        // was swapped for a fresh one; it continues the same turn, so no prompt
+        // is sent again.
+        let mut pass = 0;
+        let failure = loop {
+            let round_prompts = if pass == 0 {
+                prompts.clone()
+            } else {
+                Vec::new()
             };
-            log::info!("[builtin] stream event: {}", ev_name);
-            map_agent_event(&ev, &model_id, &mut final_text, &mut had_error, &mut emit);
-            if let AgentEvent::AgentEnd { messages } = &ev {
-                final_messages = Some(messages.clone());
+            pass += 1;
+            match self
+                .run_round(round_prompts, &mut final_text, &mut had_error, &mut emit)
+                .await
+            {
+                RoundOutcome::Done | RoundOutcome::Aborted => break None,
+                RoundOutcome::Failed(failure) => {
+                    if pass == 1
+                        && self
+                            .swap_rejected_gateway_key(&failure, &mut renew_error)
+                            .await
+                    {
+                        continue;
+                    }
+                    break Some(failure);
+                }
             }
-        }
+        };
 
-        // Write the authoritative transcript back for multi-turn continuity.
-        if let Some(msgs) = final_messages {
-            self.session.messages = msgs;
+        if let Some(failure) = failure {
+            // `pixie-pi` ends the turn without any text when a request fails.
+            // Say so, or the user only sees an empty "done" reply.
+            had_error = true;
+            self.forget_failed_tail(history_len);
+            self.last_error = Some(failure.summary());
+            log::error!("[builtin] model request failed: {}", failure.summary());
+            emit(NormalizedEvent::ApiError {
+                failure,
+                renew_error: renew_error.map(|f| f.message),
+            });
         }
 
         log::info!(
@@ -200,6 +545,124 @@ impl BuiltinSession {
         }
 
         Ok((final_text, had_error))
+    }
+
+    /// One pass of the agent loop for the current turn. `prompts` is the user's
+    /// message on the first pass and empty on a retry.
+    async fn run_round(
+        &mut self,
+        prompts: Vec<Message>,
+        final_text: &mut String,
+        had_error: &mut bool,
+        emit: &mut impl FnMut(NormalizedEvent),
+    ) -> RoundOutcome {
+        let model_id = self.session.model.id.clone();
+
+        // `run` clones the live transcript into the loop; the loop appends to its
+        // copy and ends with `AgentEnd { messages }`. We capture that final
+        // transcript and write it back so the next turn has the full history.
+        let mut stream = self.session.run(prompts, self.cancel_token.clone());
+
+        let mut final_messages: Option<Vec<Message>> = None;
+        let mut failure: Option<ApiFailure> = None;
+
+        // Emit each event IMMEDIATELY via the caller's closure so deltas reach
+        // the frontend in real time — NOT buffered in a channel until the turn
+        // ends (which caused the long "no response" gap before text appeared).
+        while let Some(ev) = stream.next().await {
+            // A failed request arrives as a terminal error message that carries
+            // no text. Remember it and let the loop finish: it still ends with
+            // the transcript, and whether to retry is decided by the caller.
+            if let AgentEvent::MessageUpdate {
+                event: AssistantMessageEvent::Error { reason, message },
+            } = &ev
+            {
+                if *reason == StopReason::Error {
+                    let raw = message.error_message.as_deref().unwrap_or("Unknown error");
+                    failure = Some(ApiFailure::parse(raw, &self.config.api_key));
+                }
+            }
+            map_agent_event(&ev, &model_id, final_text, had_error, &mut *emit);
+            if let AgentEvent::AgentEnd { messages } = &ev {
+                final_messages = Some(messages.clone());
+            }
+        }
+
+        // Write the authoritative transcript back for multi-turn continuity.
+        if let Some(msgs) = final_messages {
+            self.session.messages = msgs;
+        }
+
+        if self.cancel_token.is_cancelled() {
+            RoundOutcome::Aborted
+        } else if let Some(failure) = failure {
+            RoundOutcome::Failed(failure)
+        } else {
+            RoundOutcome::Done
+        }
+    }
+
+    /// The gateway rejected the key this session ran with (expired / disabled /
+    /// out of quota): claim a fresh one, switch to it and report `true` so the
+    /// failed request is retried once. `false` when this session is not on a
+    /// gateway key, the error says otherwise, the user stopped the turn, or the
+    /// swap failed — then the old key stays in place and `renew_error` says why.
+    async fn swap_rejected_gateway_key(
+        &mut self,
+        failure: &ApiFailure,
+        renew_error: &mut Option<GatewayFailure>,
+    ) -> bool {
+        if self.config.source != ModelSource::Gateway
+            || !pixie_gateway::should_renew(failure.status, failure.detail.as_deref())
+            || self.cancel_token.is_cancelled()
+        {
+            return false;
+        }
+        match pixie_gateway::renew_if_still(&self.config.api_key).await {
+            Ok(fresh) => {
+                log::info!(
+                    "[builtin] gateway key rejected (status={:?}); swapped in {} and retrying once",
+                    failure.status,
+                    mask_key(&fresh.key)
+                );
+                // Drop the empty assistant slot of the failed request so the
+                // retry continues from where the turn broke off.
+                if matches!(
+                    self.session.messages.last(),
+                    Some(Message::Assistant(a)) if a.stop_reason == StopReason::Error
+                ) {
+                    self.session.messages.pop();
+                }
+                let model_override = self.model_override.clone();
+                self.apply(resolve_config(), model_override.as_deref());
+                true
+            }
+            Err(err) => {
+                log::warn!(
+                    "[builtin] gateway key rejected (status={:?}) but it could not be swapped: {}",
+                    failure.status,
+                    err
+                );
+                *renew_error = Some(err);
+                false
+            }
+        }
+    }
+
+    /// After a failed turn, drop what it left dangling at the end of the
+    /// transcript: the empty assistant slot of the failed request, and — when
+    /// the turn produced nothing else — the prompt nobody answered.
+    fn forget_failed_tail(&mut self, history_len: usize) {
+        let messages = &mut self.session.messages;
+        if matches!(
+            messages.last(),
+            Some(Message::Assistant(a)) if a.stop_reason == StopReason::Error
+        ) {
+            messages.pop();
+        }
+        if messages.len() == history_len + 1 && matches!(messages.last(), Some(Message::User(_))) {
+            messages.truncate(history_len);
+        }
     }
 
     /// Cancel the current turn.
@@ -222,32 +685,42 @@ pub fn init_builtin_sessions() -> BuiltinSessionMap {
 // Engine check / probe / models
 // ---------------------------------------------------------------------------
 
-/// "Available" means an API key is configured — there is no external binary.
+/// "Available" means a model is reachable in principle — an API key is
+/// configured (the user's own or the gateway's). There is no external binary.
 pub async fn check_available() -> EngineStatus {
-    let api_key = get_api_key();
-    let available = !api_key.is_empty();
+    let config = resolve_config();
+    let available = !config.api_key.is_empty();
+    let error = if available {
+        None
+    } else {
+        log::warn!("[builtin] no API key: {}", config.not_configured_error());
+        Some(config.not_configured_error())
+    };
     EngineStatus::basic(
         "builtin",
         engine_display_name(),
         available,
         Some("builtin".to_string()),
         None,
-        if available {
-            None
-        } else {
-            Some("No ANTHROPIC_API_KEY configured".to_string())
-        },
+        error,
     )
 }
 
 /// List available models. For the builtin engine, we expose a single
-/// "default" model option. The actual model ID is configured via
-/// ANTHROPIC_MODEL environment variable or config file.
+/// "default" model option. The actual model ID comes from the configuration
+/// (see [`model_source`]) or is the built-in default.
 pub async fn list_models() -> Vec<(String, String)> {
-    vec![(
-        "builtin".to_string(),
-        "Default (configured via ANTHROPIC_MODEL)".to_string(),
-    )]
+    vec![("builtin".to_string(), default_model_label())]
+}
+
+/// Label of the single "default" option, naming where the model comes from.
+fn default_model_label() -> String {
+    let config = resolve_config();
+    match config.source {
+        ModelSource::User => format!("Default (custom: {})", config.model),
+        ModelSource::Gateway => format!("Default (model gateway: {})", config.model),
+        ModelSource::Missing => "Default (not configured)".to_string(),
+    }
 }
 
 pub fn engine_display_name() -> &'static str {
@@ -259,8 +732,7 @@ pub fn engine_display_name() -> &'static str {
 // ---------------------------------------------------------------------------
 
 /// Map one pixie-pi [`AgentEvent`] to zero or more [`NormalizedEvent`]s, sending
-/// them on `tx`. Updates `final_text` / `had_error` for the caller. Returns
-/// `true` when the event is the turn terminator (`AgentEnd`).
+/// them on `tx`. Updates `final_text` / `had_error` for the caller.
 fn map_agent_event(
     ev: &AgentEvent,
     model_id: &str,
@@ -374,41 +846,31 @@ fn map_agent_event(
 
         // Turn terminator — nothing to emit; the caller writes the carried
         // transcript back from the event itself.
-        AgentEvent::AgentEnd { .. } => {}
 
         // AgentStart / TurnStart / MessageStart / ToolExecutionEnd — nothing to emit.
         _ => {}
     }
 }
 
-/// Resolve the model from an optional override pattern + base URL.
+/// Resolve the model from a model ID + base URL.
 /// For the builtin engine, we use the provided model ID directly (no registry lookup).
 /// The model ID should already be resolved to a real Anthropic model ID by the caller.
-fn resolve_builtin_model(model: Option<&str>, base_url: Option<&str>) -> Model {
-    // Use the provided model ID, or get from config/env
-    let model_id = if let Some(m) = model {
-        // Skip the placeholder "builtin" - it should have been resolved earlier
-        if m == "builtin" {
-            log::warn!("[builtin] Received 'builtin' placeholder, resolving to actual model");
-            get_model()
-        } else {
-            m.to_string()
-        }
-    } else {
-        get_model()
-    };
+fn resolve_builtin_model(model_id: &str, base_url: Option<&str>) -> Model {
+    // Resolve base_url with fallback chain
+    let base_url = base_url
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .unwrap_or_else(|| {
+            env_value("ANTHROPIC_BASE_URL")
+                .map(|u| u.trim().trim_end_matches('/').to_string())
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+        });
 
     log::info!(
         "[builtin] resolving model: id={}, base_url={:?}",
         model_id,
         base_url
     );
-
-    // Resolve base_url with fallback chain
-    let base_url = base_url.map(|u| u.to_string()).unwrap_or_else(|| {
-        std::env::var("ANTHROPIC_BASE_URL")
-            .unwrap_or_else(|_| "https://api.anthropic.com".to_string())
-    });
 
     Model {
         id: model_id.to_string(),
@@ -427,56 +889,968 @@ fn resolve_builtin_model(model: Option<&str>, base_url: Option<&str>) -> Model {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Config helpers
-// ---------------------------------------------------------------------------
-
-/// API key priority: builtin config → ANTHROPIC_API_KEY env.
-pub fn get_api_key() -> String {
-    use super::shared::get_model_config_value;
-
-    if let Some(v) = get_model_config_value("builtin", "ANTHROPIC_API_KEY") {
-        log::info!("[builtin] using API key from builtin config");
-        return v;
-    }
-    if let Ok(v) = std::env::var("ANTHROPIC_API_KEY") {
-        if !v.is_empty() {
-            log::info!("[builtin] using API key from ANTHROPIC_API_KEY env var");
-            return v;
-        }
-    }
-    log::warn!("[builtin] no API key found: checked builtin config and ANTHROPIC_API_KEY env var");
-    String::new()
-}
-
-/// Base URL priority: builtin config → ANTHROPIC_BASE_URL env.
-pub fn get_base_url() -> Option<String> {
-    use super::shared::get_model_config_value;
-    get_model_config_value("builtin", "ANTHROPIC_BASE_URL").or_else(|| {
-        std::env::var("ANTHROPIC_BASE_URL")
-            .ok()
-            .filter(|v| !v.is_empty())
-    })
-}
-
-/// Model priority: builtin config → ANTHROPIC_MODEL env → default.
-pub fn get_model() -> String {
-    use super::shared::get_model_config_value;
-    get_model_config_value("builtin", "ANTHROPIC_MODEL")
-        .or_else(|| {
-            std::env::var("ANTHROPIC_MODEL")
-                .ok()
-                .filter(|v| !v.is_empty())
-        })
-        .unwrap_or_else(|| DEFAULT_MODEL.to_string())
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::{probe_engine, AuthState};
     use super::*;
+    use crate::engine::shared::set_engine_model_config;
+    use crate::pixie_gateway::{self, test_support, StoredGatewayConfig};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    /// Puts everything back: no model config, no gateway key, real environment.
+    struct CleanUp;
+    impl Drop for CleanUp {
+        fn drop(&mut self) {
+            set_test_env(&[]);
+            pixie_gateway::reset_for_test(None, None, None);
+            set_engine_model_config("builtin", HashMap::new());
+        }
+    }
+
+    /// Take the shared model-config lock and start from "nothing configured":
+    /// no custom model, an empty environment and no gateway key.
+    fn fresh() -> (std::sync::MutexGuard<'static, ()>, CleanUp) {
+        let guard = crate::engine::shared::lock_model_configs_for_tests();
+        set_engine_model_config("builtin", HashMap::new());
+        set_test_env(&[]);
+        pixie_gateway::reset_for_test(None, None, None);
+        (guard, CleanUp)
+    }
+
+    fn gateway_cfg(url: &str, key: &str) -> StoredGatewayConfig {
+        StoredGatewayConfig {
+            url: url.to_string(),
+            key: key.to_string(),
+            model: pixie_gateway::DEFAULT_MODEL.to_string(),
+            expires_at: None,
+            quota_tokens: Some(200_000),
+            name: "pixie-app-test".to_string(),
+        }
+    }
+
+    fn custom_config(pairs: &[(&str, &str)]) {
+        set_engine_model_config(
+            "builtin",
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        );
+    }
 
     #[test]
     fn default_model_is_a_real_model_id_not_ui_placeholder() {
         assert_ne!(DEFAULT_MODEL, "builtin");
+    }
+
+    /// Priority: the user's own configuration > gateway key > not configured.
+    #[test]
+    fn the_gateway_only_applies_when_the_user_configured_nothing() {
+        let none = |_key: &str| false;
+        let model_only = |key: &str| key == "ANTHROPIC_MODEL";
+        let base_url_only = |key: &str| key == "ANTHROPIC_BASE_URL";
+        assert_eq!(pick_source(none, false), ModelSource::Missing);
+        assert_eq!(pick_source(none, true), ModelSource::Gateway);
+        // Any single custom item makes the whole set the user's.
+        assert_eq!(pick_source(model_only, true), ModelSource::User);
+        assert_eq!(pick_source(base_url_only, true), ModelSource::User);
+        assert_eq!(pick_source(model_only, false), ModelSource::User);
+    }
+
+    #[test]
+    fn gateway_config_works_and_yields_to_user_override() {
+        let (_guard, _clean) = fresh();
+        // Nothing configured: the original "not configured" state. The default
+        // model is still reported as a placeholder, with no key to use it.
+        assert_eq!(model_source(), ModelSource::Missing);
+        assert!(resolve_config().api_key.is_empty());
+        assert_eq!(resolve_config().base_url, None);
+        assert_eq!(resolve_config().model, DEFAULT_MODEL);
+
+        // Only a gateway key: it supplies the URL, the key and the model.
+        pixie_gateway::set_current(Some(gateway_cfg(
+            "https://gateway.example",
+            "gw_test_unit_1234567890",
+        )));
+        assert_eq!(model_source(), ModelSource::Gateway);
+        assert_eq!(resolve_config().api_key, "gw_test_unit_1234567890");
+        assert_eq!(
+            resolve_config().base_url.as_deref(),
+            Some("https://gateway.example")
+        );
+        assert_eq!(resolve_config().model, "standard");
+
+        // The user's own configuration wins and is never mixed with the gateway's.
+        custom_config(&[
+            ("ANTHROPIC_API_KEY", "sk-user"),
+            ("ANTHROPIC_MODEL", "my-model"),
+        ]);
+        assert_eq!(model_source(), ModelSource::User);
+        assert_eq!(resolve_config().api_key, "sk-user");
+        // No custom base URL: not borrowed from the gateway either.
+        assert_eq!(resolve_config().base_url, None);
+        assert_eq!(resolve_config().model, "my-model");
+
+        // Clearing the custom model falls back to the gateway key seamlessly.
+        custom_config(&[]);
+        assert_eq!(model_source(), ModelSource::Gateway);
+        assert_eq!(resolve_config().api_key, "gw_test_unit_1234567890");
+
+        // Environment variables count as the user's configuration too.
+        set_test_env(&[("ANTHROPIC_MODEL", "claude-from-env")]);
+        assert_eq!(model_source(), ModelSource::User);
+        assert!(
+            resolve_config().api_key.is_empty(),
+            "a custom model name must not borrow the gateway key"
+        );
+        assert_eq!(resolve_config().model, "claude-from-env");
+        set_test_env(&[
+            ("ANTHROPIC_API_KEY", "  sk-from-env\n"),
+            ("ANTHROPIC_BASE_URL", "https://proxy.example/v1/"),
+        ]);
+        assert_eq!(resolve_config().api_key, "sk-from-env");
+        assert_eq!(resolve_config().model, DEFAULT_MODEL);
+        assert_eq!(
+            resolve_config().base_url.as_deref(),
+            Some("https://proxy.example/v1/")
+        );
+    }
+
+    /// A field that only holds whitespace is not a configuration. Before, a
+    /// blank key counted as "configured" and every request failed on it.
+    #[test]
+    fn blank_values_do_not_count_as_a_custom_configuration() {
+        let (_guard, _clean) = fresh();
+        pixie_gateway::set_current(Some(gateway_cfg("https://g.example", "gw_test_blank")));
+        custom_config(&[("ANTHROPIC_API_KEY", "   "), ("ANTHROPIC_BASE_URL", "\n")]);
+        assert_eq!(model_source(), ModelSource::Gateway);
+        assert_eq!(resolve_config().api_key, "gw_test_blank");
+        // A real value is used as typed, minus surrounding whitespace.
+        custom_config(&[("ANTHROPIC_API_KEY", "  sk-user  ")]);
+        assert_eq!(model_source(), ModelSource::User);
+        assert_eq!(resolve_config().api_key, "sk-user");
+    }
+
+    /// The engine is "ready" as soon as any key can be used — the gateway's
+    /// included, so the first launch needs no manual configuration.
+    #[test]
+    fn only_a_gateway_key_makes_the_engine_ready() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let nothing = check_available().await;
+            assert!(!nothing.available);
+            assert!(
+                nothing
+                    .error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains(NOT_CONFIGURED_MARKER),
+                "{:?}",
+                nothing.error
+            );
+            assert_eq!(probe_engine("builtin").await.auth_state, AuthState::Unknown);
+            assert_eq!(
+                list_models().await[0].1,
+                "Default (not configured)",
+                "{:?}",
+                list_models().await
+            );
+
+            pixie_gateway::set_current(Some(gateway_cfg(
+                "https://g.example",
+                "gw_test_ready_000000",
+            )));
+            assert!(check_available().await.available);
+            assert!(check_available().await.error.is_none());
+            let probed = probe_engine("builtin").await;
+            assert!(probed.available);
+            assert_eq!(probed.auth_state, AuthState::Ready);
+            assert_eq!(
+                list_models().await[0].1,
+                "Default (model gateway: standard)"
+            );
+
+            custom_config(&[("ANTHROPIC_API_KEY", "sk-user")]);
+            assert_eq!(probe_engine("builtin").await.auth_state, AuthState::Ready);
+            assert_eq!(
+                list_models().await[0].1,
+                format!("Default (custom: {DEFAULT_MODEL})")
+            );
+        });
+    }
+
+    #[test]
+    fn request_failures_are_classified_and_never_carry_the_key() {
+        let (_guard, _clean) = fresh();
+        let secret = "gw_test_secret_1234567";
+        let http = ApiFailure::parse(
+            r#"Anthropic API error (401 Unauthorized): {"type":"error","error":{"type":"authentication_error","message":"Invalid or disabled API key"}}"#,
+            secret,
+        );
+        assert_eq!(http.kind, ApiFailureKind::Http);
+        assert_eq!(http.status, Some(401));
+        assert_eq!(http.detail.as_deref(), Some("Invalid or disabled API key"));
+        assert_eq!(
+            http.summary(),
+            "Anthropic API error (401): Invalid or disabled API key"
+        );
+
+        // Plain-text bodies are kept as they are, on one line.
+        let quota = ApiFailure::parse(
+            "Anthropic API error (429 Too Many Requests): 这把钥匙的额度用完了",
+            secret,
+        );
+        assert_eq!(quota.status, Some(429));
+        assert_eq!(quota.detail.as_deref(), Some("这把钥匙的额度用完了"));
+        assert!(pixie_gateway::should_renew(
+            quota.status,
+            quota.detail.as_deref()
+        ));
+
+        // Whatever the endpoint echoes back loses the key.
+        let leaked = ApiFailure::parse(
+            "Anthropic API error (403 Forbidden): key gw_test_secret_1234567 is not allowed\nline two",
+            secret,
+        );
+        assert_eq!(
+            leaked.detail.as_deref(),
+            Some("key *** is not allowed line two")
+        );
+        assert!(!leaked.summary().contains(secret));
+
+        let network = ApiFailure::parse(
+            "Request failed: error sending request for url (https://gateway.1forgen.site/v1/messages)",
+            secret,
+        );
+        assert_eq!(network.kind, ApiFailureKind::Network);
+        assert_eq!(network.status, None);
+
+        assert_eq!(
+            ApiFailure::parse("Request failed: operation timed out", secret).kind,
+            ApiFailureKind::Timeout
+        );
+        assert_eq!(
+            ApiFailure::parse("Anthropic stream ended before message_stop", secret).kind,
+            ApiFailureKind::Interrupted
+        );
+        // An error event inside the stream has no status code.
+        let inline = ApiFailure::parse(
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+            secret,
+        );
+        assert_eq!(inline.kind, ApiFailureKind::Other);
+        assert_eq!(inline.detail.as_deref(), Some("Overloaded"));
+
+        // Long bodies are bounded.
+        let long = ApiFailure::parse(
+            &format!(
+                "Anthropic API error (500 Internal Server Error): {}",
+                "x".repeat(2_000)
+            ),
+            secret,
+        );
+        assert_eq!(long.detail.as_deref().map(|d| d.chars().count()), Some(300));
+
+        // Nor does `Debug` of the resolved configuration.
+        pixie_gateway::set_current(Some(gateway_cfg("https://g.example", "gw_test_debug_leak")));
+        let dbg = format!("{:?}", resolve_config());
+        assert!(!dbg.contains("gw_test_debug_leak"), "{dbg}");
+        assert!(dbg.contains("has_api_key: true"), "{dbg}");
+    }
+
+    #[test]
+    fn the_engine_level_model_is_used_unless_a_conversation_overrides_it() {
+        assert_eq!(effective_model(None, "standard"), "standard");
+        // The UI's placeholder and blanks mean "the default".
+        assert_eq!(effective_model(Some("builtin"), "standard"), "standard");
+        assert_eq!(effective_model(Some("  "), "standard"), "standard");
+        assert_eq!(effective_model(Some(" claude-x "), "standard"), "claude-x");
+    }
+
+    // -----------------------------------------------------------------------
+    // Whole turns against a stand-in gateway + model endpoint
+    // -----------------------------------------------------------------------
+
+    /// One reply of the local stand-in model endpoint.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        /// 200: a streamed text answer.
+        Text(&'static str),
+        /// 200: a streamed text answer followed by one `ls` tool call.
+        ToolCall(&'static str),
+        /// A reply with this status and JSON body.
+        Error(u16, &'static str),
+    }
+
+    const REJECTED: Reply = Reply::Error(
+        401,
+        r#"{"type":"error","error":{"type":"authentication_error","message":"Invalid or disabled API key"}}"#,
+    );
+
+    /// What the stand-in endpoint saw on one request.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        /// The `x-api-key` header the request was sent with.
+        api_key: Option<String>,
+        /// The model name the request asked for.
+        model: Option<String>,
+        /// The conversation the request carried (`messages` of the body).
+        messages: Vec<serde_json::Value>,
+    }
+
+    impl Seen {
+        /// Roles of the conversation carried by this request.
+        fn roles(&self) -> Vec<&str> {
+            self.messages
+                .iter()
+                .map(|m| m["role"].as_str().unwrap_or(""))
+                .collect()
+        }
+    }
+
+    fn sse(events: &[serde_json::Value]) -> String {
+        events
+            .iter()
+            .map(|ev| {
+                format!(
+                    "event: {}\ndata: {ev}\n\n",
+                    ev["type"].as_str().unwrap_or("message")
+                )
+            })
+            .collect()
+    }
+
+    fn message_start() -> serde_json::Value {
+        json!({"type":"message_start","message":{"id":"msg_fake","type":"message","role":"assistant","content":[],"usage":{"input_tokens":3,"output_tokens":1}}})
+    }
+
+    /// Anthropic Messages streaming format: start, one text block, finish.
+    fn text_events(text: &str) -> Vec<serde_json::Value> {
+        vec![
+            message_start(),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+            json!({"type":"message_stop"}),
+        ]
+    }
+
+    /// A text block, then one `ls` tool call, ending the turn with `tool_use`.
+    fn tool_call_events(text: &str) -> Vec<serde_json::Value> {
+        vec![
+            message_start(),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_fake","name":"ls","input":{}}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}),
+            json!({"type":"message_stop"}),
+        ]
+    }
+
+    /// A local stand-in for the model endpoint: listens on 127.0.0.1, answers
+    /// each connection with the next item of `script`, and reports every request
+    /// it saw. Returns its base URL.
+    async fn scripted_model(
+        script: Vec<Reply>,
+    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<Seen>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            for reply in script {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut raw: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read up to the end of the headers, then the body by Content-Length.
+                let head_end = loop {
+                    if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "connection closed early");
+                    raw.extend_from_slice(&chunk[..n]);
+                };
+                let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+                let len: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|value| value.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                while raw.len() < head_end + len {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "body truncated");
+                    raw.extend_from_slice(&chunk[..n]);
+                }
+                let api_key = head
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("x-api-key"))
+                    .map(|(_, value)| value.trim().to_string());
+                let body: serde_json::Value = serde_json::from_slice(&raw[head_end..]).unwrap();
+                let _ = tx.send(Seen {
+                    api_key,
+                    model: body["model"].as_str().map(str::to_string),
+                    messages: body["messages"].as_array().cloned().unwrap_or_default(),
+                });
+
+                let response = match reply {
+                    Reply::Text(text) => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+                        sse(&text_events(text))
+                    ),
+                    Reply::ToolCall(text) => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+                        sse(&tool_call_events(text))
+                    ),
+                    Reply::Error(status, body) => format!(
+                        "HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (base, rx)
+    }
+
+    /// A session that runs on a gateway key. The key's gateway address points at
+    /// the stand-in model endpoint, which answers with `script`. When
+    /// `fresh_key` is given, a stand-in gateway answers one `POST /v1/keys` with
+    /// it; otherwise the gateway address is a port nobody listens on, so a swap
+    /// fails and the old key must stay.
+    struct Rig {
+        session: BuiltinSession,
+        model_requests: tokio::sync::mpsc::UnboundedReceiver<Seen>,
+        dir: PathBuf,
+        gateway: Option<(
+            tokio::task::JoinHandle<()>,
+            tokio::sync::oneshot::Receiver<String>,
+        )>,
+    }
+
+    async fn on_gateway_key(script: Vec<Reply>, fresh_key: Option<&str>) -> Rig {
+        let (model, model_requests) = scripted_model(script).await;
+        let (gateway_base, gateway) = match fresh_key {
+            Some(key) => {
+                // A key is only valid on the address that issued it, so the
+                // reply names the model endpoint as the key's address.
+                let (base, task, request) = test_support::mock_gateway_once(
+                    200,
+                    &format!(r#"{{"url":"{model}","key":"{key}","quota_tokens":200000}}"#),
+                )
+                .await;
+                (base, Some((task, request)))
+            }
+            None => (test_support::dead_base().await, None),
+        };
+        let dir = test_support::temp_dir();
+        let old = gateway_cfg(&model, "gw_test_old_key_000000");
+        pixie_gateway::save_to_dir(&dir, &old).unwrap();
+        pixie_gateway::reset_for_test(Some(old), Some(dir.clone()), Some(vec![gateway_base]));
+        let config = resolve_config();
+        assert_eq!(config.source, ModelSource::Gateway);
+        let session = BuiltinSession::new(None, None, &dir.to_string_lossy(), &config);
+        Rig {
+            session,
+            model_requests,
+            dir,
+            gateway,
+        }
+    }
+
+    impl Rig {
+        /// Run one turn; returns what the caller of `run_turn` gets, the events
+        /// it emitted and the text that was streamed to the UI.
+        async fn turn(&mut self) -> (String, bool, Vec<NormalizedEvent>, String) {
+            let mut events = Vec::new();
+            let streamed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let sink = streamed.clone();
+            let (final_text, had_error) = self
+                .session
+                .run_turn("hello", &[], |evt| {
+                    if let NormalizedEvent::TextDelta {
+                        text: delta,
+                        event_type,
+                    } = &evt
+                    {
+                        // Only what streams in live counts: the "final" event
+                        // repeats the whole message (existing behaviour).
+                        if *event_type == "delta" {
+                            sink.lock().unwrap().push_str(delta);
+                        }
+                    }
+                    events.push(evt);
+                })
+                .await
+                .unwrap();
+            let streamed = streamed.lock().unwrap().clone();
+            (final_text, had_error, events, streamed)
+        }
+
+        fn next_request(&mut self) -> Seen {
+            self.model_requests
+                .try_recv()
+                .expect("the turn sent this model request")
+        }
+
+        /// Whether the stand-in gateway has already served its one key request.
+        /// Takes the request, so use either this or `gateway_request`.
+        fn gateway_was_asked(&mut self) -> bool {
+            match &mut self.gateway {
+                Some((_, request)) => request.try_recv().is_ok(),
+                None => false,
+            }
+        }
+
+        /// The raw request the stand-in gateway received. The turn is over, so
+        /// the gateway has answered if it was asked at all; the wait only turns
+        /// "never asked" into a failure instead of a hang.
+        async fn gateway_request(&mut self) -> String {
+            let (task, request) = self
+                .gateway
+                .take()
+                .expect("this rig has a stand-in gateway");
+            let raw = tokio::time::timeout(std::time::Duration::from_secs(5), request)
+                .await
+                .expect("the gateway was not asked")
+                .unwrap();
+            task.await.unwrap();
+            raw
+        }
+
+        fn transcript(&self) -> &[Message] {
+            &self.session.session.messages
+        }
+
+        fn cleanup(self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// What `send_message` does for a turn: apply the configuration in effect
+    /// now, then run.
+    async fn refreshed_turn(session: &mut BuiltinSession, model: Option<&str>) -> (String, bool) {
+        session.refresh_config(model);
+        session.run_turn("hello", &[], |_| {}).await.unwrap()
+    }
+
+    fn api_error_of(events: &[NormalizedEvent]) -> Option<(&ApiFailure, &Option<String>)> {
+        events.iter().find_map(|evt| match evt {
+            NormalizedEvent::ApiError {
+                failure,
+                renew_error,
+            } => Some((failure, renew_error)),
+            _ => None,
+        })
+    }
+
+    fn is_final(events: &[NormalizedEvent]) -> bool {
+        events
+            .iter()
+            .any(|evt| matches!(evt, NormalizedEvent::Final { .. }))
+    }
+
+    /// The gateway rejected the key (401): swap it once and retry, so the user
+    /// sees an ordinary answer instead of an error.
+    #[test]
+    fn a_rejected_gateway_key_is_swapped_once_and_the_request_retried() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(
+                vec![REJECTED, Reply::Text("all good")],
+                Some("gw_test_fresh_key_111111"),
+            )
+            .await;
+            let (final_text, had_error, events, streamed) = rig.turn().await;
+            assert_eq!(final_text, "all good");
+            assert!(!had_error);
+            assert_eq!(streamed, "all good");
+            assert!(is_final(&events), "the turn finished normally");
+            assert!(api_error_of(&events).is_none(), "no error reached the UI");
+            assert!(rig.session.last_error().is_none());
+
+            // The failed request went out with the old key, the retry with the fresh
+            // one — and those were the only two requests: one retry, no loop.
+            let first = rig.next_request();
+            let second = rig.next_request();
+            assert_eq!(first.api_key.as_deref(), Some("gw_test_old_key_000000"));
+            assert_eq!(second.api_key.as_deref(), Some("gw_test_fresh_key_111111"));
+            assert!(
+                rig.model_requests.try_recv().is_err(),
+                "more than two model requests"
+            );
+            // The prompt was sent exactly once.
+            assert_eq!(first.roles(), ["user"]);
+            assert_eq!(second.roles(), ["user"]);
+
+            // The fresh key is the one in use now, in memory and on disk.
+            let stored = pixie_gateway::current().unwrap();
+            assert_eq!(stored.key, "gw_test_fresh_key_111111");
+            assert_eq!(stored.name, "pixie-app-test");
+            assert_eq!(rig.session.config.api_key, stored.key);
+            assert_eq!(pixie_gateway::load_from_dir(&rig.dir).unwrap(), stored);
+
+            // One key request, to the gateway this key belongs to, keeping the device name.
+            let request = rig.gateway_request().await;
+            assert!(request.starts_with("POST /v1/keys HTTP/1.1"), "{request}");
+            assert!(request.contains("\"name\":\"pixie-app-test\""), "{request}");
+            rig.cleanup();
+        });
+    }
+
+    /// Only "out of quota" (a 429 that mentions the quota) swaps the key. Plain
+    /// rate limiting is not the key's fault, and a new key would not help.
+    #[test]
+    fn an_exhausted_gateway_key_is_swapped_but_plain_rate_limiting_is_not() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+
+            let mut rig = on_gateway_key(
+                vec![Reply::Error(
+                    429,
+                    r#"{"type":"error","error":{"type":"rate_limit_error","message":"rate limit exceeded, try again"}}"#,
+                )],
+                Some("gw_test_never_used"),
+            )
+            .await;
+            let (final_text, had_error, events, streamed) = rig.turn().await;
+            assert!(had_error);
+            assert!(final_text.is_empty() && streamed.is_empty());
+            assert!(!is_final(&events));
+            let (failure, renew_error) = api_error_of(&events).expect("the failure is reported");
+            assert_eq!(failure.kind, ApiFailureKind::Http);
+            assert_eq!(failure.status, Some(429));
+            assert_eq!(failure.detail.as_deref(), Some("rate limit exceeded, try again"));
+            assert!(renew_error.is_none(), "no swap was attempted");
+            assert_eq!(
+                rig.next_request().api_key.as_deref(),
+                Some("gw_test_old_key_000000")
+            );
+            assert!(rig.model_requests.try_recv().is_err(), "the request was not retried");
+            assert_eq!(pixie_gateway::current().unwrap().key, "gw_test_old_key_000000");
+            assert_eq!(
+                rig.session.last_error(),
+                Some("Anthropic API error (429): rate limit exceeded, try again")
+            );
+            // The stand-in gateway would have handed out a key, but it was never asked.
+            assert!(!rig.gateway_was_asked(), "a rate limit is not a key problem");
+            rig.cleanup();
+
+            let mut rig = on_gateway_key(
+                vec![
+                    Reply::Error(
+                        429,
+                        r#"{"type":"error","error":{"type":"rate_limit_error","message":"这把钥匙的额度用完了"}}"#,
+                    ),
+                    Reply::Text("fresh quota"),
+                ],
+                Some("gw_test_fresh_key_222222"),
+            )
+            .await;
+            let (final_text, had_error, events, _) = rig.turn().await;
+            assert_eq!(final_text, "fresh quota");
+            assert!(!had_error);
+            assert!(api_error_of(&events).is_none());
+            assert_eq!(
+                rig.next_request().api_key.as_deref(),
+                Some("gw_test_old_key_000000")
+            );
+            assert_eq!(
+                rig.next_request().api_key.as_deref(),
+                Some("gw_test_fresh_key_222222")
+            );
+            assert!(rig.gateway_was_asked());
+            rig.cleanup();
+
+        });
+    }
+
+    /// When the swap fails (e.g. the daily key allowance is used up) the old key
+    /// is kept, nothing is retried, and the user learns both halves.
+    #[test]
+    fn a_failed_swap_keeps_the_old_key_and_reports_why() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![REJECTED, Reply::Text("never reached")], None).await;
+            let (final_text, had_error, events, _) = rig.turn().await;
+
+            assert!(had_error);
+            assert!(final_text.is_empty());
+            let (failure, renew_error) = api_error_of(&events).expect("the failure is reported");
+            assert_eq!(failure.status, Some(401));
+            assert_eq!(
+                failure.detail.as_deref(),
+                Some("Invalid or disabled API key")
+            );
+            // The swap's own reason travels along...
+            assert!(
+                renew_error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Cannot reach"),
+                "{renew_error:?}"
+            );
+            // ...and is also what the gateway status shows, next to the kept key.
+            let status = pixie_gateway::build_status();
+            assert!(status.has_key);
+            assert_eq!(
+                status.key_mask.as_deref(),
+                Some(mask_key("gw_test_old_key_000000").as_str())
+            );
+            assert_eq!(
+                status.error_code,
+                Some(pixie_gateway::GatewayErrorCode::Unreachable)
+            );
+
+            assert_eq!(
+                rig.next_request().api_key.as_deref(),
+                Some("gw_test_old_key_000000")
+            );
+            assert!(
+                rig.model_requests.try_recv().is_err(),
+                "the request was not retried"
+            );
+            assert_eq!(
+                pixie_gateway::current().unwrap().key,
+                "gw_test_old_key_000000"
+            );
+            assert_eq!(
+                pixie_gateway::load_from_dir(&rig.dir).unwrap().key,
+                "gw_test_old_key_000000"
+            );
+            rig.cleanup();
+        });
+    }
+
+    /// The user's own key is theirs to fix: a 401 on it is reported, never swapped.
+    #[test]
+    fn a_custom_key_is_never_swapped() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (model, mut model_requests) = scripted_model(vec![REJECTED]).await;
+            custom_config(&[
+                ("ANTHROPIC_API_KEY", "sk-user-own-key"),
+                ("ANTHROPIC_BASE_URL", &model),
+                ("ANTHROPIC_MODEL", "my-model"),
+            ]);
+            let dir = test_support::temp_dir();
+            let mut session =
+                BuiltinSession::new(None, None, &dir.to_string_lossy(), &resolve_config());
+            let mut events = Vec::new();
+            let (_, had_error) = session
+                .run_turn("hello", &[], |evt| events.push(evt))
+                .await
+                .unwrap();
+
+            assert!(had_error);
+            let (failure, renew_error) = api_error_of(&events).expect("the failure is reported");
+            assert_eq!(failure.status, Some(401));
+            assert!(renew_error.is_none());
+            let request = model_requests.try_recv().unwrap();
+            assert_eq!(request.api_key.as_deref(), Some("sk-user-own-key"));
+            assert_eq!(request.model.as_deref(), Some("my-model"));
+            assert!(
+                pixie_gateway::current().is_none(),
+                "no gateway key was ever claimed"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// The swap happens where the turn broke off: what the turn produced before
+    /// the failure is kept, the prompt is not sent twice and the answer is not
+    /// restarted from scratch.
+    #[test]
+    fn a_retry_continues_the_turn_instead_of_restarting_it() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(
+                vec![
+                    Reply::ToolCall("Let me look."),
+                    REJECTED,
+                    Reply::Text("All done."),
+                ],
+                Some("gw_test_fresh_key_333333"),
+            )
+            .await;
+            let (final_text, had_error, events, streamed) = rig.turn().await;
+
+            assert!(!had_error);
+            assert_eq!(final_text, "All done.");
+            // Text streamed before the failure is shown once, not again.
+            assert_eq!(streamed, "Let me look.All done.");
+            assert!(api_error_of(&events).is_none());
+
+            let first = rig.next_request();
+            let failed = rig.next_request();
+            let retried = rig.next_request();
+            assert!(
+                rig.model_requests.try_recv().is_err(),
+                "exactly three model requests"
+            );
+
+            // Same key for both requests before the swap, the fresh one after.
+            assert_eq!(first.api_key, failed.api_key);
+            assert_eq!(retried.api_key.as_deref(), Some("gw_test_fresh_key_333333"));
+
+            // The failed request and the retry carry the same conversation: prompt,
+            // the tool call and its result — no second prompt, no empty assistant turn.
+            assert_eq!(first.roles(), ["user"]);
+            assert_eq!(failed.roles(), ["user", "assistant", "user"]);
+            assert_eq!(retried.roles(), ["user", "assistant", "user"]);
+            assert_eq!(failed.messages, retried.messages);
+            assert_eq!(
+                retried.messages[1]["content"][0]["text"],
+                json!("Let me look.")
+            );
+            assert_eq!(retried.messages[1]["content"][1]["type"], json!("tool_use"));
+            assert_eq!(
+                retried.messages[2]["content"][0]["type"],
+                json!("tool_result")
+            );
+            rig.cleanup();
+        });
+    }
+
+    /// A turn that stays failed must not leave an unanswered prompt or an empty
+    /// assistant turn in the transcript, and the next turn still works.
+    #[test]
+    fn a_failed_turn_leaves_no_unanswered_prompt_behind() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(
+                vec![
+                    Reply::Error(
+                        500,
+                        r#"{"type":"error","error":{"type":"api_error","message":"upstream is down"}}"#,
+                    ),
+                    Reply::Text("second turn"),
+                ],
+                None,
+            )
+            .await;
+            let (_, had_error, events, _) = rig.turn().await;
+            assert!(had_error);
+            assert!(!is_final(&events));
+            let (failure, renew_error) = api_error_of(&events).expect("the failure is reported");
+            // A 5xx is not the key's fault: no swap, no retry.
+            assert_eq!(failure.status, Some(500));
+            assert_eq!(failure.detail.as_deref(), Some("upstream is down"));
+            assert!(renew_error.is_none());
+            assert!(rig.transcript().is_empty(), "{:?}", rig.transcript());
+            assert!(!rig.gateway_was_asked(), "a 5xx is not a key problem");
+
+            // The next turn starts from the real history, not from the failed prompt.
+            let (final_text, had_error, _, _) = rig.turn().await;
+            assert_eq!(final_text, "second turn");
+            assert!(!had_error);
+            rig.next_request();
+            assert_eq!(rig.next_request().roles(), ["user"]);
+            assert_eq!(rig.transcript().len(), 2);
+            rig.cleanup();
+
+        });
+    }
+
+    /// Switching between custom and automatic (or another session renewing the
+    /// key) applies to an existing conversation on its next turn.
+    #[test]
+    fn an_existing_session_picks_up_a_changed_configuration() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (model, mut model_requests) = scripted_model(vec![
+                Reply::Text("custom"),
+                Reply::Text("gateway"),
+                Reply::Text("default"),
+                Reply::Text("other model"),
+            ])
+            .await;
+            custom_config(&[
+                ("ANTHROPIC_API_KEY", "sk-user"),
+                ("ANTHROPIC_BASE_URL", &model),
+            ]);
+            let dir = test_support::temp_dir();
+            let mut session =
+                BuiltinSession::new(None, None, &dir.to_string_lossy(), &resolve_config());
+
+            session.refresh_config(None);
+            assert_eq!(session.config.source, ModelSource::User);
+            assert_eq!(refreshed_turn(&mut session, None).await.0, "custom");
+            let request = model_requests.try_recv().unwrap();
+            assert_eq!(request.api_key.as_deref(), Some("sk-user"));
+            assert_eq!(request.model.as_deref(), Some(DEFAULT_MODEL));
+
+            // The user clears the custom model: back to the gateway key, same transcript.
+            pixie_gateway::set_current(Some(gateway_cfg(&model, "gw_test_after_custom")));
+            custom_config(&[]);
+            assert_eq!(refreshed_turn(&mut session, None).await.0, "gateway");
+            let request = model_requests.try_recv().unwrap();
+            assert_eq!(request.api_key.as_deref(), Some("gw_test_after_custom"));
+            assert_eq!(request.model.as_deref(), Some("standard"));
+            // The transcript survived the switch.
+            assert_eq!(request.roles(), ["user", "assistant", "user"]);
+
+            // A per-conversation model override is applied on top.
+            assert_eq!(
+                refreshed_turn(&mut session, Some("builtin")).await.0,
+                "default"
+            );
+            assert_eq!(
+                model_requests.try_recv().unwrap().model.as_deref(),
+                Some("standard")
+            );
+            assert_eq!(
+                refreshed_turn(&mut session, Some("other-model")).await.0,
+                "other model"
+            );
+            assert_eq!(
+                model_requests.try_recv().unwrap().model.as_deref(),
+                Some("other-model")
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

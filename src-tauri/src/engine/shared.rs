@@ -29,6 +29,15 @@ pub fn get_model_config_value(engine: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Tests only: the engine model configs are one global, so every test that
+/// changes them (here, `engine::builtin`, `pixie_gateway`) shares this lock and
+/// clears the config when it finishes.
+#[cfg(test)]
+pub(crate) fn lock_model_configs_for_tests() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: StdMutex<()> = StdMutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub const MAX_TOOL_RESULT_CHARS: usize = 8_000;
 
 pub fn truncate_text(text: &str, max: usize) -> String {
