@@ -1,4 +1,5 @@
 import { useState, useMemo, useEffect, useRef, memo } from "react";
+import { useTranslation } from "react-i18next";
 import type { ConversationEntry } from "../hooks/useChat";
 import type { WorkspaceState, AgentEngineId, EngineModelConfigs } from "../types";
 import NewAgentModal from "./NewAgentModal";
@@ -18,6 +19,7 @@ interface SidebarProps {
   onSetWorkspaceFilter: (id: string | null) => void;
   onOpenSettings: () => void;
   onOpenTasks: () => void;
+  onOpenRemote: () => void;
   isOpen: boolean;
   onClose: () => void;
   defaultEngine: AgentEngineId;
@@ -271,6 +273,7 @@ export default function Sidebar({
   onSetWorkspaceFilter,
   onOpenSettings,
   onOpenTasks,
+  onOpenRemote,
   isOpen,
   onClose,
   defaultEngine,
@@ -279,6 +282,7 @@ export default function Sidebar({
   readyEngineIds,
   defaultWorkspacePath,
 }: SidebarProps) {
+  const { t } = useTranslation();
   const [search, setSearch] = useState("");
   const [wsPendingRemove, setWsPendingRemove] = useState<string | null>(null);
   const [wsDropdownOpen, setWsDropdownOpen] = useState(false);
@@ -607,6 +611,18 @@ export default function Sidebar({
               </svg>
             </button>
           </div>
+          <button
+            onClick={onOpenRemote}
+            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs transition-colors"
+          >
+            {/* 显示器 + 连接图标 */}
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+              <rect x="1" y="2" width="12" height="8" rx="1.2" stroke="currentColor" strokeWidth="1.2" />
+              <path d="M5.5 12.5h3M7 10v2.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+              <path d="M3.2 6.2 4.6 4.6l1.4 1.6M10.8 5.8 9.4 7.4 8 5.8" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            {t("sidebar.remote")}
+          </button>
           <button
             onClick={onOpenTasks}
             className="w-full flex items-center gap-2 px-3 py-2 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs transition-colors"

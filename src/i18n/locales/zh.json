@@ -32,6 +32,7 @@
     "addWorkspace": "添加工作区",
     "settings": "设置",
     "tasks": "计划任务",
+    "remote": "远程办公",
     "noWorkspaces": "暂无工作区",
     "recentChats": "最近对话"
   },
@@ -103,6 +104,32 @@
     "placeholder": "搜索笔记和对话...",
     "noResults": "未找到结果",
     "openInObsidian": "在 Obsidian 中打开"
+  },
+  "remote": {
+    "title": "远程办公",
+    "pasteHint": "粘贴电脑上给出的配对链接（Pixie 桌面端或 p2p-screen 宿主窗口里复制），连接后可以查看和操作那台电脑。",
+    "placeholder": "https://…/pair?r=…&k=… 或 http://192.168.…/pair?r=…",
+    "paste": "粘贴",
+    "connect": "连接到电脑",
+    "disconnect": "断开",
+    "fullscreen": "全屏",
+    "exitFullscreen": "退出全屏",
+    "saved": "已保存到 Pixie 远程办公文件夹：{{name}}",
+    "helpTitle": "怎么用",
+    "helpStep1": "1. 在电脑上打开 Pixie（或 p2p-screen），开启屏幕共享，复制它给出的配对链接。",
+    "helpStep2": "2. 把链接粘贴到上面，点「连接到电脑」，输入电脑上显示的 6 位配对码。",
+    "helpStep3": "3. 连上后可看画面、键鼠操作、双向剪贴板和传文件；文件保存在本应用的远程办公文件夹。",
+    "errors": {
+      "empty": "请先粘贴配对链接",
+      "bad-url": "这不像一个地址，请检查后重试",
+      "bad-scheme": "地址应该以 http、https、ws 或 wss 开头",
+      "no-room": "地址里没有房间 ID（r）",
+      "bad-room": "房间 ID 应该是 16 个字符（小写字母和数字 2–7）",
+      "legacy-key": "这是旧版电脑端的配对地址：请先把电脑端更新，再重新复制地址",
+      "bad-token": "配对令牌格式不对（应该是 22 个字符）",
+      "bad-guest": "访客凭据格式不对（应该是 16 个字符）",
+      "bad-signal": "信令地址格式不对"
+    }
   },
   "language": {
     "title": "语言",

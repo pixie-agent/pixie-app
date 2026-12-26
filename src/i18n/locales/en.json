@@ -32,6 +32,7 @@
     "addWorkspace": "Add Workspace",
     "settings": "Settings",
     "tasks": "Scheduled Tasks",
+    "remote": "Remote Office",
     "noWorkspaces": "No workspaces yet",
     "recentChats": "Recent chats"
   },
@@ -103,6 +104,32 @@
     "placeholder": "Search notes and conversations...",
     "noResults": "No results found",
     "openInObsidian": "Open in Obsidian"
+  },
+  "remote": {
+    "title": "Remote Office",
+    "pasteHint": "Paste the pairing link shown on the computer (copied from Pixie desktop or the p2p-screen host window) to view and control that computer.",
+    "placeholder": "https://…/pair?r=…&k=… or http://192.168.…/pair?r=…",
+    "paste": "Paste",
+    "connect": "Connect to Computer",
+    "disconnect": "Disconnect",
+    "fullscreen": "Fullscreen",
+    "exitFullscreen": "Exit Fullscreen",
+    "saved": "Saved to the Pixie Remote Office folder: {{name}}",
+    "helpTitle": "How to use",
+    "helpStep1": "1. On the computer, open Pixie (or p2p-screen), start screen sharing, and copy the pairing link it shows.",
+    "helpStep2": "2. Paste the link above and tap \"Connect to Computer\", then enter the 6-digit code shown on the computer.",
+    "helpStep3": "3. Once connected you can see the screen, use mouse and keyboard, share the clipboard and transfer files. Files are saved in this app's Remote Office folder.",
+    "errors": {
+      "empty": "Paste a pairing link first",
+      "bad-url": "This doesn't look like an address. Please check and try again",
+      "bad-scheme": "The address should start with http, https, ws or wss",
+      "no-room": "The address has no room ID (r)",
+      "bad-room": "The room ID should be 16 characters (lowercase letters and digits 2–7)",
+      "legacy-key": "This is a legacy pairing address: please update the host first and copy the address again",
+      "bad-token": "The pairing token is malformed (should be 22 characters)",
+      "bad-guest": "The guest credential is malformed (should be 16 characters)",
+      "bad-signal": "The signaling address is malformed"
+    }
   },
   "language": {
     "title": "Language",

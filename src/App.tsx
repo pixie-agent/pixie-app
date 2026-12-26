@@ -14,6 +14,7 @@ import EngineBadge from "./components/EngineBadge";
 const ChatView = lazy(() => import("./components/ChatView"));
 const Settings = lazy(() => import("./components/Settings"));
 const ScheduledTasksPanel = lazy(() => import("./components/ScheduledTasksPanel"));
+const RemoteOffice = lazy(() => import("./components/RemoteOffice"));
 const FileExplorer = lazy(() => import("./components/RightPanel"));
 const SearchPalette = lazy(() => import("./components/SearchPalette"));
 import { useScheduledTasks } from "./hooks/useScheduledTasks";
@@ -240,7 +241,7 @@ function AppShell() {
   const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
   // Which full-page view the main column shows. The sidebar buttons switch
   // this; New Agent / selecting a conversation returns to "chat".
-  const [mainView, setMainView] = useState<"chat" | "tasks" | "settings">("chat");
+  const [mainView, setMainView] = useState<"chat" | "tasks" | "settings" | "remote">("chat");
   const [theme, setTheme] = useState<"dark" | "light">(() => getConfig().theme);
   const [systemPrompt, setSystemPrompt] = useState(() => getConfig().systemPrompt);
   const [engineModelConfigs, setEngineModelConfigs] = useState<EngineModelConfigs>(
@@ -599,6 +600,7 @@ ${entries}
         onSetWorkspaceFilter={setWorkspaceFilter}
         onOpenSettings={() => { setMainView("settings"); if (isMobile) setSidebarOpen(false); }}
         onOpenTasks={() => { setMainView("tasks"); if (isMobile) setSidebarOpen(false); }}
+        onOpenRemote={() => { setMainView("remote"); if (isMobile) setSidebarOpen(false); }}
         isOpen={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
       />
@@ -800,6 +802,12 @@ ${entries}
             }}
             onClose={() => setMainView("chat")}
           />
+          </Suspense>
+        )}
+
+        {mainView === "remote" && (
+          <Suspense fallback={<LoadingPanel />}>
+            <RemoteOffice onClose={() => setMainView("chat")} />
           </Suspense>
         )}
 

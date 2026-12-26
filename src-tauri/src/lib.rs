@@ -1,4 +1,5 @@
 mod engine;
+mod remote;
 mod search;
 mod summarizer;
 
@@ -1770,6 +1771,7 @@ pub fn run() {
             initialize_kb_vault,
             search_kb,
             backfill_list,
+            remote::remote_parse_pair_link,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
