@@ -66,6 +66,39 @@ pub enum ModelSource {
     Missing,
 }
 
+/// How a session asks the model to think.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThinkingMode {
+    /// The session's thinking level, sent with every request.
+    level: ThinkingLevel,
+    /// Ask for Anthropic's adaptive thinking (`thinking: adaptive` +
+    /// `output_config.effort`) instead of a token budget.
+    force_adaptive: bool,
+}
+
+impl ModelSource {
+    /// The thinking setting that goes with the source.
+    fn thinking(self) -> ThinkingMode {
+        match self {
+            // The gateway's `standard` tier can land on a model that refuses to
+            // run with thinking off (MiniMax-M4: "requires adaptive thinking;
+            // thinking.type=disabled is not allowed"), so a gateway session
+            // always asks for adaptive thinking — at the low effort, like
+            // Roam's default.
+            ModelSource::Gateway => ThinkingMode {
+                level: ThinkingLevel::Low,
+                force_adaptive: true,
+            },
+            // The user's own endpoint may not know `thinking` or
+            // `output_config` at all: thinking stays off, as before.
+            ModelSource::User | ModelSource::Missing => ThinkingMode {
+                level: ThinkingLevel::Off,
+                force_adaptive: false,
+            },
+        }
+    }
+}
+
 /// Priority: the user's own configuration > gateway key > not configured.
 fn pick_source(has_user_value: impl Fn(&str) -> bool, gateway_present: bool) -> ModelSource {
     if CONFIG_KEYS.iter().any(|key| has_user_value(key)) {
@@ -375,12 +408,19 @@ impl BuiltinSession {
         config: &ResolvedModel,
     ) -> Self {
         let model_id = effective_model(model, &config.model);
-        let resolved = resolve_builtin_model(&model_id, config.base_url.as_deref());
+        let thinking = config.source.thinking();
+        let resolved = resolve_builtin_model(&model_id, config.base_url.as_deref(), thinking);
         log::info!(
-            "[builtin] new session: model={}, base_url={}, source={:?}, cwd={}",
+            "[builtin] new session: model={}, base_url={}, source={:?}, thinking={:?}{}, cwd={}",
             resolved.id,
             resolved.base_url,
             config.source,
+            thinking.level,
+            if thinking.force_adaptive {
+                " (adaptive)"
+            } else {
+                ""
+            },
             cwd
         );
 
@@ -408,7 +448,7 @@ impl BuiltinSession {
             PathBuf::from(cwd),
             system,
             resolved,
-            ThinkingLevel::Off,
+            thinking.level,
             tools,
             reqwest::Client::new(),
         );
@@ -432,7 +472,8 @@ impl BuiltinSession {
 
     fn apply(&mut self, config: ResolvedModel, model: Option<&str>) {
         let model_id = effective_model(model, &config.model);
-        let resolved = resolve_builtin_model(&model_id, config.base_url.as_deref());
+        let thinking = config.source.thinking();
+        let resolved = resolve_builtin_model(&model_id, config.base_url.as_deref(), thinking);
         let api_key = (!config.api_key.is_empty()).then(|| config.api_key.clone());
         if self.session.model.id != resolved.id
             || self.session.model.base_url != resolved.base_url
@@ -445,6 +486,24 @@ impl BuiltinSession {
                 config.source
             );
         }
+        if self.session.thinking != thinking.level
+            || self.session.model.force_adaptive_thinking != thinking.force_adaptive
+        {
+            log::info!(
+                "[builtin] session now thinks with {:?}{} (source={:?})",
+                thinking.level,
+                if thinking.force_adaptive {
+                    " (adaptive)"
+                } else {
+                    ""
+                },
+                config.source
+            );
+        }
+        // The model and the thinking level follow the source together: a model
+        // reached through the gateway must be asked for adaptive thinking, and
+        // the user's own endpoint must not be sent fields it may not know.
+        self.session.thinking = thinking.level;
         self.session.model = resolved;
         self.session.api_key = api_key;
         self.config = config;
@@ -852,10 +911,10 @@ fn map_agent_event(
     }
 }
 
-/// Resolve the model from a model ID + base URL.
+/// Resolve the model from a model ID + base URL, thinking as `thinking` says.
 /// For the builtin engine, we use the provided model ID directly (no registry lookup).
 /// The model ID should already be resolved to a real Anthropic model ID by the caller.
-fn resolve_builtin_model(model_id: &str, base_url: Option<&str>) -> Model {
+fn resolve_builtin_model(model_id: &str, base_url: Option<&str>, thinking: ThinkingMode) -> Model {
     // Resolve base_url with fallback chain
     let base_url = base_url
         .map(|u| u.trim().trim_end_matches('/').to_string())
@@ -880,7 +939,7 @@ fn resolve_builtin_model(model_id: &str, base_url: Option<&str>) -> Model {
         context_window: 200_000,
         base_url,
         reasoning: true, // Enable reasoning for better performance
-        force_adaptive_thinking: false,
+        force_adaptive_thinking: thinking.force_adaptive,
         supports_temperature: false,
         input_cost_per_mtok: 3.0,
         output_cost_per_mtok: 15.0,
@@ -1201,6 +1260,10 @@ mod tests {
         model: Option<String>,
         /// The conversation the request carried (`messages` of the body).
         messages: Vec<serde_json::Value>,
+        /// The body's `thinking` object (`Null` when the body has none).
+        thinking: serde_json::Value,
+        /// The body's `output_config` object (`Null` when the body has none).
+        output_config: serde_json::Value,
     }
 
     impl Seen {
@@ -1210,6 +1273,19 @@ mod tests {
                 .iter()
                 .map(|m| m["role"].as_str().unwrap_or(""))
                 .collect()
+        }
+
+        /// The request asks for adaptive thinking at `effort`, the way a model
+        /// behind the gateway is meant to be asked.
+        fn asks_adaptive(&self, effort: &str) -> bool {
+            self.thinking == json!({"type":"adaptive","display":"summarized","effort":effort})
+                && self.output_config == json!({ "effort": effort })
+        }
+
+        /// The request turns thinking off and sends no effort, the way the
+        /// user's own endpoint is meant to be asked.
+        fn asks_thinking_off(&self) -> bool {
+            self.thinking == json!({ "type": "disabled" }) && self.output_config.is_null()
         }
     }
 
@@ -1305,6 +1381,8 @@ mod tests {
                     api_key,
                     model: body["model"].as_str().map(str::to_string),
                     messages: body["messages"].as_array().cloned().unwrap_or_default(),
+                    thinking: body["thinking"].clone(),
+                    output_config: body["output_config"].clone(),
                 });
 
                 let response = match reply {
@@ -1806,6 +1884,7 @@ mod tests {
                 Reply::Text("gateway"),
                 Reply::Text("default"),
                 Reply::Text("other model"),
+                Reply::Text("custom again"),
             ])
             .await;
             custom_config(&[
@@ -1822,6 +1901,8 @@ mod tests {
             let request = model_requests.try_recv().unwrap();
             assert_eq!(request.api_key.as_deref(), Some("sk-user"));
             assert_eq!(request.model.as_deref(), Some(DEFAULT_MODEL));
+            // The user's own endpoint: thinking off, no effort fields.
+            assert!(request.asks_thinking_off(), "{:?}", request);
 
             // The user clears the custom model: back to the gateway key, same transcript.
             pixie_gateway::set_current(Some(gateway_cfg(&model, "gw_test_after_custom")));
@@ -1832,6 +1913,10 @@ mod tests {
             assert_eq!(request.model.as_deref(), Some("standard"));
             // The transcript survived the switch.
             assert_eq!(request.roles(), ["user", "assistant", "user"]);
+            // The thinking setting switched with the source.
+            assert!(request.asks_adaptive("low"), "{:?}", request);
+            assert_eq!(session.session.thinking, ThinkingLevel::Low);
+            assert!(session.session.model.force_adaptive_thinking);
 
             // A per-conversation model override is applied on top.
             assert_eq!(
@@ -1846,11 +1931,105 @@ mod tests {
                 refreshed_turn(&mut session, Some("other-model")).await.0,
                 "other model"
             );
-            assert_eq!(
-                model_requests.try_recv().unwrap().model.as_deref(),
-                Some("other-model")
-            );
+            let request = model_requests.try_recv().unwrap();
+            assert_eq!(request.model.as_deref(), Some("other-model"));
+            assert!(request.asks_adaptive("low"), "{:?}", request);
+
+            // Back to the user's own endpoint: thinking off again, same transcript.
+            custom_config(&[
+                ("ANTHROPIC_API_KEY", "sk-user"),
+                ("ANTHROPIC_BASE_URL", &model),
+            ]);
+            assert_eq!(refreshed_turn(&mut session, None).await.0, "custom again");
+            let request = model_requests.try_recv().unwrap();
+            // Four turns of history, then the new prompt.
+            assert_eq!(request.roles().len(), 9);
+            assert!(request.asks_thinking_off(), "{:?}", request);
+            assert_eq!(session.session.thinking, ThinkingLevel::Off);
+            assert!(!session.session.model.force_adaptive_thinking);
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    /// A model behind the gateway may refuse to run with thinking off (MiniMax-M4
+    /// answers 400 "requires adaptive thinking"), so a gateway session asks for
+    /// adaptive thinking at the low effort — on the wire and in the session.
+    #[test]
+    fn a_gateway_session_asks_for_adaptive_thinking_at_low_effort() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![Reply::Text("好")], None).await;
+            assert_eq!(rig.session.session.thinking, ThinkingLevel::Low);
+            assert!(rig.session.session.model.force_adaptive_thinking);
+            assert_eq!(refreshed_turn(&mut rig.session, None).await.0, "好");
+            let request = rig.next_request();
+            assert!(
+                request.asks_adaptive("low"),
+                "thinking={}, output_config={}",
+                request.thinking,
+                request.output_config
+            );
+            // Still so once the configuration was applied afresh.
+            assert_eq!(rig.session.session.thinking, ThinkingLevel::Low);
+            assert!(rig.session.session.model.force_adaptive_thinking);
+            rig.cleanup();
+        });
+    }
+
+    /// The user's own endpoint is asked as before: thinking off, no effort
+    /// fields it may not know.
+    #[test]
+    fn a_custom_session_keeps_thinking_off() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (model, mut model_requests) = scripted_model(vec![Reply::Text("custom")]).await;
+            custom_config(&[
+                ("ANTHROPIC_API_KEY", "sk-user-own-key"),
+                ("ANTHROPIC_BASE_URL", &model),
+            ]);
+            let dir = test_support::temp_dir();
+            let config = resolve_config();
+            assert_eq!(config.source, ModelSource::User);
+            let mut session = BuiltinSession::new(None, None, &dir.to_string_lossy(), &config);
+            assert_eq!(session.session.thinking, ThinkingLevel::Off);
+            assert!(!session.session.model.force_adaptive_thinking);
+            assert_eq!(refreshed_turn(&mut session, None).await.0, "custom");
+            let request = model_requests.try_recv().unwrap();
+            assert!(
+                request.asks_thinking_off(),
+                "thinking={}, output_config={}",
+                request.thinking,
+                request.output_config
+            );
+            assert_eq!(session.session.thinking, ThinkingLevel::Off);
+            assert!(!session.session.model.force_adaptive_thinking);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// The thinking setting follows the model source, nothing else.
+    #[test]
+    fn thinking_follows_the_model_source() {
+        let off = ThinkingMode {
+            level: ThinkingLevel::Off,
+            force_adaptive: false,
+        };
+        assert_eq!(ModelSource::Missing.thinking(), off);
+        assert_eq!(ModelSource::User.thinking(), off);
+        assert_eq!(
+            ModelSource::Gateway.thinking(),
+            ThinkingMode {
+                level: ThinkingLevel::Low,
+                force_adaptive: true,
+            }
+        );
     }
 }
