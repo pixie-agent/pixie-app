@@ -97,15 +97,6 @@ interface SettingsProps {
   ) => void;
   /** Clears the custom model: back to the automatically claimed gateway key. */
   onResetCustomModel: () => void;
-  defaultWorkspacePath: string;
-  onPickDefaultWorkspace: () => void;
-  onResetDefaultWorkspace: () => void;
-  vaultPath: string | null;
-  onPickVault: () => void;
-  onResetVault: () => void;
-  defaultVaultPath: string | null;
-  onBackfill: () => void;
-  backfillStatus: string | null;
   onOpenTasks: () => void;
 }
 
@@ -118,23 +109,12 @@ export default function Settings({
   engineModelConfigs,
   onEngineModelConfigChange,
   onResetCustomModel,
-  defaultWorkspacePath,
-  onPickDefaultWorkspace,
-  onResetDefaultWorkspace,
-  vaultPath,
-  onPickVault,
-  onResetVault,
-  defaultVaultPath,
-  onBackfill,
-  backfillStatus,
   onOpenTasks,
 }: SettingsProps) {
   const { t } = useTranslation();
   const [page, setPage] = useState<"root" | "ai">("root");
   const [appVersion, setAppVersion] = useState("");
   const [styleOpen, setStyleOpen] = useState(false);
-  const [kbOpen, setKbOpen] = useState(false);
-  const [folderOpen, setFolderOpen] = useState(false);
   const [customExpanded, setCustomExpanded] = useState(false);
   const [lang, setLang] = useState(() => (localStorage.getItem("i18nextLng") ? i18n.language : "system"));
 
@@ -523,37 +503,6 @@ export default function Settings({
             </div>
           </div>
         )}
-        <button className="srow" onClick={() => setKbOpen((v) => !v)}>
-          <span className="si">🗂</span>
-          <span className="slabel">{t("settings.kb")}</span>
-          <span className="svalue">{vaultPath || defaultVaultPath || ""}</span>
-          <span className="chevron">{kbOpen ? "▾" : "▸"}</span>
-        </button>
-        {kbOpen && (
-          <div style={{ padding: "12px 16px 16px", background: "var(--surface)" }}>
-            <p className="sh-sub" style={{ marginBottom: 10 }}>
-              {t("settings.kbHint")}
-            </p>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-              <button className="btn btn-ghost btn-sm" onClick={onPickVault}>
-                {t("settings.folderChange")}
-              </button>
-              {vaultPath && (
-                <button className="btn btn-ghost btn-sm" onClick={onResetVault}>
-                  {t("settings.folderReset")}
-                </button>
-              )}
-              <button className="btn btn-ghost btn-sm" onClick={onBackfill}>
-                {t("settings.kbBackfill")}
-              </button>
-            </div>
-            {backfillStatus && (
-              <p className="sh-sub" style={{ color: "var(--accent)", marginTop: 8 }}>
-                {backfillStatus}
-              </p>
-            )}
-          </div>
-        )}
         <button className="srow" onClick={onOpenTasks}>
           <span className="si">⏰</span>
           <span className="slabel">{t("settings.tasksRow")}</span>
@@ -563,32 +512,6 @@ export default function Settings({
 
       <div className="seclabel">{t("settings.groupGeneral")}</div>
       <div className="row-group">
-        <button className="srow" onClick={() => setFolderOpen((v) => !v)}>
-          <span className="si">📁</span>
-          <span className="slabel">{t("settings.folder")}</span>
-          <span className="chevron">{folderOpen ? "▾" : "▸"}</span>
-        </button>
-        {folderOpen && (
-          <div style={{ padding: "12px 16px 16px", background: "var(--surface)" }}>
-            <p className="sh-sub" style={{ marginBottom: 10 }}>
-              {t("settings.folderHint")}
-            </p>
-            <p
-              className="sh-sub"
-              style={{ fontFamily: "ui-monospace, Menlo, monospace", marginBottom: 10 }}
-            >
-              {defaultWorkspacePath || "—"}
-            </p>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-              <button className="btn btn-ghost btn-sm" onClick={onPickDefaultWorkspace}>
-                {t("settings.folderChange")}
-              </button>
-              <button className="btn btn-ghost btn-sm" onClick={onResetDefaultWorkspace}>
-                {t("settings.folderReset")}
-              </button>
-            </div>
-          </div>
-        )}
         <div className="srow" style={{ cursor: "default" }}>
           <span className="si">🎨</span>
           <span className="slabel">{t("settings.appearance")}</span>

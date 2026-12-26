@@ -1,9 +1,10 @@
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { ScheduledTask, ScheduleSpec, TaskRunRecord, WorkspaceState } from "../types";
+import type { ScheduledTask, ScheduleSpec, TaskRunRecord } from "../types";
 
 interface ScheduledTasksPanelProps {
-  workspaces: WorkspaceState[];
+  /** The app's single working directory; new tasks run there. */
+  defaultWorkspacePath: string;
   tasks: ScheduledTask[];
   runs: TaskRunRecord[];
   onCreate: (input: {
@@ -121,7 +122,7 @@ function buildSpec(d: Draft): ScheduleSpec {
 }
 
 export default function ScheduledTasksPanel({
-  workspaces,
+  defaultWorkspacePath,
   tasks,
   runs,
   onCreate,
@@ -136,11 +137,6 @@ export default function ScheduledTasksPanel({
   const [error, setError] = useState<string | null>(null);
   const [expandedRun, setExpandedRun] = useState<string | null>(null);
 
-  const workspaceName = (path: string) =>
-    workspaces.find((w) => w.path === path)?.name ??
-    path.split("/").filter(Boolean).pop() ??
-    path;
-
   // Latest-first run history, capped for display.
   const recentRuns = useMemo(
     () =>
@@ -152,7 +148,7 @@ export default function ScheduledTasksPanel({
 
   const startNew = () => {
     setError(null);
-    setDraft(emptyDraft(workspaces[0]?.path ?? ""));
+    setDraft(emptyDraft(defaultWorkspacePath));
   };
 
   const saveDraft = async () => {
@@ -231,21 +227,6 @@ export default function ScheduledTasksPanel({
                   onChange={(e) => setDraft({ ...draft, name: e.target.value })}
                   placeholder={t("tasks.namePlaceholder")}
                 />
-              </div>
-
-              <div className="cfield">
-                <label>{t("tasks.workspace")}</label>
-                <select
-                  value={draft.workspace}
-                  onChange={(e) => setDraft({ ...draft, workspace: e.target.value })}
-                >
-                  {workspaces.length === 0 && <option value="">—</option>}
-                  {workspaces.map((w) => (
-                    <option key={w.path} value={w.path}>
-                      {w.name}
-                    </option>
-                  ))}
-                </select>
               </div>
 
               <div className="cfield">
@@ -357,7 +338,7 @@ export default function ScheduledTasksPanel({
         )}
 
         {!draft && (
-          <button className="btn btn-primary" style={{ width: "100%" }} onClick={startNew} disabled={workspaces.length === 0}>
+          <button className="btn btn-primary" style={{ width: "100%" }} onClick={startNew} disabled={!defaultWorkspacePath}>
             ＋ {t("tasks.create")}
           </button>
         )}
@@ -371,7 +352,6 @@ export default function ScheduledTasksPanel({
             </div>
           )}
           {tasks.map((task) => {
-            const wsMissing = !workspaces.some((w) => w.path === task.workspace);
             return (
               <div key={task.id} className="task-card">
                 <div className="t-head">
@@ -388,10 +368,6 @@ export default function ScheduledTasksPanel({
                 </div>
 
                 <div className="t-sub">
-                  <span style={wsMissing ? { color: "var(--danger)" } : undefined}>
-                    {wsMissing ? "⚠ " : "📁 "}
-                    {workspaceName(task.workspace)}
-                  </span>
                   <span>⏱ {scheduleLabel(task.schedule)}</span>
                   <span>
                     {t("tasks.nextRun")}: {relNext(task.next_run)}
@@ -447,9 +423,6 @@ export default function ScheduledTasksPanel({
                       {relAgo(r.finished_at, t)}
                     </span>
                   </button>
-                  <div className="t-sub">
-                    <span>📁 {workspaceName(r.workspace)}</span>
-                  </div>
                   {expandedRun === r.id && (
                     <div style={{ marginTop: 10, fontSize: 13 }}>
                       <div style={{ color: "var(--text-3)", fontSize: 12, marginBottom: 4 }}>

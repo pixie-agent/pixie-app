@@ -1,10 +1,8 @@
 import { useState, useEffect, useCallback, useRef, lazy, Suspense, useSyncExternalStore } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-shell";
 import { useTranslation } from "react-i18next";
 import InputBar from "./components/InputBar";
 import HistorySheet from "./components/HistorySheet";
-import WorkspaceSheet from "./components/WorkspaceSheet";
 import PreviewSheet from "./components/PreviewSheet";
 import { useChat, type ConversationEntry } from "./hooks/useChat";
 import {
@@ -18,7 +16,7 @@ import {
 import i18n from "./i18n";
 
 // Lazy-load heavy panels that aren't needed on initial render or during
-// workspace/conversation switches.
+// conversation switches.
 const ChatView = lazy(() => import("./components/ChatView"));
 const Settings = lazy(() => import("./components/Settings"));
 const ScheduledTasksPanel = lazy(() => import("./components/ScheduledTasksPanel"));
@@ -26,18 +24,16 @@ const SearchPalette = lazy(() => import("./components/SearchPalette"));
 import { useScheduledTasks } from "./hooks/useScheduledTasks";
 import type {
   EngineModelConfigs,
-  KbSearchResult,
   PreviewRequest,
   PreviewTarget,
   TaskRunRecord,
 } from "./types";
-import { bootstrap, getConfig, getHistory, updateConfig } from "./lib/storage";
+import { bootstrap, getConfig, updateConfig } from "./lib/storage";
 import { LANGUAGE_NAMES, SUPPORTED_LANGUAGES } from "./i18n";
 
 // Brand mark — same art as the app/README icon.
 const iconUrl = new URL("./assets/icon.svg", import.meta.url).href;
 const WELCOME_FLAG = "pixie.welcomed";
-const KB_TOGGLE_KEY = "pixie.kbEnabled";
 
 type ThemeSetting = "system" | "dark" | "light";
 
@@ -144,18 +140,12 @@ function AppShell() {
     () => getConfig().engineModelConfigs,
   );
 
-  const [defaultVaultPath, setDefaultVaultPath] = useState<string | null>(null);
-  const [backfillStatus, setBackfillStatus] = useState<string | null>(null);
   // Composer drafts are kept per conversation (keyed by conversation id).
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [kbEnabled, setKbEnabled] = useState(
-    () => localStorage.getItem(KB_TOGGLE_KEY) === "1",
-  );
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [confirmState, setConfirmState] = useState<{
@@ -172,14 +162,9 @@ function AppShell() {
     generatingIds,
     defaultEngine,
     defaultWorkspacePath,
-    changeDefaultWorkspace,
-    workspaces,
     activeWorkspace,
-    activeWorkspaceId,
     error,
     claimGatewayKey,
-    addWorkspace,
-    selectWorkspace,
     createConversation,
     switchConversation,
     renameConversation,
@@ -205,13 +190,6 @@ function AppShell() {
   const claiming = useSyncExternalStore(subscribeGateway, gatewayClaiming);
   const gateway = useSyncExternalStore(subscribeGateway, gatewayStatus, gatewayStatus);
   const [quotaWarn, setQuotaWarn] = useState(false);
-
-  const handleToggleKb = useCallback(() => {
-    setKbEnabled((v) => {
-      localStorage.setItem(KB_TOGGLE_KEY, v ? "0" : "1");
-      return !v;
-    });
-  }, []);
 
   const showToast = useCallback((next: ToastState) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -270,13 +248,6 @@ function AppShell() {
     updateConfig({ engineModelConfigs });
   }, [engineModelConfigs]);
 
-  // Fetch the default vault path (data_dir/kb) from the backend once.
-  useEffect(() => {
-    invoke<string | null>("get_default_vault_path")
-      .then(setDefaultVaultPath)
-      .catch(() => setDefaultVaultPath(null));
-  }, []);
-
   const handleSystemPromptChange = useCallback((prompt: string) => setSystemPrompt(prompt), []);
   const handleEngineModelConfigChange = useCallback(
     (engine: keyof EngineModelConfigs, patch: Record<string, string | undefined>) => {
@@ -311,112 +282,6 @@ function AppShell() {
     if (activeConversation) setConversationModel(activeConversation.id, model);
   }, [activeConversation, setConversationModel]);
 
-  const handlePickDefaultWorkspace = useCallback(async () => {
-    try {
-      const path = await invoke<string | null>("pick_folder");
-      if (path) await changeDefaultWorkspace(path);
-    } catch { /* ignore */ }
-  }, [changeDefaultWorkspace]);
-  const handleResetDefaultWorkspace = useCallback(() => {
-    changeDefaultWorkspace(null);
-  }, [changeDefaultWorkspace]);
-
-  const handlePickVault = useCallback(async () => {
-    try {
-      const path = await invoke<string | null>("pick_folder");
-      if (path) {
-        updateConfig({ vaultPath: path });
-        invoke("initialize_kb_vault", { vaultPath: path }).catch(() => {});
-      }
-    } catch { /* ignore */ }
-  }, []);
-  const handleResetVault = useCallback(() => {
-    updateConfig({ vaultPath: null });
-  }, []);
-
-  const handleBackfill = useCallback(async () => {
-    setBackfillStatus(t("common.loading"));
-    try {
-      const vaultPath = getConfig().vaultPath ?? null;
-      const missing = await invoke<
-        { conversation_id: string; workspace_id: string; title: string }[]
-      >("backfill_list", { vaultPath });
-      if (missing.length === 0) {
-        setBackfillStatus(t("settings.kbHint"));
-        return;
-      }
-      setBackfillStatus(`${missing.length}`);
-      const history = getHistory();
-      let done = 0;
-      for (const entry of missing) {
-        const histEntry = history.find(
-          (h) => h.conversation.id === entry.conversation_id,
-        );
-        if (!histEntry) continue;
-        const conv = histEntry.conversation;
-        const parts: string[] = [];
-        for (const msg of conv.messages) {
-          if (msg.role === "system") continue;
-          const heading = msg.role === "user" ? "## User" : "## Assistant";
-          const subParts: string[] = [];
-          const text = msg.content.trim();
-          if (text) subParts.push(text);
-          if (msg.images?.length) {
-            subParts.push(msg.images.map((img: string) => `![[${img.split("/").pop() ?? img}]]`).join("\n"));
-          }
-          if (msg.tools?.length) {
-            subParts.push(msg.tools.map((tl: { name: string; rawInput?: string; input?: unknown; result?: string }) => {
-              let line = `> **🔧 ${tl.name}**`;
-              if (tl.rawInput) line += `\n> Input: \`${tl.rawInput.slice(0, 200)}\``;
-              else if (tl.input) line += `\n> Input: \`${JSON.stringify(tl.input).slice(0, 200)}\``;
-              if (tl.result) line += `\n> Result: ${tl.result.slice(0, 300)}`;
-              return line;
-            }).join("\n\n"));
-          }
-          if (msg.thinking?.trim()) {
-            subParts.push(`<details>\n<summary>Thinking</summary>\n\n${msg.thinking.trim()}\n\n</details>`);
-          }
-          if (subParts.length === 0) continue;
-          parts.push(`${heading}\n\n${subParts.join("\n\n")}`);
-        }
-        const transcript = parts.join("\n\n");
-        if (!transcript.trim()) continue;
-        try {
-          await invoke("summarize_conversation", {
-            conversationId: entry.conversation_id,
-            workspacePath: entry.workspace_id,
-            title: entry.title || null,
-            vaultPath,
-            engine: conv.engine ?? null,
-            transcript,
-            forceOverwrite: true,
-          });
-          done++;
-          setBackfillStatus(`${done}/${missing.length}`);
-        } catch {
-          // Skip failed entries.
-        }
-      }
-      setBackfillStatus(`${t("common.done")} ${done}/${missing.length}`);
-    } catch (e) {
-      setBackfillStatus(`${t("common.error")}: ${e}`);
-    }
-  }, [t]);
-
-  function stripHtmlTags(input: string): string {
-    return input.replace(/<\/?[^>]+>/g, " ");
-  }
-
-  function sanitizeKbText(input: string, maxChars: number): string {
-    let s = input ?? "";
-    s = s.replace(/<details\b[\s\S]*?<\/details>/gi, " ");
-    s = stripHtmlTags(s);
-    s = s.replace(/!\[\[[^\]]+?\]\]/g, " ");
-    s = s.replace(/\s+/g, " ").trim();
-    if (s.length > maxChars) s = s.slice(0, maxChars) + " …";
-    return s;
-  }
-
   // Open a URL from a chat message in the system browser; open a file in the
   // preview sheet.
   const handleOpenPreview = useCallback((req: PreviewRequest) => {
@@ -427,29 +292,6 @@ function AppShell() {
     const nonce = Date.now();
     setPreviewTarget({ kind: "file", path: req.path, nonce });
   }, []);
-
-  /** Format KB search results as a collapsible context block. */
-  function formatKbContext(results: KbSearchResult[]): string {
-    const entries = results
-      .slice(0, 3)
-      .map(
-        (r, i) => {
-          const title = sanitizeKbText(r.title ?? "Untitled", 120);
-          const date = sanitizeKbText(r.created?.split("T")[0] ?? "unknown date", 40);
-          const snippet = sanitizeKbText(r.snippet ?? "", 800);
-          return `<div class="kb-entry"><strong>${i + 1}. ${title}</strong> (${date})<br>${snippet}</div>`;
-        },
-      )
-      .join("\n");
-    return `\
-<details class="user-msg-details">
-<summary>${t("chat.kbContext", { count: results.length })}</summary>
-
-${entries}
-
-</details>
-`;
-  }
 
   const handleDeleteConversation = useCallback(
     (id: string) => {
@@ -472,7 +314,7 @@ ${entries}
   );
 
   // Per-conversation composer draft.
-  const draftKey = activeId ?? `ws:${activeWorkspaceId ?? ""}`;
+  const draftKey = activeId ?? "new";
   const draft = drafts[draftKey] ?? "";
   const handleDraftChange = useCallback(
     (value: string) => setDrafts((prev) => ({ ...prev, [draftKey]: value })),
@@ -544,15 +386,6 @@ ${entries}
             <circle cx="10" cy="10" r="7.5" stroke="currentColor" strokeWidth="1.6" />
             <path d="M10 6v4.2l2.8 1.8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
           </svg>
-        </button>
-        <button
-          className="chip"
-          onClick={() => setWorkspaceOpen(true)}
-          title={activeWorkspace?.path ?? t("workspace.title")}
-        >
-          <span>📁</span>
-          <span className="chip-label">{activeWorkspace?.name ?? t("workspace.mine")}</span>
-          <span style={{ fontSize: 10, opacity: 0.7 }}>▾</span>
         </button>
         <div style={{ flex: 1 }} />
         <button
@@ -653,6 +486,7 @@ ${entries}
             <ChatView
               conversation={activeConversation}
               isGenerating={isGenerating}
+              basePath={activeWorkspace?.path ?? null}
               onOpenPreview={handleOpenPreview}
               onRetryMessage={(convId, msgId) => void retryUserMessage(convId, msgId)}
               onDeleteMessage={(convId, msgId) => deleteMessage(convId, msgId)}
@@ -661,43 +495,16 @@ ${entries}
           </Suspense>
 
           <InputBar
-            onSend={(msg, images) => {
-              if (kbEnabled) {
-                void (async () => {
-                  try {
-                    const vaultPath = getConfig().vaultPath ?? null;
-                    const results = await invoke<KbSearchResult[]>("search_kb", {
-                      query: msg.trim(),
-                      vaultPath,
-                    });
-                    if (results.length > 0) {
-                      const ctx = formatKbContext(results);
-                      sendMessage(`${ctx}\n${msg}`, undefined, images);
-                      return;
-                    }
-                  } catch (e) {
-                    console.error("[kb-context] search failed:", e);
-                  }
-                  sendMessage(msg, undefined, images);
-                })();
-              } else {
-                sendMessage(msg, undefined, images);
-              }
-            }}
+            onSend={(msg, images) => sendMessage(msg, undefined, images)}
             onStop={() => stopGeneration()}
             isGenerating={isGenerating}
-            hasWorkspace={!!activeWorkspace}
-            onOpenWorkspace={() => setWorkspaceOpen(true)}
             value={draft}
             onChange={handleDraftChange}
             textareaRef={composerRef}
-            workspacePath={activeWorkspace?.path ?? null}
             engine={activeConversation?.engine}
             model={activeConversation?.model}
             onModelChange={handleModelChange}
             engineModelConfigs={engineModelConfigs}
-            kbEnabled={kbEnabled}
-            onToggleKb={handleToggleKb}
           />
         </>
       )}
@@ -705,7 +512,7 @@ ${entries}
       {mainView === "tasks" && (
         <Suspense fallback={<LoadingPanel />}>
           <ScheduledTasksPanel
-            workspaces={workspaces}
+            defaultWorkspacePath={defaultWorkspacePath}
             tasks={scheduledTasks}
             runs={taskRuns}
             onCreate={createTask}
@@ -753,15 +560,6 @@ ${entries}
             engineModelConfigs={engineModelConfigs}
             onEngineModelConfigChange={handleEngineModelConfigChange}
             onResetCustomModel={handleResetCustomModel}
-            defaultWorkspacePath={defaultWorkspacePath}
-            onPickDefaultWorkspace={handlePickDefaultWorkspace}
-            onResetDefaultWorkspace={handleResetDefaultWorkspace}
-            vaultPath={getConfig().vaultPath}
-            onPickVault={handlePickVault}
-            onResetVault={handleResetVault}
-            defaultVaultPath={defaultVaultPath}
-            onBackfill={handleBackfill}
-            backfillStatus={backfillStatus}
             onOpenTasks={() => setMainView("tasks")}
           />
         </Suspense>
@@ -785,22 +583,6 @@ ${entries}
           }}
           onRename={renameConversation}
           onDelete={handleDeleteConversation}
-        />
-      )}
-
-      {workspaceOpen && (
-        <WorkspaceSheet
-          key={activeWorkspaceId ?? "none"}
-          onClose={() => setWorkspaceOpen(false)}
-          workspaces={workspaces}
-          activeWorkspaceId={activeWorkspaceId}
-          onSelect={(id) => {
-            setMainView("chat");
-            selectWorkspace(id);
-            setWorkspaceOpen(false);
-          }}
-          onPickFolder={() => void addWorkspace()}
-          onOpenFile={(path) => handleOpenPreview({ kind: "file", path })}
         />
       )}
 

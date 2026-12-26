@@ -6,24 +6,28 @@ import MessageBubble from "./MessageBubble";
 interface ChatViewProps {
   conversation: Conversation | null;
   isGenerating: boolean;
+  /** The working directory — hidden from the UI, only used to strip absolute
+   *  path prefixes out of displayed tool details. */
+  basePath?: string | null;
   onOpenPreview: (req: PreviewRequest) => void;
   onRetryMessage: (convId: string, userMsgId: string) => void;
   onDeleteMessage: (convId: string, messageId: string) => void;
   onSuggestion: (text: string) => void;
 }
 
-/** Empty-chat suggestions; clicking one fills the composer (does not send). */
-const SUGGESTIONS: { icon: string; key: string; text: string }[] = [
-  { icon: "🗂", key: "sugg1", text: "帮我整理这个文件夹里的文件，按类型分类" },
-  { icon: "✍️", key: "sugg2", text: "帮我写一个新文件" },
-  { icon: "📝", key: "sugg3", text: "总结一下最近的改动" },
-  { icon: "🔍", key: "sugg4", text: "帮我查资料" },
+/** Empty-chat suggestions; the visible text is the inserted text (i18n'd). */
+const SUGGESTIONS: { icon: string; key: string }[] = [
+  { icon: "🗂", key: "sugg1" },
+  { icon: "✍️", key: "sugg2" },
+  { icon: "📝", key: "sugg3" },
+  { icon: "🔍", key: "sugg4" },
 ];
 
 /** The chat flow: messages, empty state, auto-follow scroll, jump-to-bottom. */
 export default function ChatView({
   conversation,
   isGenerating,
+  basePath,
   onOpenPreview,
   onRetryMessage,
   onDeleteMessage,
@@ -90,7 +94,7 @@ export default function ChatView({
                 <button
                   key={s.key}
                   className="sugg"
-                  onClick={() => onSuggestion(s.text)}
+                  onClick={() => onSuggestion(t(`chat.${s.key}`))}
                 >
                   <span className="si">{s.icon}</span>
                   <span>{t(`chat.${s.key}`)}</span>
@@ -115,6 +119,7 @@ export default function ChatView({
                 >
                   <MessageBubble
                     message={m}
+                    basePath={basePath}
                     onOpenPreview={onOpenPreview}
                     onRetry={
                       m.role === "user"

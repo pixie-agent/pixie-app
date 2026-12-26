@@ -23,6 +23,8 @@ import { open as shellOpen } from "@tauri-apps/plugin-shell";
 
 interface MessageBubbleProps {
   message: Message;
+  /** The working directory — its prefix is hidden from displayed tool text. */
+  basePath?: string | null;
   onOpenPreview: (t: PreviewRequest) => void;
   onRetry?: () => void;
   onDelete?: () => void;
@@ -54,81 +56,15 @@ function copyText(text: string): void {
   navigator.clipboard.writeText(text).catch(() => {});
 }
 
-/** Render user message content, detecting and collapsing KB context blocks. */
+/** Render user message content. Legacy messages may start with an injected
+ *  context block wrapped in <details>…</details>; it is no longer shown — only
+ *  the question the user actually typed. */
 function UserContent({ content }: { content: string }) {
-  const ctxMatch = content.match(/^<details\b[\s\S]*?<\/details>\s*/);
-  if (ctxMatch) {
-    const ctxRaw = ctxMatch[0];
-    const question = content.slice(ctxMatch[0].length);
-
-    const sanitizeKbSnippet = (snippet: string): string => {
-      let s = snippet ?? "";
-      s = s.replace(/<details\b[\s\S]*?<\/details>/gi, " ");
-      s = s.replace(/<\/?[^>]+>/g, " ");
-      s = s.replace(/!\[\[[^\]]+?\]\]/g, " ");
-      s = s.replace(/\s+/g, " ").trim();
-      return s;
-    };
-
-    const summaryMatch = ctxRaw.match(/<summary>(.*?)<\/summary>/);
-    const summary = summaryMatch?.[1] ?? "";
-
-    const entries = [...ctxRaw.matchAll(
-      /<div class="kb-entry"><strong>([\d]+)\. (.*?)<\/strong>\s*\((.*?)\)<br>(.*?)<\/div>/g
-    )].map((m) => ({
-      index: m[1],
-      title: m[2],
-      date: m[3],
-      snippet: sanitizeKbSnippet(m[4]),
-    }));
-
-    return <KbContextBlock summary={summary} entries={entries} question={question} />;
-  }
-
-  return <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0 }}>{content}</p>;
-}
-
-/** Collapsible knowledge base context block — pure React, no innerHTML. */
-function KbContextBlock({
-  summary,
-  entries,
-  question,
-}: {
-  summary: string;
-  entries: { index: string; title: string; date: string; snippet: string }[];
-  question: string;
-}) {
-  const [open, setOpen] = useState(false);
-
+  const stripped = content.replace(/^<details\b[\s\S]*?<\/details>\s*/, "").trim();
   return (
-    <div>
-      <button
-        onClick={() => setOpen((v) => !v)}
-        className="user-msg-details"
-        style={{ background: "none", border: "none", padding: 0 }}
-      >
-        {open ? "▼" : "▶"} {summary}
-      </button>
-      {open && (
-        <div style={{ margin: "6px 0 2px" }}>
-          {entries.map((e) => (
-            <div key={e.index} className="kb-entry">
-              <strong>
-                {e.index}. {e.title}
-              </strong>{" "}
-              ({e.date})
-              <br />
-              <span title={e.snippet}>{e.snippet}</span>
-            </div>
-          ))}
-        </div>
-      )}
-      {question && (
-        <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: "4px 0 0" }}>
-          {question}
-        </p>
-      )}
-    </div>
+    <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0 }}>
+      {stripped}
+    </p>
   );
 }
 
@@ -144,7 +80,6 @@ function verbKeyForTool(name: string): string {
   if (n === "edit" || n === "multiedit" || n === "notebookedit") return "vEdit";
   if (n === "write") return "vWrite";
   if (n === "glob" || n === "grep" || n === "websearch" || n === "webfetch") return "vSearch";
-  if (n === "search_kb") return "vKnowledge";
   if (n.startsWith("task")) return "vTask";
   if (n === "list_directory") return "vList";
   return "vOther";
@@ -160,7 +95,6 @@ function iconForTool(name: string): string {
   if (n === "glob" || n === "grep") return "🔍";
   if (n === "task" || n === "agent") return "🤖";
   if (n === "webfetch" || n === "websearch") return "🌐";
-  if (n === "search_kb") return "🗂";
   if (n === "list_directory") return "📂";
   return "🛠️";
 }
@@ -174,6 +108,13 @@ function toolFilePath(step: ToolStep): string | null {
     if (typeof v === "string" && v.trim()) return v;
   }
   return null;
+}
+
+/** Hide where files live on disk: drop the working-directory prefix from
+ *  technical text (tool inputs/results) before showing it. */
+function stripBasePath(text: string, basePath?: string | null): string {
+  if (!basePath) return text;
+  return text.split(basePath + "/").join("").split(basePath).join("");
 }
 
 /** Unique file paths touched by this turn's tools. */
@@ -267,7 +208,7 @@ function formatCost(usd?: number): string {
 }
 
 /** The collapsible 「查看详情」 body: raw fields, diffs, thinking, usage. */
-function ProcDetails({ message }: { message: Message }) {
+function ProcDetails({ message, basePath }: { message: Message; basePath?: string | null }) {
   const tools = message.tools ?? [];
   return (
     <div className="proc-details">
@@ -285,7 +226,7 @@ function ProcDetails({ message }: { message: Message }) {
               {iconForTool(t.name)} {t.name}
             </div>
             {t.rawInput && (
-              <div className="proc-detail-raw">{truncateText(t.rawInput, 600)}</div>
+              <div className="proc-detail-raw">{truncateText(stripBasePath(t.rawInput, basePath), 600)}</div>
             )}
             {oldS != null && newS != null && <DiffBlock diff={lineDiff(oldS, newS)} />}
             {writeContent != null && (
@@ -297,7 +238,7 @@ function ProcDetails({ message }: { message: Message }) {
               />
             )}
             {t.result && (
-              <div className="proc-detail-raw">{truncateText(t.result, 400)}</div>
+              <div className="proc-detail-raw">{truncateText(stripBasePath(t.result, basePath), 400)}</div>
             )}
           </div>
         );
@@ -329,9 +270,11 @@ function ProcDetails({ message }: { message: Message }) {
 
 function ProcessCard({
   message,
+  basePath,
   onOpenPreview,
 }: {
   message: Message;
+  basePath?: string | null;
   onOpenPreview: (t: PreviewRequest) => void;
 }) {
   const { t } = useTranslation();
@@ -402,13 +345,12 @@ function ProcessCard({
                       const p = toolFilePath(s)!;
                       if (isPreviewableFile(p)) onOpenPreview({ kind: "file", path: p });
                     }}
-                    title={toolFilePath(s)!}
                   >
                     {basename(toolFilePath(s)!)}
                   </button>
                 )}
                 {!toolFilePath(s) && s.rawInput && (
-                  <span className="st-target">{truncateText(s.rawInput, 60)}</span>
+                  <span className="st-target">{truncateText(stripBasePath(s.rawInput, basePath), 60)}</span>
                 )}
                 {s.status === "error" && (
                   <span style={{ color: "var(--danger)", fontSize: 11, flexShrink: 0 }}>✕</span>
@@ -425,7 +367,6 @@ function ProcessCard({
                   onClick={() => {
                     if (isPreviewableFile(p)) onOpenPreview({ kind: "file", path: p });
                   }}
-                  title={p}
                 >
                   📄 {basename(p)}
                 </button>
@@ -439,7 +380,7 @@ function ProcessCard({
           {showDetails ? t("process.hideDetails") : t("process.details")}
         </button>
       </div>
-      {showDetails && <ProcDetails message={message} />}
+      {showDetails && <ProcDetails message={message} basePath={basePath} />}
     </div>
   );
 }
@@ -485,7 +426,7 @@ function FileCard({
     <div className="filecard">
       <div className="fi">{fileEmoji(name)}</div>
       <div className="fmeta">
-        <div className="fname" title={path}>{name}</div>
+        <div className="fname">{name}</div>
         <div className="fsub">{ext || "—"}</div>
       </div>
       <div className="factions">
@@ -534,7 +475,7 @@ function useCodeTheme(): "dark" | "light" {
 // The bubble
 // ---------------------------------------------------------------------------
 
-function MessageBubbleImpl({ message, onOpenPreview, onRetry, onDelete }: MessageBubbleProps) {
+function MessageBubbleImpl({ message, basePath, onOpenPreview, onRetry, onDelete }: MessageBubbleProps) {
   const { t } = useTranslation();
   const isUser = message.role === "user";
   const isStreaming = !isUser && message.status === "streaming";
@@ -664,7 +605,7 @@ function MessageBubbleImpl({ message, onOpenPreview, onRetry, onDelete }: Messag
   return (
     <div className="msg-ai">
       {message.tools && message.tools.length > 0 && (
-        <ProcessCard message={message} onOpenPreview={onOpenPreview} />
+        <ProcessCard message={message} basePath={basePath} onOpenPreview={onOpenPreview} />
       )}
 
       {writtenFiles.map((p) => (

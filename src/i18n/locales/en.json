@@ -22,8 +22,8 @@
   },
   "welcome": {
     "title": "Pixie",
-    "tagline": "Your AI workspace",
-    "sub": "Chat, edit files, run tasks — pick a folder and let Pixie handle the rest. Your AI service is set up automatically.",
+    "tagline": "Your AI workbench",
+    "sub": "Chat, edit files, run tasks — your AI service is set up automatically, so just start.",
     "start": "Get started",
     "preparing": "Setting up AI service…"
   },
@@ -38,18 +38,15 @@
   },
   "chat": {
     "emptyTitle": "What can I do for you today?",
-    "sugg1": "Tidy up this folder",
+    "sugg1": "Tidy up my files by type",
     "sugg2": "Write a new file",
     "sugg3": "Summarize recent changes",
     "sugg4": "Research a topic",
-    "kbContext": "Knowledge base context ({{count}} notes)",
     "backToBottom": "Back to bottom",
     "newConversation": "New chat"
   },
   "composer": {
     "placeholder": "Message Pixie",
-    "placeholderNoWorkspace": "Choose a folder to start",
-    "kb": "Knowledge",
     "autoModel": "Auto model",
     "stop": "Stop"
   },
@@ -63,9 +60,8 @@
     "vRead": "Read file",
     "vWrite": "Write file",
     "vEdit": "Edit file",
-    "vList": "Browse folder",
+    "vList": "List files",
     "vSearch": "Search the web",
-    "vKnowledge": "Search knowledge",
     "vTask": "Schedule a task",
     "vCommand": "Run command",
     "vOther": "Process"
@@ -84,15 +80,6 @@
     "empty": "No chats yet",
     "deleted": "Deleted"
   },
-  "workspace": {
-    "title": "Workspace",
-    "current": "In use",
-    "recent": "Recent changes",
-    "add": "Choose another folder…",
-    "privacy": "Files stay on this device and are never uploaded automatically.",
-    "mine": "My workspace",
-    "empty": "This folder is empty"
-  },
   "preview": {
     "title": "Preview",
     "failed": "This file could not be read",
@@ -107,16 +94,7 @@
     "chatStyle": "Conversation style",
     "systemPrompt": "System prompt",
     "systemPromptPlaceholder": "Shape how Pixie talks and works…",
-    "kb": "Knowledge base",
-    "kbHint": "Conversation notes are saved to the Pixie/ subfolder here — open it with Obsidian or any markdown viewer.",
-    "kbNotSet": "Set a folder to enable the knowledge base.",
-    "kbOpen": "Open folder",
-    "kbBackfill": "Backfill history",
     "tasksRow": "Scheduled tasks",
-    "folder": "Workspace folder",
-    "folderHint": "When no folder is selected, Pixie uses “My workspace”.",
-    "folderChange": "Change…",
-    "folderReset": "Reset to default",
     "appearance": "Appearance",
     "themeSystem": "Follow system",
     "themeDark": "Dark",
@@ -171,7 +149,6 @@
     "prompt": "Prompt",
     "promptPlaceholder": "What should Pixie do when this fires…",
     "schedule": "Repeat",
-    "workspace": "Folder",
     "enabled": "Enabled",
     "disabled": "Paused",
     "runNow": "Run now",
@@ -198,7 +175,7 @@
   },
   "search": {
     "title": "Search",
-    "placeholder": "Search notes and chats…",
+    "placeholder": "Search past chats…",
     "noResults": "No results"
   },
   "errors": {

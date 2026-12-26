@@ -23,7 +23,7 @@
   "welcome": {
     "title": "Pixie",
     "tagline": "你的 AI 工作台",
-    "sub": "对话、改文件、管任务 — 选一个文件夹，剩下的交给 Pixie。AI 服务已自动配置好。",
+    "sub": "对话、改文件、管任务 — AI 服务已自动配置好，直接开始。",
     "start": "开始使用",
     "preparing": "正在准备 AI 服务…"
   },
@@ -38,18 +38,15 @@
   },
   "chat": {
     "emptyTitle": "今天要做点什么？",
-    "sugg1": "整理这个文件夹",
-    "sugg2": "写一个新文件",
-    "sugg3": "总结最近的改动",
+    "sugg1": "帮我整理文件，按类型分类",
+    "sugg2": "帮我写一个新文件",
+    "sugg3": "总结一下最近的改动",
     "sugg4": "帮我查资料",
-    "kbContext": "知识库上下文（{{count}} 条笔记）",
     "backToBottom": "回到底部",
     "newConversation": "新对话"
   },
   "composer": {
     "placeholder": "给 Pixie 发消息",
-    "placeholderNoWorkspace": "选择一个文件夹开始",
-    "kb": "知识库",
     "autoModel": "自动选择模型",
     "stop": "停止"
   },
@@ -63,9 +60,8 @@
     "vRead": "读取文件",
     "vWrite": "写入文件",
     "vEdit": "编辑文件",
-    "vList": "浏览文件夹",
+    "vList": "浏览文件",
     "vSearch": "搜索资料",
-    "vKnowledge": "查知识库",
     "vTask": "设置定时任务",
     "vCommand": "执行命令",
     "vOther": "处理"
@@ -84,15 +80,6 @@
     "empty": "还没有对话",
     "deleted": "已删除"
   },
-  "workspace": {
-    "title": "工作文件夹",
-    "current": "正在使用",
-    "recent": "最近更改",
-    "add": "选择其他文件夹…",
-    "privacy": "文件仅保存在本机，不会自动上传。",
-    "mine": "我的工作区",
-    "empty": "这个文件夹还是空的"
-  },
   "preview": {
     "title": "预览",
     "failed": "无法读取这个文件",
@@ -107,16 +94,7 @@
     "chatStyle": "对话风格",
     "systemPrompt": "系统提示词",
     "systemPromptPlaceholder": "设定 Pixie 的性格和习惯…",
-    "kb": "知识库",
-    "kbHint": "对话笔记保存在此文件夹的 Pixie/ 子目录里，可以用 Obsidian 等工具打开。",
-    "kbNotSet": "设置文件夹以启用知识库功能。",
-    "kbOpen": "打开文件夹",
-    "kbBackfill": "回填历史记录",
     "tasksRow": "定时任务",
-    "folder": "工作文件夹",
-    "folderHint": "未选择文件夹时，Pixie 默认使用「我的工作区」。",
-    "folderChange": "更改…",
-    "folderReset": "恢复默认",
     "appearance": "外观",
     "themeSystem": "跟随系统",
     "themeDark": "深色",
@@ -171,7 +149,6 @@
     "prompt": "提示词",
     "promptPlaceholder": "让 Pixie 在任务触发时做什么…",
     "schedule": "重复",
-    "workspace": "文件夹",
     "enabled": "已启用",
     "disabled": "已停用",
     "runNow": "立即运行",
@@ -198,7 +175,7 @@
   },
   "search": {
     "title": "搜索",
-    "placeholder": "搜索笔记和对话…",
+    "placeholder": "搜索历史对话…",
     "noResults": "未找到结果"
   },
   "errors": {

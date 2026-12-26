@@ -22,8 +22,8 @@
   },
   "welcome": {
     "title": "Pixie",
-    "tagline": "あなたのAIワークスペース",
-    "sub": "チャット、ファイル編集、タスク管理 — フォルダを選べばあとはPixieにおまかせ。AIサービスは自動で設定済みです。",
+    "tagline": "あなたのAIワークベンチ",
+    "sub": "チャット、ファイル編集、タスク管理 — AIサービスは自動で設定済みです。すぐに始められます。",
     "start": "はじめる",
     "preparing": "AIサービスを準備中…"
   },
@@ -38,18 +38,15 @@
   },
   "chat": {
     "emptyTitle": "今日は何をしましょうか？",
-    "sugg1": "このフォルダを整理する",
+    "sugg1": "ファイルを種類ごとに整理する",
     "sugg2": "新しいファイルを書く",
     "sugg3": "最近の変更をまとめる",
     "sugg4": "リサーチを手伝う",
-    "kbContext": "ナレッジコンテキスト（{{count}}件）",
     "backToBottom": "一番下へ",
     "newConversation": "新しいチャット"
   },
   "composer": {
     "placeholder": "Pixieにメッセージ",
-    "placeholderNoWorkspace": "フォルダを選んで開始",
-    "kb": "ナレッジ",
     "autoModel": "自動選択",
     "stop": "停止"
   },
@@ -63,9 +60,8 @@
     "vRead": "ファイルを読む",
     "vWrite": "ファイルに書き込む",
     "vEdit": "ファイルを編集",
-    "vList": "フォルダを一覧",
+    "vList": "ファイル一覧",
     "vSearch": "Webを検索",
-    "vKnowledge": "ナレッジを検索",
     "vTask": "タスクを予約",
     "vCommand": "コマンドを実行",
     "vOther": "処理"
@@ -84,15 +80,6 @@
     "empty": "チャットはまだありません",
     "deleted": "削除しました"
   },
-  "workspace": {
-    "title": "ワークフォルダ",
-    "current": "使用中",
-    "recent": "最近の変更",
-    "add": "別のフォルダを選ぶ…",
-    "privacy": "ファイルはこの端末内に保存され、自動でアップロードされることはありません。",
-    "mine": "マイワークスペース",
-    "empty": "このフォルダは空です"
-  },
   "preview": {
     "title": "プレビュー",
     "failed": "このファイルは読み込めません",
@@ -107,16 +94,7 @@
     "chatStyle": "会話スタイル",
     "systemPrompt": "システムプロンプト",
     "systemPromptPlaceholder": "Pixie の性格や振る舞いを設定…",
-    "kb": "ナレッジベース",
-    "kbHint": "会話メモはこのフォルダの Pixie/ サブフォルダに保存されます。Obsidian などで開けます。",
-    "kbNotSet": "フォルダを設定するとナレッジベースが有効になります。",
-    "kbOpen": "フォルダを開く",
-    "kbBackfill": "履歴を取り込む",
     "tasksRow": "予約タスク",
-    "folder": "ワークフォルダ",
-    "folderHint": "フォルダ未選択のときは「マイワークスペース」を使います。",
-    "folderChange": "変更…",
-    "folderReset": "デフォルトに戻す",
     "appearance": "外観",
     "themeSystem": "システムに合わせる",
     "themeDark": "ダーク",
@@ -171,7 +149,6 @@
     "prompt": "プロンプト",
     "promptPlaceholder": "タスク実行時にPixieに何をさせるか…",
     "schedule": "繰り返し",
-    "workspace": "フォルダ",
     "enabled": "有効",
     "disabled": "一時停止",
     "runNow": "今すぐ実行",
@@ -198,7 +175,7 @@
   },
   "search": {
     "title": "検索",
-    "placeholder": "メモとチャットを検索…",
+    "placeholder": "過去のチャットを検索…",
     "noResults": "結果が見つかりません"
   },
   "errors": {

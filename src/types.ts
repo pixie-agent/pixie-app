@@ -183,15 +183,6 @@ export const ENGINE_MODEL_FIELDS: Record<
   ],
 };
 
-export interface FileEntry {
-  name: string;
-  path: string;
-  is_dir: boolean;
-  size: number;
-  /** Last modification time, ms since epoch (0 when unknown). */
-  modified: number;
-}
-
 /** A preview-open request (what callers pass to the handler). */
 export type PreviewRequest =
   | { kind: "file"; path: string }
@@ -241,7 +232,7 @@ export interface TaskRunRecord {
   finished_at: string;
 }
 
-/** BM25 search result from the knowledge base. */
+/** BM25 search result from the conversation-note archive. */
 export interface KbSearchResult {
   title: string;
   conversation_id: string;
@@ -250,10 +241,4 @@ export interface KbSearchResult {
   tags: string[];
   created: string;
   score: number;
-}
-
-/** Statistics about the search index. */
-export interface SearchIndexStats {
-  doc_count: number;
-  term_count: number;
 }

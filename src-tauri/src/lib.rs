@@ -19,14 +19,15 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Mutex;
 
 // ---------------------------------------------------------------------------
-// Android folder picker plugin state
+// Android file attachment notes
 // ---------------------------------------------------------------------------
 
 // NOTE: a native Android SAF folder-picker (FolderPickerPlugin.kt + Rust glue)
 // was attempted but had unresolved Tauri plugin generic type errors, so it was
-// removed. A default workspace is auto-created from `get_default_workspace_path`
-// on Android (the app data dir), so chat works without an explicit picker. The
-// pick_folder/select_workspace/pick_files commands return Ok(None) on Android.
+// removed. A default working directory is auto-created from
+// `get_default_workspace_path` on Android (the app data dir), so chat works
+// without an explicit picker. Uploaded/pasted files are persisted by the
+// frontend through save_uploaded_file/save_pasted_image instead.
 
 // ---------------------------------------------------------------------------
 // Data types shared with the frontend
@@ -55,8 +56,9 @@ pub struct AppConfig {
     /// returning users, and removes an id when a later probe fails.
     #[serde(default)]
     pub known_ready_engines: Vec<String>,
-    /// Path to the Obsidian vault directory. If unset, conversation summaries
-    /// are skipped silently (no fallback to a hidden data-dir folder).
+    /// Path to the conversation-note archive directory. If unset, notes are
+    /// written to a hidden folder in the app data dir. Internal only — the UI
+    /// never shows or asks for this path.
     #[serde(default)]
     pub vault_path: Option<String>,
 }
@@ -255,21 +257,10 @@ fn default_task_engine() -> String {
 pub struct AppState {
     /// conversation_id → engine binding + per-conversation model override.
     conversation_engines: ConversationEngineMap,
-    /// User-selected workspace directory
+    /// The working directory the agent sessions run in.
     workspace: Arc<Mutex<Option<String>>>,
     /// Builtin engine sessions (in-process agent loop)
     builtin_sessions: BuiltinSessionMap,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FileEntry {
-    pub name: String,
-    pub path: String,
-    pub is_dir: bool,
-    pub size: u64,
-    /// Last modification time in milliseconds since the Unix epoch (0 if unknown)
-    #[serde(default)]
-    pub modified: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -515,37 +506,6 @@ async fn send_message(
 }
 
 #[tauri::command]
-fn list_directory(path: String) -> Result<Vec<FileEntry>, String> {
-    let entries =
-        std::fs::read_dir(&path).map_err(|e| format!("Failed to read directory: {}", e))?;
-    let mut files: Vec<FileEntry> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
-        let metadata = entry
-            .metadata()
-            .map_err(|e| format!("Failed to read metadata: {}", e))?;
-        files.push(FileEntry {
-            name: entry.file_name().to_string_lossy().to_string(),
-            path: entry.path().to_string_lossy().to_string(),
-            is_dir: metadata.is_dir(),
-            size: metadata.len(),
-            modified: metadata
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0),
-        });
-    }
-    files.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-    Ok(files)
-}
-
-#[tauri::command]
 fn read_file_content(path: String) -> Result<String, String> {
     let content =
         std::fs::read_to_string(&path).map_err(|e| format!("Failed to read file: {}", e))?;
@@ -558,51 +518,19 @@ fn read_file_content(path: String) -> Result<String, String> {
 
 #[tauri::command]
 async fn get_default_workspace_path(app: AppHandle) -> Result<String, String> {
-    // A user-configured override (Settings) wins.
+    // A user-configured override (from an earlier install) wins, so existing
+    // conversations and files keep working; it is never shown in the UI.
     if let Some(custom) = load_default_workspace_override(&app) {
         let dir = std::path::Path::new(&custom);
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("failed to create default workspace '{custom}': {e}"))?;
         return Ok(custom);
     }
-    // On Android there is no user HOME, so default the workspace to the app
-    // data dir. The frontend's `ensureDefault` then auto-creates a workspace
-    // from this path, unblocking chat without a folder picker.
+    // Fresh installs work in the app data dir — created silently, nothing to
+    // pick and no path ever shown.
     let dir = get_data_dir(&app)?;
     let _ = std::fs::create_dir_all(&dir);
     Ok(dir.to_string_lossy().to_string())
-}
-
-/// Configure the default working directory from Settings. `None` (or an empty
-/// string) clears the override so the default falls back to `~/.pixie`. The
-/// chosen folder is created if needed so it is usable as an agent CWD. This is
-/// config-only: it does not move or modify existing workspaces.
-#[tauri::command]
-async fn set_default_workspace_path(path: Option<String>, app: AppHandle) -> Result<(), String> {
-    match path {
-        Some(raw) => {
-            let trimmed = raw.trim().to_string();
-            if trimmed.is_empty() {
-                persist_default_workspace_override(&app, &None);
-                return Ok(());
-            }
-            std::fs::create_dir_all(&trimmed)
-                .map_err(|e| format!("cannot use '{trimmed}' as default workspace: {e}"))?;
-            persist_default_workspace_override(&app, &Some(trimmed));
-        }
-        None => {
-            persist_default_workspace_override(&app, &None);
-        }
-    }
-    Ok(())
-}
-
-/// Open a native folder picker (works on Android via tauri-plugin-dialog).
-#[tauri::command]
-async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
-    use tauri_plugin_dialog::DialogExt;
-    let folder = app.dialog().file().blocking_pick_file();
-    Ok(folder.map(|p| p.to_string()))
 }
 
 #[tauri::command]
@@ -675,16 +603,6 @@ async fn stop_generation(
         sessions.remove(&conversation_id);
     }
     Ok(())
-}
-
-#[tauri::command]
-async fn select_workspace(
-    _app: AppHandle,
-    _state: tauri::State<'_, AppState>,
-) -> Result<Option<String>, String> {
-    // No native folder picker on Android; a default workspace is auto-created,
-    // so chat works without explicitly selecting one.
-    Ok(None)
 }
 
 /// Open a native multi-file picker (works on Android via tauri-plugin-dialog).
@@ -854,92 +772,7 @@ async fn summarize_conversation(
     Ok(())
 }
 
-/// Backfill: iterate history, find conversations without existing KB notes,
-/// and return the list of (conversation_id, workspace_id, title) that need
-/// summarization. The frontend then builds transcripts and calls
-/// summarize_conversation for each one.
-#[tauri::command]
-async fn backfill_list(
-    app: AppHandle,
-    vault_path: Option<String>,
-) -> Result<Vec<BackfillEntry>, String> {
-    let data_dir = get_data_dir(&app)?;
-    let vault = match vault_path.as_deref() {
-        Some(p) if !p.trim().is_empty() => PathBuf::from(p),
-        _ => data_dir.join("kb"),
-    };
-    let pixie_dir = vault.join("Pixie");
-
-    // Collect existing conversation IDs from the vault.
-    let mut existing_ids = std::collections::HashSet::new();
-    if pixie_dir.exists() {
-        if let Ok(entries) = fs::read_dir(&pixie_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                // Extract convId from pattern *-<convId>.md
-                if let Some(conv_id) = name
-                    .strip_suffix(".md")
-                    .and_then(|s| s.rsplit_once('-').map(|(_, id)| id.to_string()))
-                {
-                    existing_ids.insert(conv_id);
-                }
-            }
-        }
-    }
-
-    // Load history and find missing entries.
-    let history_file = data_dir.join("history.jsonl");
-    let mut missing = Vec::new();
-    if history_file.exists() {
-        let content = fs::read_to_string(&history_file)
-            .map_err(|e| format!("Failed to read history: {e}"))?;
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Ok(entry) = serde_json::from_str::<HistoryEntry>(line) {
-                let conv = &entry.conversation;
-                let conv_id = conv.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let title = conv.get("title").and_then(|v| v.as_str()).unwrap_or("");
-                let _engine = conv
-                    .get("engine")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("builtin");
-
-                if conv_id.is_empty() || existing_ids.contains(conv_id) {
-                    continue;
-                }
-                // Skip conversations with no messages.
-                let msg_count = conv
-                    .get("messages")
-                    .and_then(|m| m.as_array())
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                if msg_count == 0 {
-                    continue;
-                }
-
-                missing.push(BackfillEntry {
-                    conversation_id: conv_id.to_string(),
-                    workspace_id: entry.workspace_id.clone(),
-                    title: title.to_string(),
-                });
-            }
-        }
-    }
-
-    Ok(missing)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct BackfillEntry {
-    conversation_id: String,
-    workspace_id: String,
-    title: String,
-}
-
-/// Search the knowledge base with a BM25 query. Returns ranked results.
+/// Search the conversation-note archive with a BM25 query. Returns ranked results.
 #[tauri::command]
 async fn search_kb(
     app: AppHandle,
@@ -955,38 +788,9 @@ async fn search_kb(
         .map_err(|e| e.to_string())
 }
 
-/// Return the effective vault path: the configured `vaultPath` if set, otherwise
-/// the default `<data_dir>/kb`. Returns `None` if the data dir cannot be resolved.
-#[tauri::command]
-async fn get_default_vault_path(app: AppHandle) -> Result<Option<String>, String> {
-    let kb = get_data_dir(&app)?.join("kb");
-    let _ = fs::create_dir_all(&kb);
-    Ok(Some(kb.to_string_lossy().into_owned()))
-}
-
-/// Initialize a knowledge-base vault directory — ensures `.obsidian/` metadata
-/// exists so the folder is recognized as an Obsidian vault.  Call this when the
-/// user changes the vault path in Settings, so the vault is ready before they
-/// first click "Open in Obsidian" or save a conversation.
-#[tauri::command]
-async fn initialize_kb_vault(app: AppHandle, vault_path: Option<String>) -> Result<(), String> {
-    let path = match vault_path.as_deref() {
-        Some(p) if !p.trim().is_empty() => p.to_string(),
-        _ => get_data_dir(&app)?
-            .join("kb")
-            .to_string_lossy()
-            .into_owned(),
-    };
-    // Create the vault directory if it doesn't exist yet.
-    let _ = fs::create_dir_all(&path);
-    // Write .obsidian/ metadata.
-    ensure_obsidian_vault(&path)?;
-    Ok(())
-}
-
-/// Ensure the vault directory has `.obsidian/` metadata so Obsidian recognizes
-/// it as a valid vault.  Idempotent — safe to call multiple times; creates
-/// `app.json` and `appearance.json` only when missing.
+/// Ensure the note-archive directory has `.obsidian/` metadata so external
+/// markdown tools recognize it as a vault. Idempotent — safe to call multiple
+/// times; creates `app.json` and `appearance.json` only when missing.
 pub(crate) fn ensure_obsidian_vault(vault_path: &str) -> Result<(), String> {
     let vault = PathBuf::from(vault_path);
     let obsidian_dir = vault.join(".obsidian");
@@ -1133,7 +937,7 @@ fn cleanup_old_logs(dir: &std::path::Path, prefix: &str, max_age: std::time::Dur
     }
 }
 
-/// Default knowledge-base vault directory: `<data_dir>/kb`.
+/// Default conversation-note archive directory: `<data_dir>/kb`.
 /// On Android this resolves to the app's private data directory.
 pub(crate) fn default_vault_dir() -> PathBuf {
     PathBuf::from("Pixie")
@@ -1161,8 +965,9 @@ pub(crate) fn atomic_write(path: &std::path::Path, content: &str) -> Result<(), 
     Ok(())
 }
 
-/// The user-configured default working directory override (Settings), or `None`
-/// when unset (fall back to `~/.pixie`). Stored in `default_workspace.txt`.
+/// The working-directory override saved by an earlier install (never written
+/// anymore — there is no picker — but still honored so existing conversations
+/// and files keep working). Stored in `default_workspace.txt`.
 fn load_default_workspace_override(app: &AppHandle) -> Option<String> {
     let data_dir = get_data_dir(app).ok()?;
     let raw = fs::read_to_string(data_dir.join("default_workspace.txt")).ok()?;
@@ -1171,23 +976,6 @@ fn load_default_workspace_override(app: &AppHandle) -> Option<String> {
         None
     } else {
         Some(trimmed)
-    }
-}
-
-/// Persist (`Some`) or clear (`None`) the default working directory override.
-fn persist_default_workspace_override(app: &AppHandle, path: &Option<String>) {
-    let Ok(data_dir) = get_data_dir(app) else {
-        return;
-    };
-    let _ = fs::create_dir_all(&data_dir);
-    let file = data_dir.join("default_workspace.txt");
-    match path {
-        Some(p) => {
-            let _ = fs::write(file, p);
-        }
-        None => {
-            let _ = fs::remove_file(file);
-        }
     }
 }
 
@@ -1333,15 +1121,6 @@ fn record_task_run(app: &AppHandle, record: TaskRunRecord) {
     if let Ok(json) = serde_json::to_string_pretty(&runs) {
         let _ = atomic_write(&path, &json);
     }
-}
-
-/// Trailing path segment, for short notification bodies.
-fn basename(path: &str) -> String {
-    std::path::Path::new(path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| path.to_string())
 }
 
 /// Run a task's prompt against its workspace headlessly: fire a notification on start,
@@ -1501,23 +1280,22 @@ async fn run_task_headless(app: AppHandle, task: ScheduledTask, conversation_id:
 
     let started = Utc::now();
     let title = format!("⚡ {}", task.name);
-    let dir_label = basename(&task.workspace);
 
     // Notify: started.
     let _ = app
         .notification()
         .builder()
         .title(&title)
-        .body(format!("Running in {}…", dir_label))
+        .body("Running…")
         .show();
 
-    // Guard against a vanished workspace before spawning.
+    // Guard against a vanished working directory before spawning.
     if !std::path::Path::new(&task.workspace).is_dir() {
         let _ = app
             .notification()
             .builder()
             .title(&title)
-            .body("Workspace no longer exists — skipped.")
+            .body("Saved location no longer exists — skipped.")
             .show();
         record_task_run(
             &app,
@@ -1815,13 +1593,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             send_message,
             set_engine_model_config,
-            list_directory,
             read_file_content,
             stop_generation,
             get_default_workspace_path,
-            set_default_workspace_path,
-            pick_folder,
-            select_workspace,
             pick_files,
             save_pasted_image,
             save_uploaded_file,
@@ -1847,10 +1621,7 @@ pub fn run() {
             run_scheduled_task_now,
             list_task_runs,
             summarize_conversation,
-            get_default_vault_path,
-            initialize_kb_vault,
             search_kb,
-            backfill_list,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

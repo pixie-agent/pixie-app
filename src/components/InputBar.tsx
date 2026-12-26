@@ -11,20 +11,13 @@ interface InputBarProps {
   onSend: (msg: string, images?: string[]) => void;
   onStop: () => void;
   isGenerating: boolean;
-  /** Whether a workspace folder is active. Without one, tapping the input
-   *  opens the workspace sheet instead of typing (spec §4.5). */
-  hasWorkspace: boolean;
-  onOpenWorkspace: () => void;
   value: string;
   onChange: (v: string) => void;
   textareaRef: React.RefObject<HTMLTextAreaElement | null>;
-  workspacePath: string | null;
   engine?: AgentEngineId;
   model?: string;
   onModelChange: (model: string | undefined) => void;
   engineModelConfigs: EngineModelConfigs;
-  kbEnabled: boolean;
-  onToggleKb: () => void;
 }
 
 const MAX_CHARS = 8000;
@@ -33,14 +26,6 @@ function basename(p: string): string {
   const norm = p.replace(/\\/g, "/");
   const parts = norm.split("/").filter(Boolean);
   return parts[parts.length - 1] ?? p;
-}
-
-function toWorkspaceRelative(absPath: string, workspace?: string | null): string {
-  if (workspace && absPath.startsWith(workspace)) {
-    const rel = absPath.slice(workspace.length).replace(/^[/\\]/, "");
-    if (rel) return rel;
-  }
-  return absPath;
 }
 
 function mimeToExt(mime: string): string {
@@ -78,30 +63,23 @@ export default function InputBar({
   onSend,
   onStop,
   isGenerating,
-  hasWorkspace,
-  onOpenWorkspace,
   value,
   onChange,
   textareaRef,
-  workspacePath,
   engine,
   model,
   onModelChange,
   engineModelConfigs,
-  kbEnabled,
-  onToggleKb,
 }: InputBarProps) {
   const { t } = useTranslation();
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
   const [customModelInput, setCustomModelInput] = useState("");
   const [availableModels, setAvailableModels] = useState<ModelEntry[]>([]);
   /** Absolute file paths staged as attachments. Images ship as image content
-   *  blocks; other files become @mentions relative to the workspace. */
+   *  blocks; other files become @mentions the agent can read. */
   const [attachments, setAttachments] = useState<string[]>([]);
   const modelWrapperRef = useRef<HTMLDivElement>(null);
   const modelDropdownListRef = useRef<HTMLDivElement>(null);
-
-  const disabled = !hasWorkspace;
 
   const configuredDefaultModelId = useCallback((): string | undefined => {
     if (!engine) return undefined;
@@ -124,8 +102,8 @@ export default function InputBar({
 
   const acceptInputRef = useRef(false);
   useEffect(() => {
-    acceptInputRef.current = !disabled && !isGenerating;
-  }, [disabled, isGenerating]);
+    acceptInputRef.current = !isGenerating;
+  }, [isGenerating]);
 
   const addAttachments = useCallback((paths: string[]) => {
     if (paths.length === 0) return;
@@ -148,12 +126,12 @@ export default function InputBar({
 
   const handleSend = useCallback(() => {
     const trimmed = value.trim();
-    if (isGenerating || disabled) return;
+    if (isGenerating) return;
     if (!trimmed && attachments.length === 0) return;
     const imagePaths = attachments.filter(isImagePath);
     const mentions = attachments
       .filter((p) => !isImagePath(p))
-      .map((p) => "@" + toWorkspaceRelative(p, workspacePath))
+      .map((p) => "@" + p)
       .join("\n");
     const finalMessage = trimmed
       ? mentions
@@ -163,7 +141,7 @@ export default function InputBar({
     onSend(finalMessage, imagePaths.length > 0 ? imagePaths : undefined);
     onChange("");
     setAttachments([]);
-  }, [value, attachments, isGenerating, disabled, onSend, onChange, workspacePath]);
+  }, [value, attachments, isGenerating, onSend, onChange]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -204,7 +182,7 @@ export default function InputBar({
   );
 
   const handlePickFiles = useCallback(() => {
-    if (disabled || isGenerating) return;
+    if (isGenerating) return;
     if (!fileInputRef.current) {
       const input = document.createElement("input");
       input.type = "file";
@@ -221,7 +199,7 @@ export default function InputBar({
       fileInputRef.current = input;
     }
     fileInputRef.current.click();
-  }, [disabled, isGenerating, uploadFiles]);
+  }, [isGenerating, uploadFiles]);
 
   // Paste a screenshot / copied image.
   const handlePaste = useCallback(
@@ -318,7 +296,7 @@ export default function InputBar({
 
   const charCount = value.length;
   const nearLimit = charCount > MAX_CHARS * 0.9;
-  const canSend = (value.trim().length > 0 || attachments.length > 0) && !disabled;
+  const canSend = (value.trim().length > 0 || attachments.length > 0) && !isGenerating;
 
   const defaultModelLabel = (() => {
     if (!engine) return t("composer.autoModel");
@@ -335,13 +313,11 @@ export default function InputBar({
         {attachments.length > 0 && (
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: "4px 2px" }}>
             {attachments.map((path) => {
-              const rel = toWorkspaceRelative(path, workspacePath);
               const isImg = isImagePath(path);
               return (
                 <span
                   key={path}
                   className="dchip on"
-                  title={rel}
                   style={{ paddingRight: 4 }}
                 >
                   {isImg ? (
@@ -377,26 +353,18 @@ export default function InputBar({
           </div>
         )}
 
-        {/* Chips row: attach · knowledge · model */}
+        {/* Chips row: attach · model */}
         <div className="dockchips">
           <button
             type="button"
             className="dchip"
             onClick={handlePickFiles}
-            disabled={disabled || isGenerating}
+            disabled={isGenerating}
             title={t("common.open")}
           >
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
               <path d="M12 5v14M5 12h14" />
             </svg>
-          </button>
-          <button
-            type="button"
-            className={`dchip${kbEnabled ? " on" : ""}`}
-            onClick={onToggleKb}
-            title={t("composer.kb")}
-          >
-            🗂 {t("composer.kb")}
           </button>
           {engine && (
             <div ref={modelWrapperRef} style={{ position: "relative", flexShrink: 0 }}>
@@ -534,20 +502,7 @@ export default function InputBar({
             onChange={(e) => onChange(e.target.value)}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
-            onClick={() => {
-              if (disabled) onOpenWorkspace();
-            }}
-            onFocus={() => {
-              if (disabled) onOpenWorkspace();
-            }}
-            readOnly={disabled}
-            placeholder={
-              disabled
-                ? t("composer.placeholderNoWorkspace")
-                : isGenerating
-                  ? t("composer.placeholder")
-                  : t("composer.placeholder")
-            }
+            placeholder={t("composer.placeholder")}
             rows={1}
             maxLength={MAX_CHARS}
           />

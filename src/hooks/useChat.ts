@@ -379,8 +379,6 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
   const [allConversations, setAllConversations] = useState<Record<string, Conversation[]>>({});
   const [activeId, setActiveId] = useState<string | null>(null);
-  /** null = show all workspaces in the sidebar */
-  const [workspaceFilter, setWorkspaceFilter] = useState<string | null>(null);
   const [generatingIds, setGeneratingIds] = useState<Set<string>>(new Set());
   const [engineStatuses, setEngineStatuses] = useState<EngineStatus[] | null>(null);
   /** Engine ids that have passed a readiness probe before (persisted). Lets a
@@ -909,52 +907,8 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   }, [queueStreamUpdate, flushStreamBatches]);
 
   const resolveTargetWorkspace = useCallback((): string | null => {
-    return workspaceFilter ?? activeWorkspaceId ?? sortedWorkspaces[0]?.id ?? null;
-  }, [workspaceFilter, activeWorkspaceId, sortedWorkspaces]);
-
-  const addWorkspace = useCallback(async () => {
-    try {
-      const path = await invoke<string | null>("select_workspace");
-      if (!path) return;
-      const name = path.split("/").pop() ?? path;
-      setWorkspaces((prev) =>
-        prev.some((w) => w.path === path) ? prev : [...prev, { id: path, path, name }]
-      );
-      setAllConversations((prev) => ({ ...prev, [path]: prev[path] ?? [] }));
-      setActiveWorkspaceId(path);
-    } catch { /* ignore */ }
-  }, []);
-
-  const removeWorkspace = useCallback((id: string) => {
-    setWorkspaces((prev) => prev.filter((w) => w.id !== id));
-    if (workspaceFilter === id) setWorkspaceFilter(null);
-    // Don't switch away from the removed workspace's conversations — they remain
-    // usable as long as the directory still exists on disk.
-  }, [workspaceFilter]);
-
-  /** Make `id` the active workspace without selecting a conversation — the
-   *  next send creates a fresh chat there. */
-  const selectWorkspace = useCallback((id: string) => {
-    setActiveWorkspaceId(id);
-    setActiveId(null);
-  }, []);
-
-  // Change the configured default working directory. Config-only: it persists
-  // the choice and updates what `get_default_workspace_path` returns, but does
-  // NOT move existing workspaces or conversations — the new default takes
-  // effect when Pixie starts fresh with no workspaces added.
-  const changeDefaultWorkspace = useCallback(async (newPath: string | null) => {
-    try {
-      await invoke("set_default_workspace_path", { path: newPath });
-    } catch (e) {
-      setError({ text: typeof e === "string" ? e : String(e), action: null });
-      return;
-    }
-    try {
-      const resolved = await invoke<string>("get_default_workspace_path");
-      setDefaultWorkspacePath(resolved);
-    } catch { /* ignore */ }
-  }, []);
+    return activeWorkspaceId ?? sortedWorkspaces[0]?.id ?? null;
+  }, [activeWorkspaceId, sortedWorkspaces]);
 
   const createConversation = useCallback((workspaceId?: string, engine?: AgentEngineId, model?: string) => {
     const wsId = workspaceId ?? resolveTargetWorkspace();
@@ -1307,7 +1261,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         engine: "builtin",
         messages: [
           { id: generateId(), role: "user", content: opts.prompt, timestamp: now, status: "done" },
-          { id: generateId(), role: "assistant", content: "Running…", timestamp: now, status: "streaming" },
+          { id: generateId(), role: "assistant", content: i18n.t("process.running"), timestamp: now, status: "streaming" },
         ],
       };
       setAllConversations((prev) => {
@@ -1420,19 +1374,13 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     defaultEngine,
     setDefaultEngine,
     defaultWorkspacePath,
-    changeDefaultWorkspace,
     workspaces: sortedWorkspaces,
     activeWorkspace,
     activeWorkspaceId,
-    workspaceFilter,
-    setWorkspaceFilter,
     /** The error banner: its message and what the user can do about it. */
     error,
     /** Claims the gateway key outside the cool-down (banner / setup "retry"). */
     claimGatewayKey,
-    addWorkspace,
-    removeWorkspace,
-    selectWorkspace,
     createConversation,
     switchConversation,
     renameConversation,
