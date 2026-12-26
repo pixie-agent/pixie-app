@@ -1,19 +1,57 @@
-import { memo, useState, useCallback, useEffect, useRef, useMemo, type ReactNode, type ComponentPropsWithoutRef } from "react";
+import {
+  memo,
+  useState,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  type ComponentPropsWithoutRef,
+} from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import { PrismLight as SyntaxHighlighter } from "react-syntax-highlighter";
-import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
+import { oneDark, oneLight } from "react-syntax-highlighter/dist/esm/styles/prism";
 // Registers the curated language set on the shared refractor singleton that
 // PrismLight (and highlight.ts) both use. Side-effect-only by design.
 import "../lib/refractor";
-import type { Message, MessageUsage, PreviewRequest, ToolStep } from "../types";
-import { isPreviewableFile } from "../preview";
+import { useTranslation } from "react-i18next";
+import type { Message, PreviewRequest, ToolStep } from "../types";
+import { basename, isPreviewableFile } from "../preview";
 import { convertFileSrc } from "@tauri-apps/api/core";
+import { open as shellOpen } from "@tauri-apps/plugin-shell";
 
 interface MessageBubbleProps {
   message: Message;
   onOpenPreview: (t: PreviewRequest) => void;
+  onRetry?: () => void;
+  onDelete?: () => void;
+}
+
+// ---------------------------------------------------------------------------
+// Small shared pieces
+// ---------------------------------------------------------------------------
+
+function CopyButton({ text }: { text: string }) {
+  const { t } = useTranslation();
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = useCallback(() => {
+    navigator.clipboard.writeText(text).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    });
+  }, [text]);
+
+  return (
+    <button onClick={handleCopy} className="copy-code-btn">
+      {copied ? t("common.copied") : t("common.copy")}
+    </button>
+  );
+}
+
+function copyText(text: string): void {
+  navigator.clipboard.writeText(text).catch(() => {});
 }
 
 /** Render user message content, detecting and collapsing KB context blocks. */
@@ -32,11 +70,9 @@ function UserContent({ content }: { content: string }) {
       return s;
     };
 
-    // Parse the summary line.
     const summaryMatch = ctxRaw.match(/<summary>(.*?)<\/summary>/);
-    const summary = summaryMatch?.[1] ?? "Knowledge Base Context";
+    const summary = summaryMatch?.[1] ?? "";
 
-    // Parse individual kb-entry divs: <strong> title / strong content <br> snippet.
     const entries = [...ctxRaw.matchAll(
       /<div class="kb-entry"><strong>([\d]+)\. (.*?)<\/strong>\s*\((.*?)\)<br>(.*?)<\/div>/g
     )].map((m) => ({
@@ -46,16 +82,10 @@ function UserContent({ content }: { content: string }) {
       snippet: sanitizeKbSnippet(m[4]),
     }));
 
-    return (
-      <KbContextBlock summary={summary} entries={entries} question={question} />
-    );
+    return <KbContextBlock summary={summary} entries={entries} question={question} />;
   }
 
-  return (
-    <p className="whitespace-pre-wrap [overflow-wrap:anywhere] text-[var(--text-primary)] text-sm leading-relaxed m-0">
-      {content}
-    </p>
-  );
+  return <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0 }}>{content}</p>;
 }
 
 /** Collapsible knowledge base context block — pure React, no innerHTML. */
@@ -72,17 +102,15 @@ function KbContextBlock({
 
   return (
     <div>
-      <div className="mb-1">
-        <button
-          onClick={() => setOpen((v) => !v)}
-          className="text-xs text-[var(--text-secondary)] opacity-80 hover:opacity-100 transition-opacity flex items-center gap-1 cursor-pointer select-none"
-        >
-          <span className="text-[10px] leading-none">{open ? "▼" : "▶"}</span>
-          {summary}
-        </button>
-      </div>
+      <button
+        onClick={() => setOpen((v) => !v)}
+        className="user-msg-details"
+        style={{ background: "none", border: "none", padding: 0 }}
+      >
+        {open ? "▼" : "▶"} {summary}
+      </button>
       {open && (
-        <div className="mb-2">
+        <div style={{ margin: "6px 0 2px" }}>
           {entries.map((e) => (
             <div key={e.index} className="kb-entry">
               <strong>
@@ -90,15 +118,13 @@ function KbContextBlock({
               </strong>{" "}
               ({e.date})
               <br />
-              <span className="kb-entry-snippet" title={e.snippet}>
-                {e.snippet}
-              </span>
+              <span title={e.snippet}>{e.snippet}</span>
             </div>
           ))}
         </div>
       )}
       {question && (
-        <p className="whitespace-pre-wrap [overflow-wrap:anywhere] text-[var(--text-primary)] text-sm leading-relaxed m-0">
+        <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: "4px 0 0" }}>
           {question}
         </p>
       )}
@@ -106,155 +132,69 @@ function KbContextBlock({
   );
 }
 
-function CopyButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = useCallback(() => {
-    navigator.clipboard.writeText(text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    });
-  }, [text]);
-
-  return (
-    <button onClick={handleCopy} className="copy-code-btn">
-      {copied ? "Copied" : "Copy"}
-    </button>
-  );
-}
-
-/** Inline `<code>` that opens a file path or URL in the right preview when it's
- *  something we can preview; otherwise renders as plain inert code. */
-function OpenableCode({
-  value,
-  kind,
-  onOpenPreview,
-}: {
-  value: string;
-  kind: "file" | "url";
-  onOpenPreview: (t: PreviewRequest) => void;
-}) {
-  if (!value || (kind === "file" && !isPreviewableFile(value))) {
-    return <code>{value}</code>;
-  }
-  return (
-    <code
-      title="Open in preview"
-      onClick={(e) => {
-        e.stopPropagation();
-        onOpenPreview(kind === "url" ? { kind: "url", url: value } : { kind: "file", path: value });
-      }}
-      className="cursor-pointer hover:underline"
-      style={{ color: "var(--accent)" }}
-    >
-      {value}
-    </code>
-  );
-}
-
 // ---------------------------------------------------------------------------
-// Tool activity rendering (live progress of what Claude is doing)
+// Process card (spec §4.4) — human-language progress instead of raw tool steps
 // ---------------------------------------------------------------------------
 
-/** Short emoji icon per tool family. */
+/** i18n verb key for a tool name. */
+function verbKeyForTool(name: string): string {
+  const n = name.toLowerCase();
+  if (n === "bash") return "vCommand";
+  if (n === "read") return "vRead";
+  if (n === "edit" || n === "multiedit" || n === "notebookedit") return "vEdit";
+  if (n === "write") return "vWrite";
+  if (n === "glob" || n === "grep" || n === "websearch" || n === "webfetch") return "vSearch";
+  if (n === "search_kb") return "vKnowledge";
+  if (n.startsWith("task")) return "vTask";
+  if (n === "list_directory") return "vList";
+  return "vOther";
+}
+
+/** Emoji per tool family for the step icon. */
 function iconForTool(name: string): string {
   const n = name.toLowerCase();
   if (n === "bash") return "⚡";
   if (n === "read") return "📖";
-  if (n === "edit" || n === "multiedit") return "✏️";
+  if (n === "edit" || n === "multiedit" || n === "notebookedit") return "✏️";
   if (n === "write") return "📝";
-  if (n === "glob") return "🔍";
-  if (n === "grep") return "🔎";
+  if (n === "glob" || n === "grep") return "🔍";
   if (n === "task" || n === "agent") return "🤖";
   if (n === "webfetch" || n === "websearch") return "🌐";
-  if (n === "notebookedit") return "📓";
+  if (n === "search_kb") return "🗂";
+  if (n === "list_directory") return "📂";
   return "🛠️";
 }
 
-/** Truncate a long string to `max` chars (whitespace-collapsed), adding an ellipsis when cut. */
+/** The file path a file-touching tool acted on, if any. */
+function toolFilePath(step: ToolStep): string | null {
+  const input = (step.input ?? null) as Record<string, unknown> | null;
+  if (!input) return null;
+  for (const k of ["file_path", "notebook_path", "path"]) {
+    const v = input[k];
+    if (typeof v === "string" && v.trim()) return v;
+  }
+  return null;
+}
+
+/** Unique file paths touched by this turn's tools. */
+function filesTouched(tools: ToolStep[]): string[] {
+  const out: string[] = [];
+  for (const t of tools) {
+    const p = toolFilePath(t);
+    if (p && !out.includes(p)) out.push(p);
+  }
+  return out;
+}
+
+/** Truncate a long string to `max` chars (whitespace-collapsed). */
 function truncateText(s: string, max: number): string {
   const single = s.replace(/\s+/g, " ").trim();
   return single.length > max ? single.slice(0, max) + " …" : single;
 }
 
-/** Colored status pill for the Task* todo tools (pending / in_progress / completed / deleted). */
-function taskStatusChip(status: string): ReactNode {
-  const cls =
-    status === "in_progress"
-      ? "task-status--running"
-      : status === "completed"
-        ? "task-status--done"
-        : status === "deleted"
-          ? "task-status--deleted"
-          : "task-status--pending";
-  return <span className={`task-status ${cls}`}>{status.replace("_", " ")}</span>;
-}
-
-/**
- * Human description of a tool step, split into a "purpose" (what it is doing)
- * and an optional "target" (the file / command / pattern it acts on). The Bash
- * tool ships an explicit `description`; we surface that as the purpose so the
- * transcript reads as a reasoning trace rather than a bare command.
- */
-function describeTool(step: ToolStep): { label: string; target?: string; open?: { kind: "file" | "url"; value: string } } {
-  const input = (step.input ?? null) as Record<string, unknown> | null;
-  const pick = (...keys: string[]): string | undefined => {
-    for (const k of keys) {
-      const v = input?.[k];
-      if (typeof v === "string" && v.trim()) return v;
-    }
-    return undefined;
-  };
-  const fileOpen = (v?: string) => (v ? { kind: "file" as const, value: v } : undefined);
-  const urlOpen = (v?: string) => (v ? { kind: "url" as const, value: v } : undefined);
-  const n = step.name.toLowerCase();
-  const purpose = pick("description", "reason");
-
-  switch (n) {
-    case "bash":         return { label: purpose ?? "Run command",       target: pick("command") };
-    case "read":         return { label: "Read file",                    target: pick("file_path"), open: fileOpen(pick("file_path")) };
-    case "edit":         return { label: "Edit file",                    target: pick("file_path"), open: fileOpen(pick("file_path")) };
-    case "multiedit":    return { label: "Edit file",                    target: pick("file_path"), open: fileOpen(pick("file_path")) };
-    case "write":        return { label: "Write file",                   target: pick("file_path"), open: fileOpen(pick("file_path")) };
-    case "notebookedit": return { label: "Edit notebook",                target: pick("notebook_path"), open: fileOpen(pick("notebook_path")) };
-    case "glob":         return { label: "Find files",                   target: pick("pattern") };
-    case "grep":         return { label: "Search code",                  target: pick("pattern") };
-    case "task":
-    case "agent":        return { label: purpose ?? "Delegate to agent", target: pick("description", "prompt") };
-    case "webfetch":     return { label: "Fetch URL",                    target: pick("url"), open: urlOpen(pick("url")) };
-    case "websearch":    return { label: "Web search",                   target: pick("query") };
-    case "taskcreate":   return { label: "Create task",                  target: pick("subject") };
-    case "taskupdate": {
-      const st = pick("status");
-      const verb =
-        st === "in_progress" ? "Start task"
-        : st === "completed" ? "Complete task"
-        : st === "deleted" ? "Delete task"
-        : st === "pending" ? "Reset task"
-        : "Update task";
-      return { label: verb, target: pick("subject") };
-    }
-    case "taskget":      return { label: "Read task" };
-    case "tasklist":     return { label: "List tasks" };
-    case "taskoutput":   return { label: "Read task output" };
-    case "taskstop":     return { label: "Stop task" };
-    default:             return { label: step.name };
-  }
-}
-
-function ToolField({ label, value }: { label: string; value: ReactNode }) {
-  return (
-    <div className="tool-field">
-      <span className="tool-field-label">{label}</span>
-      <span className="tool-field-value">{value}</span>
-    </div>
-  );
-}
-
 type DiffLine = { type: "ctx" | "add" | "del"; text: string };
 
-/** Lightweight LCS line diff between two strings. Falls back to plain
- *  remove/add blocks when the inputs are too large for the O(n·m) table. */
+/** Lightweight LCS line diff between two strings. */
 function lineDiff(oldStr: string, newStr: string): DiffLine[] {
   const a = oldStr.split("\n");
   const b = newStr.split("\n");
@@ -293,345 +233,27 @@ function lineDiff(oldStr: string, newStr: string): DiffLine[] {
   return out;
 }
 
-function DiffBlock({ diff, title }: { diff: DiffLine[]; title: string }) {
+function DiffBlock({ diff }: { diff: DiffLine[] }) {
   return (
-    <div className="tool-diff-section">
-      <div className="tool-diff-title">{title}</div>
-      <pre className="tool-diff">
-        {diff.map((d, i) => (
-          <span key={i} className={`diff-line diff-line--${d.type}`}>
-            <span className="diff-marker">{d.type === "add" ? "+" : d.type === "del" ? "-" : " "}</span>
-            <span className="diff-text">{d.text || " "}</span>
-          </span>
-        ))}
-      </pre>
-    </div>
-  );
-}
-
-/** Added/removed line counts for an Edit/MultiEdit/Write step, for the header badge. */
-function diffStats(step: ToolStep): { added: number; removed: number } | null {
-  const input = (step.input ?? null) as Record<string, unknown> | null;
-  if (!input) return null;
-  const n = step.name.toLowerCase();
-  const str = (k: string) => (typeof input[k] === "string" ? (input[k] as string) : undefined);
-
-  if (n === "edit") {
-    const o = str("old_string");
-    const nw = str("new_string");
-    if (o == null || nw == null) return null;
-    const d = lineDiff(o, nw);
-    return {
-      added: d.filter((x) => x.type === "add").length,
-      removed: d.filter((x) => x.type === "del").length,
-    };
-  }
-  if (n === "multiedit") {
-    const edits = input.edits;
-    if (!Array.isArray(edits)) return null;
-    let added = 0;
-    let removed = 0;
-    for (const e of edits) {
-      if (e && typeof e === "object") {
-        const ee = e as Record<string, unknown>;
-        if (typeof ee.old_string === "string" && typeof ee.new_string === "string") {
-          const d = lineDiff(ee.old_string, ee.new_string);
-          added += d.filter((x) => x.type === "add").length;
-          removed += d.filter((x) => x.type === "del").length;
-        }
-      }
-    }
-    return { added, removed };
-  }
-  if (n === "write") {
-    const c = str("content");
-    if (c == null) return null;
-    return { added: c.split("\n").length, removed: 0 };
-  }
-  return null;
-}
-
-/**
- * Structured preview of a tool's INPUT, shown while the step is running so the
- * user can watch what it is about to do (command, target file, search pattern…).
- */
-function renderToolInput(step: ToolStep, onOpenPreview: (t: PreviewRequest) => void): ReactNode {
-  const input = (step.input ?? null) as Record<string, unknown> | null;
-  if (!input) return <span className="tool-field-empty">starting…</span>;
-
-  const n = step.name.toLowerCase();
-  const str = (...keys: string[]): string | undefined => {
-    for (const k of keys) {
-      const v = input[k];
-      if (typeof v === "string" && v.trim()) return v;
-    }
-    return undefined;
-  };
-  const num = (k: string): number | undefined =>
-    typeof input[k] === "number" ? (input[k] as number) : undefined;
-
-  const rows: ReactNode[] = [];
-  const push = (label: string, value: ReactNode) =>
-    rows.push(<ToolField key={label} label={label} value={value} />);
-
-  if (n === "bash") {
-    push("command", <code>{str("command")}</code>);
-  } else if (n === "read") {
-    push("file", <OpenableCode value={str("file_path") ?? ""} kind="file" onOpenPreview={onOpenPreview} />);
-    if (num("offset") != null) push("offset", String(num("offset")));
-    if (num("limit") != null) push("limit", String(num("limit")));
-  } else if (n === "edit") {
-    push("file", <OpenableCode value={str("file_path") ?? ""} kind="file" onOpenPreview={onOpenPreview} />);
-    const oldS = str("old_string");
-    const newS = str("new_string");
-    if (oldS != null && newS != null) {
-      rows.push(<DiffBlock key="changes" diff={lineDiff(oldS, newS)} title="changes" />);
-    } else if (newS != null) {
-      push("new", truncateText(newS, 200));
-    }
-  } else if (n === "multiedit") {
-    push("file", <OpenableCode value={str("file_path") ?? ""} kind="file" onOpenPreview={onOpenPreview} />);
-    const edits = input.edits;
-    if (Array.isArray(edits)) {
-      edits.forEach((e, idx) => {
-        if (e && typeof e === "object") {
-          const ee = e as Record<string, unknown>;
-          if (typeof ee.old_string === "string" && typeof ee.new_string === "string") {
-            rows.push(
-              <DiffBlock
-                key={`change-${idx}`}
-                diff={lineDiff(ee.old_string, ee.new_string)}
-                title={edits.length > 1 ? `change ${idx + 1}` : "changes"}
-              />,
-            );
-          }
-        }
-      });
-    }
-  } else if (n === "write") {
-    push("file", <OpenableCode value={str("file_path") ?? ""} kind="file" onOpenPreview={onOpenPreview} />);
-    const content = str("content");
-    if (content) {
-      const lines = content.split("\n");
-      const cap = 200;
-      const shown: DiffLine[] = lines.slice(0, cap).map((text) => ({ type: "add", text }));
-      const diff: DiffLine[] =
-        lines.length > cap
-          ? [...shown, { type: "ctx", text: `… (${lines.length - cap} more lines not shown)` }]
-          : shown;
-      rows.push(<DiffBlock key="content" diff={diff} title="content" />);
-    }
-  } else if (n === "notebookedit") {
-    push("notebook", <code>{str("notebook_path")}</code>);
-  } else if (n === "glob") {
-    push("pattern", <code>{str("pattern")}</code>);
-    if (str("path")) push("path", <code>{str("path")}</code>);
-  } else if (n === "grep") {
-    push("pattern", <code>{str("pattern")}</code>);
-    if (str("path")) push("path", <code>{str("path")}</code>);
-    if (str("glob")) push("glob", <code>{str("glob")}</code>);
-  } else if (n === "task" || n === "agent") {
-    if (str("subagent_type")) push("agent", <code>{str("subagent_type")}</code>);
-    if (str("description")) push("task", str("description"));
-    const prompt = str("prompt");
-    if (prompt) push("prompt", truncateText(prompt, 160));
-  } else if (n === "webfetch") {
-    push("url", <OpenableCode value={str("url") ?? ""} kind="url" onOpenPreview={onOpenPreview} />);
-    if (str("prompt")) push("prompt", str("prompt"));
-  } else if (n === "websearch") {
-    push("query", <code>{str("query")}</code>);
-  } else if (n === "taskcreate") {
-    if (str("subject")) push("task", str("subject"));
-    if (str("activeForm")) push("doing", str("activeForm"));
-    if (str("description")) push("detail", truncateText(str("description")!, 160));
-  } else if (n === "taskupdate") {
-    const st = str("status");
-    if (st) push("status", taskStatusChip(st));
-    if (str("activeForm")) push("doing", str("activeForm"));
-    if (str("subject")) push("rename to", str("subject"));
-    if (str("owner")) push("owner", <code>{str("owner")}</code>);
-    const tid = str("taskId") ?? str("task_id");
-    if (tid) push("id", <code>{tid.slice(0, 8)}</code>);
-  } else if (n === "taskget" || n === "taskoutput" || n === "taskstop") {
-    const tid = str("taskId") ?? str("task_id");
-    if (tid) push("id", <code>{tid.slice(0, 8)}</code>);
-  } else {
-    return <pre className="tool-detail">{JSON.stringify(input, null, 2)}</pre>;
-  }
-
-  return <div className="tool-fields">{rows}</div>;
-}
-
-function ToolStepCardImpl({ step, onOpenPreview }: { step: ToolStep; onOpenPreview: (t: PreviewRequest) => void }) {
-  // Convention: a running step is expanded (watch it work); once it has a
-  // result it auto-collapses to keep the transcript readable. The user can
-  // still click any card to expand/collapse manually.
-  const [open, setOpen] = useState(step.status === "running");
-  const prevStatus = useRef(step.status);
-  useEffect(() => {
-    if (step.status === prevStatus.current) return;
-    prevStatus.current = step.status;
-    setOpen(step.status === "running");
-  }, [step.status]);
-
-  const { label, target, open: openable } = describeTool(step);
-  const diffStat = useMemo(() => diffStats(step), [step]);
-  const isRunning = step.status === "running";
-  const hasResult = Boolean(step.result);
-  const lname = step.name.toLowerCase();
-  // Edit/Write steps are most useful as a diff of their input (old→new), shown
-  // both while running and after completion; other tools show input while
-  // running and their result text once done.
-  const isEditLike = lname === "edit" || lname === "multiedit" || lname === "write";
-  const showInput = isRunning || (isEditLike && step.input != null);
-  const taskStatusRaw =
-    lname === "taskupdate" &&
-    step.input != null &&
-    typeof (step.input as Record<string, unknown>).status === "string"
-      ? ((step.input as Record<string, unknown>).status as string)
-      : undefined;
-  const hasBody = isRunning || hasResult;
-
-  const body = showInput ? (
-    renderToolInput(step, onOpenPreview)
-  ) : (
-    <pre className={`tool-detail${step.status === "error" ? " tool-detail--error" : ""}`}>
-      {step.result}
-    </pre>
-  );
-
-  return (
-    <div
-      className={`tool-step tool-step--${step.status}${open && hasBody ? " tool-step--open" : ""}`}
-    >
-      <button
-        className="tool-step-header"
-        onClick={() => hasBody && setOpen((o) => !o)}
-        type="button"
-        aria-expanded={open}
-      >
-        <span className="tool-icon">{iconForTool(step.name)}</span>
-        <span className="tool-purpose">{label}</span>
-        {target && (
-          openable && (openable.kind === "url" || isPreviewableFile(openable.value)) ? (
-            <span
-              className="tool-target"
-              title="Open in preview"
-              style={{ color: "var(--accent)", cursor: "pointer", textDecoration: "underline" }}
-              onClick={(e) => {
-                e.stopPropagation();
-                onOpenPreview(
-                  openable.kind === "url"
-                    ? { kind: "url", url: openable.value }
-                    : { kind: "file", path: openable.value }
-                );
-              }}
-            >
-              {target}
-            </span>
-          ) : (
-            <span className="tool-target" title={target}>{target}</span>
-          )
-        )}
-        {diffStat && (diffStat.added > 0 || diffStat.removed > 0) && (
-          <span
-            className="tool-diff-stat"
-            title={`${diffStat.added} added · ${diffStat.removed} removed`}
-          >
-            {diffStat.added > 0 && <span className="tool-diff-stat-add">+{diffStat.added}</span>}
-            {diffStat.removed > 0 && <span className="tool-diff-stat-del">-{diffStat.removed}</span>}
-          </span>
-        )}
-        {taskStatusRaw && taskStatusChip(taskStatusRaw)}
-        <span className="tool-status">
-          {isRunning && <span className="tool-spinner" aria-label="running" />}
-          {step.status === "done" && <span className="tool-check" title="done">✓</span>}
-          {step.status === "error" && <span className="tool-x" title="error">✕</span>}
-        </span>
-        {hasBody && <span className="tool-chevron">{open ? "▾" : "▸"}</span>}
-      </button>
-      {open && hasBody && body}
-    </div>
-  );
-}
-
-const ToolStepCard = memo(ToolStepCardImpl);
-
-function ToolActivity({ tools, onOpenPreview }: { tools: ToolStep[]; onOpenPreview: (t: PreviewRequest) => void }) {
-  if (!tools || tools.length === 0) return null;
-  const running = tools.filter((t) => t.status === "running").length;
-  const done = tools.filter((t) => t.status === "done").length;
-  const errored = tools.filter((t) => t.status === "error").length;
-  return (
-    <div className="tool-activity">
-      <div className="tool-activity-summary">
-        {running > 0 ? (
-          <span className="tool-summary-running">
-            <span className="tool-spinner" /> Running {running}
-          </span>
-        ) : (
-          <span className="tool-summary-done">✓ {done + errored} tool{done + errored === 1 ? "" : "s"}</span>
-        )}
-        {running > 0 && (done > 0 || errored > 0) && (
-          <span className="tool-summary-count">· {done} done{errored > 0 ? ` · ${errored} failed` : ""}</span>
-        )}
-      </div>
-      {tools.map((step) => (
-        <ToolStepCard key={step.id} step={step} onOpenPreview={onOpenPreview} />
+    <div style={{ margin: "6px 0" }}>
+      {diff.map((d, i) => (
+        <div key={i} className={`diff-line ${d.type}`}>
+          <span className="diff-marker">{d.type === "add" ? "+" : d.type === "del" ? "-" : " "}</span>
+          <span>{d.text || " "}</span>
+        </div>
       ))}
     </div>
   );
 }
 
-function ThinkingCard({ message }: { message: Message }) {
-  const [open, setOpen] = useState(false);
-  const hasRunningTool = (message.tools ?? []).some((t) => t.status === "running");
-  // Show the card while the model is reasoning (streaming, no answer text yet,
-  // no tool actively running) AND/OR once reasoning text has arrived. Unlike the
-  // old indicator, this is NOT suppressed just because completed tools exist —
-  // the post-tool thinking gap is exactly when it matters most.
-  const isThinking =
-    message.status === "streaming" && !message.content && !hasRunningTool;
-  const hasText = Boolean(message.thinking && message.thinking.length > 0);
-  if (!isThinking && !hasText) return null;
-
-  return (
-    <div className={`thinking-card${isThinking ? " thinking-card--active" : ""}`}>
-      <button
-        className="thinking-card-header"
-        type="button"
-        onClick={() => hasText && setOpen((o) => !o)}
-        aria-expanded={open}
-      >
-        {isThinking ? (
-          <span className="tool-spinner" />
-        ) : (
-          <span className="thinking-card-icon">💭</span>
-        )}
-        <span className="thinking-card-title">Thinking</span>
-        {message.thinkingTokens ? (
-          <span className="thinking-card-tokens">
-            {formatTokens(message.thinkingTokens)} tokens
-          </span>
-        ) : null}
-        {hasText && <span className="tool-chevron">{open ? "▾" : "▸"}</span>}
-      </button>
-      {open && hasText && <pre className="thinking-card-body">{message.thinking}</pre>}
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Formatting helpers + usage stats
-// ---------------------------------------------------------------------------
-
 function formatTokens(n: number): string {
-  if (n >= 1000) return `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
   return String(n);
 }
 
 function formatDuration(ms?: number): string {
-  if (ms == null) return "";
+  if (!ms || ms < 0) return "";
   if (ms < 1000) return `${ms}ms`;
   const s = ms / 1000;
   if (s < 60) return `${s.toFixed(s < 10 ? 1 : 0)}s`;
@@ -640,67 +262,284 @@ function formatDuration(ms?: number): string {
 }
 
 function formatCost(usd?: number): string {
-  if (usd == null) return "";
-  if (usd < 0.01) return `$${usd.toFixed(4)}`;
-  return `$${usd.toFixed(2)}`;
+  if (usd == null || !Number.isFinite(usd)) return "";
+  return `$${usd < 0.01 && usd > 0 ? usd.toFixed(4) : usd.toFixed(2)}`;
 }
 
-function Stat({ label, value, accent }: { label: string; value: string; accent?: boolean }) {
+/** The collapsible 「查看详情」 body: raw fields, diffs, thinking, usage. */
+function ProcDetails({ message }: { message: Message }) {
+  const tools = message.tools ?? [];
   return (
-    <span className={`stat-chip${accent ? " stat-chip--accent" : ""}`} title={label}>
-      <span className="stat-chip-label">{label}</span>
-      <span className="stat-chip-value">{value}</span>
-    </span>
-  );
-}
-
-function UsageStats({ usage }: { usage: MessageUsage }) {
-  const totalIn = usage.inputTokens + usage.cacheReadTokens + usage.cacheCreationTokens;
-  const chips = [
-    <Stat key="in" label="input" value={formatTokens(usage.inputTokens)} />,
-    usage.cacheReadTokens > 0 && (
-      <Stat key="cr" label="cache read" value={formatTokens(usage.cacheReadTokens)} />
-    ),
-    usage.cacheCreationTokens > 0 && (
-      <Stat key="cc" label="cache write" value={formatTokens(usage.cacheCreationTokens)} />
-    ),
-    <Stat key="out" label="output" value={formatTokens(usage.outputTokens)} accent />,
-    usage.costUsd != null && <Stat key="cost" label="cost" value={formatCost(usage.costUsd)} />,
-    usage.durationMs != null && (
-      <Stat key="dur" label="time" value={formatDuration(usage.durationMs)} />
-    ),
-    usage.numTurns != null && usage.numTurns > 1 && (
-      <Stat key="turns" label="turns" value={String(usage.numTurns)} />
-    ),
-  ].filter(Boolean);
-
-  if (chips.length === 0) return null;
-  return (
-    <div className={`usage-stats${usage.live ? " usage-stats--live" : ""}`}>
-      <span className="usage-stats-arrow" title={`total in: ${formatTokens(totalIn)}`}>↗</span>
-      {chips}
-      {usage.model && (
-        <span className="usage-stats-model" title="model">{usage.model}</span>
+    <div className="proc-details">
+      {message.thinking?.trim() && (
+        <div className="proc-detail-raw">{message.thinking.trim()}</div>
+      )}
+      {tools.map((t) => {
+        const input = (t.input ?? null) as Record<string, unknown> | null;
+        const oldS = input && typeof input.old_string === "string" ? input.old_string : null;
+        const newS = input && typeof input.new_string === "string" ? input.new_string : null;
+        const writeContent = t.name.toLowerCase() === "write" && input && typeof input.content === "string" ? (input.content as string) : null;
+        return (
+          <div key={t.id} style={{ marginBottom: 8 }}>
+            <div style={{ color: "var(--text-2)" }}>
+              {iconForTool(t.name)} {t.name}
+            </div>
+            {t.rawInput && (
+              <div className="proc-detail-raw">{truncateText(t.rawInput, 600)}</div>
+            )}
+            {oldS != null && newS != null && <DiffBlock diff={lineDiff(oldS, newS)} />}
+            {writeContent != null && (
+              <DiffBlock
+                diff={writeContent
+                  .split("\n")
+                  .slice(0, 200)
+                  .map((text) => ({ type: "add" as const, text }))}
+              />
+            )}
+            {t.result && (
+              <div className="proc-detail-raw">{truncateText(t.result, 400)}</div>
+            )}
+          </div>
+        );
+      })}
+      {message.usage && (
+        <div className="proc-usage">
+          <span className="stat-chip">↑ <b>{formatTokens(message.usage.inputTokens)}</b></span>
+          {message.usage.cacheReadTokens > 0 && (
+            <span className="stat-chip">cache <b>{formatTokens(message.usage.cacheReadTokens)}</b></span>
+          )}
+          <span className="stat-chip">↓ <b>{formatTokens(message.usage.outputTokens)}</b></span>
+          {message.usage.costUsd != null && (
+            <span className="stat-chip"><b>{formatCost(message.usage.costUsd)}</b></span>
+          )}
+          {message.usage.durationMs != null && (
+            <span className="stat-chip"><b>{formatDuration(message.usage.durationMs)}</b></span>
+          )}
+          {message.thinkingTokens ? (
+            <span className="stat-chip">think <b>{formatTokens(message.thinkingTokens)}</b></span>
+          ) : null}
+          {message.usage.model && (
+            <span className="stat-chip"><b>{message.usage.model}</b></span>
+          )}
+        </div>
       )}
     </div>
   );
 }
 
-function MessageBubbleImpl({ message, onOpenPreview }: MessageBubbleProps) {
+function ProcessCard({
+  message,
+  onOpenPreview,
+}: {
+  message: Message;
+  onOpenPreview: (t: PreviewRequest) => void;
+}) {
+  const { t } = useTranslation();
+  const tools = useMemo(() => message.tools ?? [], [message.tools]);
+  const running = tools.some((s) => s.status === "running");
+  const files = useMemo(() => filesTouched(tools), [tools]);
+
+  // Steps start expanded so the user can follow along; collapse automatically
+  // when the turn finishes.
+  const [open, setOpen] = useState(true);
+  const [showDetails, setShowDetails] = useState(false);
+  const wasRunning = useRef(false);
+  useEffect(() => {
+    if (wasRunning.current && !running) setOpen(false);
+    wasRunning.current = running;
+  }, [running]);
+
+  const seconds = message.usage?.durationMs ? formatDuration(message.usage.durationMs) : "";
+  const meta: string[] = [];
+  if (!running) {
+    if (files.length > 0) meta.push(t("process.files", { n: files.length }));
+    if (seconds) meta.push(t("process.seconds", { s: seconds.replace(/s$/, "") }));
+  }
+
+  return (
+    <div className="proc">
+      <button className="proc-head" onClick={() => setOpen((v) => !v)}>
+        <span className={`pi${running ? "" : " done"}`}>
+          {running ? (
+            <span className="st-spin" style={{ borderTopColor: "var(--accent)" }} />
+          ) : (
+            "✓"
+          )}
+        </span>
+        <span className="proc-title">
+          {running
+            ? t("process.running")
+            : `${t("process.done", { n: tools.length })}${meta.length ? " · " + meta.join(" · ") : ""}`}
+        </span>
+        <span className="proc-chev">{open ? "▾" : "▸"}</span>
+      </button>
+      {open && (
+        <>
+          <div className="proc-steps">
+            {tools.map((s) => (
+              <div key={s.id} className={`proc-step ${s.status}`}>
+                <span className="si">
+                  {s.status === "running" ? (
+                    <span className="st-spin" />
+                  ) : s.status === "error" ? (
+                    "✕"
+                  ) : (
+                    iconForTool(s.name)
+                  )}
+                </span>
+                <span style={{ flexShrink: 0 }}>{t(`process.${verbKeyForTool(s.name)}`)}</span>
+                {toolFilePath(s) && (
+                  <button
+                    className="st-target"
+                    style={{
+                      background: "none",
+                      border: "none",
+                      padding: 0,
+                      cursor: isPreviewableFile(toolFilePath(s)!) ? "pointer" : "default",
+                      color: isPreviewableFile(toolFilePath(s)!) ? "var(--text-2)" : "var(--text-3)",
+                    }}
+                    onClick={() => {
+                      const p = toolFilePath(s)!;
+                      if (isPreviewableFile(p)) onOpenPreview({ kind: "file", path: p });
+                    }}
+                    title={toolFilePath(s)!}
+                  >
+                    {basename(toolFilePath(s)!)}
+                  </button>
+                )}
+                {!toolFilePath(s) && s.rawInput && (
+                  <span className="st-target">{truncateText(s.rawInput, 60)}</span>
+                )}
+                {s.status === "error" && (
+                  <span style={{ color: "var(--danger)", fontSize: 11, flexShrink: 0 }}>✕</span>
+                )}
+              </div>
+            ))}
+          </div>
+          {files.length > 0 && (
+            <div className="fchips">
+              {files.map((p) => (
+                <button
+                  key={p}
+                  className="fchip"
+                  onClick={() => {
+                    if (isPreviewableFile(p)) onOpenPreview({ kind: "file", path: p });
+                  }}
+                  title={p}
+                >
+                  📄 {basename(p)}
+                </button>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+      <div style={{ padding: "0 14px 10px" }}>
+        <button className="proc-details-toggle" onClick={() => setShowDetails((v) => !v)}>
+          {showDetails ? t("process.hideDetails") : t("process.details")}
+        </button>
+      </div>
+      {showDetails && <ProcDetails message={message} />}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// File card (spec §4.4) — an agent-written file as a tappable card
+// ---------------------------------------------------------------------------
+
+function fileEmoji(name: string): string {
+  const ext = name.split(".").pop()?.toLowerCase() ?? "";
+  if (["png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp"].includes(ext)) return "🖼";
+  if (["md", "markdown", "txt"].includes(ext)) return "📝";
+  if (["json", "yaml", "yml", "toml"].includes(ext)) return "🧾";
+  if (["ts", "tsx", "js", "jsx", "py", "rs", "go", "java", "c", "cpp", "h", "rb", "php", "sh"].includes(ext))
+    return "📄";
+  if (["html", "htm", "css"].includes(ext)) return "🌐";
+  return "📦";
+}
+
+function FileCard({
+  path,
+  onOpenPreview,
+}: {
+  path: string;
+  onOpenPreview: (t: PreviewRequest) => void;
+}) {
+  const { t } = useTranslation();
+  const name = basename(path);
+  const ext = name.includes(".") ? name.split(".").pop()!.toUpperCase() : "";
+
+  const shareOrOpen = useCallback(() => {
+    // Web Share on Android can hand the file itself to other apps; elsewhere,
+    // reveal it via the system handler.
+    const share = (navigator as Navigator & { share?: (d: { title?: string }) => Promise<void> }).share;
+    if (typeof share === "function") {
+      void share.call(navigator, { title: name }).catch(() => void shellOpen(path));
+    } else {
+      void shellOpen(path);
+    }
+  }, [path, name]);
+
+  return (
+    <div className="filecard">
+      <div className="fi">{fileEmoji(name)}</div>
+      <div className="fmeta">
+        <div className="fname" title={path}>{name}</div>
+        <div className="fsub">{ext || "—"}</div>
+      </div>
+      <div className="factions">
+        <button
+          className="btn btn-sm"
+          onClick={() => onOpenPreview({ kind: "file", path })}
+        >
+          {t("preview.title")}
+        </button>
+        <button className="btn btn-ghost btn-sm" onClick={shareOrOpen}>
+          {t("common.share")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Markdown with theme-aware code highlighting
+// ---------------------------------------------------------------------------
+
+/** Track the resolved data-theme so code blocks follow light/dark. */
+function useCodeTheme(): "dark" | "light" {
+  const read = useCallback(
+    () =>
+      (typeof document !== "undefined" &&
+        document.documentElement.getAttribute("data-theme")) === "light"
+        ? "light"
+        : "dark",
+    [],
+  );
+  const [theme, setTheme] = useState<"dark" | "light">(read);
+  useEffect(() => {
+    if (typeof MutationObserver === "undefined") return;
+    const obs = new MutationObserver(() => setTheme(read()));
+    obs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+    return () => obs.disconnect();
+  }, [read]);
+  return theme;
+}
+
+// ---------------------------------------------------------------------------
+// The bubble
+// ---------------------------------------------------------------------------
+
+function MessageBubbleImpl({ message, onOpenPreview, onRetry, onDelete }: MessageBubbleProps) {
+  const { t } = useTranslation();
   const isUser = message.role === "user";
-  const isStreamingAssistant = !isUser && message.status === "streaming";
-  const time = isUser
-    ? new Date(message.timestamp).toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit",
-      })
-    : new Date(message.timestamp).toLocaleString([], {
-        month: "2-digit",
-        day: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
-      });
+  const isStreaming = !isUser && message.status === "streaming";
+  const isError = message.status === "error";
+  const codeTheme = useCodeTheme();
 
   const markdownComponents = useMemo(
     () => ({
@@ -713,7 +552,6 @@ function MessageBubbleImpl({ message, onOpenPreview }: MessageBubbleProps) {
                 e.preventDefault();
                 onOpenPreview({ kind: "url", url: href });
               }}
-              className="text-[var(--accent)] hover:underline"
               {...props}
             >
               {children}
@@ -738,13 +576,14 @@ function MessageBubbleImpl({ message, onOpenPreview }: MessageBubbleProps) {
                 <CopyButton text={codeString} />
               </div>
               <SyntaxHighlighter
-                style={oneDark}
+                style={codeTheme === "light" ? oneLight : oneDark}
                 language={match[1]}
                 PreTag="div"
                 customStyle={{
                   margin: 0,
-                  borderRadius: "0 0 8px 8px",
-                  fontSize: "0.85em",
+                  borderRadius: 0,
+                  fontSize: "13px",
+                  lineHeight: "20px",
                   overflowX: "auto",
                   maxWidth: "100%",
                 }}
@@ -762,95 +601,103 @@ function MessageBubbleImpl({ message, onOpenPreview }: MessageBubbleProps) {
         );
       },
     }),
-    [onOpenPreview],
+    [onOpenPreview, codeTheme],
   );
 
-  return (
-    <div
-      className={`message-enter flex ${isUser ? "justify-end" : "justify-start"} mb-4`}
-    >
-      <div
-        className={`min-w-0 overflow-hidden ${
-          isUser
-            ? "max-w-[90%] rounded-2xl px-4 py-3 bg-[var(--bg-user-msg)] rounded-br-sm"
-            : "max-w-full"
-        }`}
-      >
-        {isUser ? (
-          <div className="flex flex-col gap-2">
-            {message.images && message.images.length > 0 && (
-              <div className="flex flex-wrap gap-1.5">
-                {message.images.map((p) => (
-                  <img
-                    key={p}
-                    src={convertFileSrc(p)}
-                    alt={p.split(/[/\\]/).pop() ?? p}
-                    className="max-w-[200px] max-h-[160px] rounded-lg object-cover border border-[var(--border-color)]"
-                  />
-                ))}
-              </div>
-            )}
-            {message.content && (
-              <UserContent content={message.content} />
-            )}
+  // Files the agent wrote/edited this turn → file cards above the reply.
+  const writtenFiles = useMemo(() => {
+    if (isUser) return [];
+    return (message.tools ?? [])
+      .filter(
+        (s) =>
+          ["write", "edit", "multiedit", "notebookedit"].includes(s.name.toLowerCase()) &&
+          s.status === "done",
+      )
+      .map((s) => toolFilePath(s))
+      .filter((p): p is string => !!p)
+      .filter((p, i, arr) => arr.indexOf(p) === i);
+  }, [isUser, message.tools]);
+
+  const actions = (
+    <div className={`msg-actions${isError ? " show" : ""}`}>
+      <button className="msg-action-btn" onClick={() => copyText(message.content)}>
+        {t("common.copy")}
+      </button>
+      {onRetry && (
+        <button
+          className="msg-action-btn"
+          style={isError ? { color: "var(--accent)", fontWeight: 600 } : undefined}
+          onClick={onRetry}
+        >
+          {t("common.retry")}
+        </button>
+      )}
+      {onDelete && (
+        <button className="msg-action-btn" onClick={onDelete}>
+          {t("common.delete")}
+        </button>
+      )}
+    </div>
+  );
+
+  if (isUser) {
+    return (
+      <div className="msg-user">
+        {message.images && message.images.length > 0 && (
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: message.content ? 6 : 0 }}>
+            {message.images.map((p) => (
+              <img
+                key={p}
+                src={convertFileSrc(p)}
+                alt={p.split(/[/\\]/).pop() ?? p}
+                className="thumb"
+              />
+            ))}
           </div>
-        ) : (
-          <>
-            {message.tools && message.tools.length > 0 && (
-              <ToolActivity tools={message.tools} onOpenPreview={onOpenPreview} />
-            )}
-
-            <ThinkingCard message={message} />
-
-            <div
-              className={`markdown-body text-sm text-[var(--text-primary)] ${
-                isStreamingAssistant ? "streaming-cursor" : ""
-              }`}
-            >
-            {isStreamingAssistant ? (
-              <p className="whitespace-pre-wrap [overflow-wrap:anywhere] m-0">
-                {message.content || "\u00a0"}
-              </p>
-            ) : (
-            <ReactMarkdown
-              remarkPlugins={[remarkGfm]}
-              rehypePlugins={[rehypeRaw]}
-              components={markdownComponents}
-            >
-              {message.content || "\u00a0"}
-            </ReactMarkdown>
-            )}
-            </div>
-          </>
         )}
+        {message.content && <UserContent content={message.content} />}
+        {actions}
+      </div>
+    );
+  }
 
-        <div className="flex items-center gap-2 mt-2">
-          <span className="text-[10px] text-[var(--text-secondary)] opacity-70">
-            {time}
-          </span>
-          {message.status === "error" && (
-            <span className="text-[10px] text-red-400">Error</span>
-          )}
-          {message.status === "streaming" && (
-            <span className="text-[10px] text-[var(--accent)]">Streaming...</span>
+  return (
+    <div className="msg-ai">
+      {message.tools && message.tools.length > 0 && (
+        <ProcessCard message={message} onOpenPreview={onOpenPreview} />
+      )}
+
+      {writtenFiles.map((p) => (
+        <FileCard key={p} path={p} onOpenPreview={onOpenPreview} />
+      ))}
+
+      {isError ? (
+        <div className="msg-err">
+          {message.content ? (
+            <span style={{ whiteSpace: "pre-wrap" }}>{message.content}</span>
+          ) : (
+            t("errors.serviceDown")
           )}
         </div>
+      ) : (
+        <div className={`markdown-body${isStreaming ? " streaming-cursor" : ""}`}>
+          <ReactMarkdown
+            remarkPlugins={[remarkGfm]}
+            rehypePlugins={[rehypeRaw]}
+            components={markdownComponents}
+          >
+            {message.content || (isStreaming ? "" : "\u00a0")}
+          </ReactMarkdown>
+        </div>
+      )}
 
-        {!isUser && message.usage && <UsageStats usage={message.usage} />}
-      </div>
+      {actions}
     </div>
   );
 }
 
 /**
  * Memoized so a streaming flush re-renders only the active (last) message.
- *
- * `useChat` rebuilds the whole conversation tree on every stream batch, but
- * `applyStreamBatch` only creates a new object for the streaming message — every
- * earlier message keeps its reference, so a shallow memo skips re-running
- * ReactMarkdown / Prism for the entire history. Without this, a verbose turn
- * (live deltas, code blocks and many tool steps) re-parses the whole
- * transcript ~60×/s and freezes the page.
  */
 const MessageBubble = memo(MessageBubbleImpl);
 

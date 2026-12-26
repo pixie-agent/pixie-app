@@ -1,7 +1,7 @@
 /**
- * Shared helpers for deciding what's previewable, used by the right-side
- * preview panel (`RightPanel.tsx`) and by chat message bubbles
- * (`MessageBubble.tsx`) so "supported" means the same thing in both places.
+ * Shared helpers for deciding what's previewable, used by the preview sheet
+ * (`PreviewSheet.tsx`) and by chat message bubbles (`MessageBubble.tsx`) so
+ * "supported" means the same thing in both places.
  */
 
 export function getExtension(name: string): string {

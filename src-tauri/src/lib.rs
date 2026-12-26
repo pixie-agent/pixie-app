@@ -267,6 +267,9 @@ pub struct FileEntry {
     pub path: String,
     pub is_dir: bool,
     pub size: u64,
+    /// Last modification time in milliseconds since the Unix epoch (0 if unknown)
+    #[serde(default)]
+    pub modified: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -526,6 +529,12 @@ fn list_directory(path: String) -> Result<Vec<FileEntry>, String> {
             path: entry.path().to_string_lossy().to_string(),
             is_dir: metadata.is_dir(),
             size: metadata.len(),
+            modified: metadata
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
         });
     }
     files.sort_by(|a, b| {

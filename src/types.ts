@@ -188,6 +188,8 @@ export interface FileEntry {
   path: string;
   is_dir: boolean;
   size: number;
+  /** Last modification time, ms since epoch (0 when unknown). */
+  modified: number;
 }
 
 /** A preview-open request (what callers pass to the handler). */

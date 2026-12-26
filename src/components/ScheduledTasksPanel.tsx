@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
-import type { ScheduledTask, ScheduleSpec, TaskRunRecord, WorkspaceState, AgentEngineId } from "../types";
-import { AGENT_ENGINES } from "../types";
+import { useTranslation } from "react-i18next";
+import type { ScheduledTask, ScheduleSpec, TaskRunRecord, WorkspaceState } from "../types";
 
 interface ScheduledTasksPanelProps {
   workspaces: WorkspaceState[];
@@ -12,10 +12,11 @@ interface ScheduledTasksPanelProps {
     prompt: string;
     schedule: ScheduleSpec;
     enabled: boolean;
-    engine: AgentEngineId;
+    engine: "builtin";
   }) => Promise<ScheduledTask | void>;
   onUpdate: (task: ScheduledTask) => Promise<void>;
-  onDelete: (id: string) => Promise<void>;
+  /** App wraps this in the in-app confirm dialog before deleting. */
+  onDelete: (id: string) => void;
   onToggle: (id: string, enabled: boolean) => Promise<void>;
   onRunNow: (id: string) => Promise<void>;
   onClose: () => void;
@@ -28,31 +29,39 @@ function pad(n: number): string {
 function formatSchedule(s: ScheduleSpec): string {
   switch (s.type) {
     case "daily_time":
-      return `Daily at ${pad(s.hour)}:${pad(s.minute)}`;
+      return `${pad(s.hour)}:${pad(s.minute)}`;
     case "weekdays_time":
-      return `Weekdays at ${pad(s.hour)}:${pad(s.minute)}`;
+      return `${pad(s.hour)}:${pad(s.minute)}`;
     case "every_n_minutes":
-      return `Every ${s.minutes} min`;
+      return `${s.minutes}`;
     case "every_n_hours":
-      return `Every ${s.hours} hr${s.hours > 1 ? "s" : ""}`;
+      return `${s.hours}`;
   }
 }
 
-function relativeFromIso(iso: string | null): string {
+/** Past-only relative time: 刚刚 / n 分钟前 / … */
+function relAgo(iso: string | null, t: (k: string, o?: Record<string, unknown>) => string): string {
   if (!iso) return "—";
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return "—";
-  const diff = ts - Date.now();
-  const abs = Math.abs(diff);
-  const mins = Math.floor(abs / 60000);
-  const fmt = (val: number, unit: string) =>
-    `${val}${unit} ${diff >= 0 ? "from now" : "ago"}`;
-  if (mins < 1) return diff >= 0 ? "in a moment" : "just now";
-  if (mins < 60) return fmt(mins, "m");
+  const mins = Math.floor((Date.now() - ts) / 60000);
+  if (mins < 1) return t("tasks.justNow");
+  if (mins < 60) return t("tasks.mAgo", { n: mins });
   const hours = Math.floor(mins / 60);
-  if (hours < 24) return fmt(hours, "h");
-  const days = Math.floor(hours / 24);
-  return fmt(days, "d");
+  if (hours < 24) return t("tasks.hAgo", { n: hours });
+  return t("tasks.dAgo", { n: Math.floor(hours / 24) });
+}
+
+/** Upcoming run shown as a compact absolute stamp (locale follows the system). */
+function relNext(iso: string | null): string {
+  if (!iso) return "—";
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return "—";
+  const d = new Date(ts);
+  const sameDay = new Date().toDateString() === d.toDateString();
+  return sameDay
+    ? `${pad(d.getHours())}:${pad(d.getMinutes())}`
+    : `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 interface Draft {
@@ -66,7 +75,6 @@ interface Draft {
   minutes: number;
   hours: number;
   enabled: boolean;
-  engine: AgentEngineId;
 }
 
 function emptyDraft(defaultWorkspace: string): Draft {
@@ -81,7 +89,6 @@ function emptyDraft(defaultWorkspace: string): Draft {
     minutes: 30,
     hours: 1,
     enabled: true,
-    engine: "builtin",
   };
 }
 
@@ -97,7 +104,6 @@ function taskToDraft(t: ScheduledTask): Draft {
     minutes: t.schedule.type === "every_n_minutes" ? t.schedule.minutes : 30,
     hours: t.schedule.type === "every_n_hours" ? t.schedule.hours : 1,
     enabled: t.enabled,
-    engine: t.engine,
   };
 }
 
@@ -114,9 +120,6 @@ function buildSpec(d: Draft): ScheduleSpec {
   }
 }
 
-const inputClass =
-  "w-full bg-[var(--bg-primary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]";
-
 export default function ScheduledTasksPanel({
   workspaces,
   tasks,
@@ -128,6 +131,7 @@ export default function ScheduledTasksPanel({
   onRunNow,
   onClose,
 }: ScheduledTasksPanelProps) {
+  const { t } = useTranslation();
   const [draft, setDraft] = useState<Draft | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expandedRun, setExpandedRun] = useState<string | null>(null);
@@ -153,9 +157,7 @@ export default function ScheduledTasksPanel({
 
   const saveDraft = async () => {
     if (!draft) return;
-    if (!draft.name.trim()) return setError("Name is required");
-    if (!draft.workspace) return setError("Pick a workspace");
-    if (!draft.prompt.trim()) return setError("Prompt is required");
+    if (!draft.name.trim() || !draft.workspace || !draft.prompt.trim()) return;
     const spec = buildSpec(draft);
     try {
       if (draft.id) {
@@ -167,7 +169,7 @@ export default function ScheduledTasksPanel({
           prompt: draft.prompt.trim(),
           schedule: spec,
           enabled: draft.enabled,
-          engine: draft.engine,
+          engine: "builtin",
           next_run: null,
           last_run: null,
         });
@@ -178,7 +180,7 @@ export default function ScheduledTasksPanel({
           prompt: draft.prompt.trim(),
           schedule: spec,
           enabled: draft.enabled,
-          engine: draft.engine,
+          engine: "builtin",
         });
       }
       setDraft(null);
@@ -188,81 +190,56 @@ export default function ScheduledTasksPanel({
     }
   };
 
+  const draftValid =
+    !!draft && !!draft.name.trim() && !!draft.workspace && !!draft.prompt.trim();
+
+  const scheduleLabel = (s: ScheduleSpec) => {
+    switch (s.type) {
+      case "daily_time":
+        return t("tasks.scheduleDailyTime") + ` ${formatSchedule(s)}`;
+      case "weekdays_time":
+        return t("tasks.scheduleWeekdaysTime") + ` ${formatSchedule(s)}`;
+      case "every_n_minutes":
+        return t("tasks.scheduleEveryMinutes") + ` ${s.minutes} ${t("tasks.minutes")}`;
+      case "every_n_hours":
+        return t("tasks.scheduleEveryHours") + ` ${s.hours} ${t("tasks.hours")}`;
+    }
+  };
+
   return (
-    <div className="settings-enter flex flex-col flex-1 min-h-0 bg-[var(--bg-secondary)]">
-        {/* Header */}
-        <div
-          className="shrink-0 flex items-center justify-between px-5 py-4 border-b border-[var(--border-color)]"
-        >
-          <h2 className="text-base font-semibold text-[var(--text-primary)]">
-            Scheduled Tasks
-          </h2>
-          <button
-            onClick={onClose}
-            className="p-1.5 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] transition-colors"
-          >
-            <svg width="18" height="18" viewBox="0 0 18 18" fill="currentColor">
-              <path
-                d="M4 4L14 14M14 4L4 14"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                fill="none"
-              />
-            </svg>
+    <div className="flex flex-col flex-1 min-h-0 bg-[var(--bg)]">
+      <div className="page" style={{ paddingTop: 12 }}>
+        <div className="page-head">
+          <button className="page-back" onClick={onClose} aria-label={t("common.back")}>
+            ←
           </button>
+          <span>{t("tasks.title")}</span>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-5 space-y-6">
-          {/* New-task button */}
-          {!draft && (
-            <button
-              onClick={startNew}
-              disabled={workspaces.length === 0}
-              className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-medium transition-colors"
-            >
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor">
-                <path
-                  d="M7 1v12M1 7h12"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  fill="none"
-                />
-              </svg>
-              New Task
-            </button>
-          )}
+        {/* Create / edit form */}
+        {draft && (
+          <section className="task-card" style={{ marginBottom: 16 }}>
+            <div className="t-head">
+              <span className="t-name">{draft.id ? t("tasks.editTask") : t("tasks.create")}</span>
+            </div>
 
-          {/* Create / edit form */}
-          {draft && (
-            <section className="bg-[var(--bg-primary)] rounded-xl p-4 border border-[var(--border-color)] space-y-3">
-              <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                {draft.id ? "Edit Task" : "New Task"}
-              </h3>
-
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)] mb-1">
-                  Name
-                </label>
+            <div style={{ marginTop: 12 }}>
+              <div className="cfield">
+                <label>{t("tasks.name")}</label>
                 <input
-                  className={inputClass}
                   value={draft.name}
                   onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                  placeholder="e.g. Daily git summary"
+                  placeholder={t("tasks.namePlaceholder")}
                 />
               </div>
 
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)] mb-1">
-                  Workspace
-                </label>
+              <div className="cfield">
+                <label>{t("tasks.workspace")}</label>
                 <select
-                  className={inputClass}
                   value={draft.workspace}
                   onChange={(e) => setDraft({ ...draft, workspace: e.target.value })}
                 >
-                  {workspaces.length === 0 && <option value="">No workspaces</option>}
+                  {workspaces.length === 0 && <option value="">—</option>}
                   {workspaces.map((w) => (
                     <option key={w.path} value={w.path}>
                       {w.name}
@@ -271,60 +248,38 @@ export default function ScheduledTasksPanel({
                 </select>
               </div>
 
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)] mb-1">
-                  Prompt
-                </label>
+              <div className="cfield">
+                <label>{t("tasks.prompt")}</label>
                 <textarea
-                  className={`${inputClass} resize-y min-h-[80px]`}
                   value={draft.prompt}
                   onChange={(e) => setDraft({ ...draft, prompt: e.target.value })}
-                  placeholder="The instruction the AI runs on schedule"
+                  placeholder={t("tasks.promptPlaceholder")}
                 />
               </div>
 
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)] mb-1">
-                  Engine
-                </label>
+              <div className="cfield">
+                <label>{t("tasks.schedule")}</label>
                 <select
-                  className={inputClass}
-                  value={draft.engine}
-                  onChange={(e) => setDraft({ ...draft, engine: e.target.value as AgentEngineId })}
-                >
-                  {AGENT_ENGINES.map((e) => (
-                    <option key={e.id} value={e.id}>{e.label}</option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)] mb-1">
-                  Schedule
-                </label>
-                <select
-                  className={inputClass}
                   value={draft.scheduleType}
                   onChange={(e) =>
                     setDraft({ ...draft, scheduleType: e.target.value as ScheduleSpec["type"] })
                   }
                 >
-                  <option value="daily_time">Daily at a time</option>
-                  <option value="weekdays_time">Weekdays at a time</option>
-                  <option value="every_n_minutes">Every N minutes</option>
-                  <option value="every_n_hours">Every N hours</option>
+                  <option value="daily_time">{t("tasks.scheduleDailyTime")}</option>
+                  <option value="weekdays_time">{t("tasks.scheduleWeekdaysTime")}</option>
+                  <option value="every_n_minutes">{t("tasks.scheduleEveryMinutes")}</option>
+                  <option value="every_n_hours">{t("tasks.scheduleEveryHours")}</option>
                 </select>
               </div>
 
               {(draft.scheduleType === "daily_time" ||
                 draft.scheduleType === "weekdays_time") && (
-                <div>
-                  <label className="block text-xs text-[var(--text-secondary)] mb-1">
-                    Time (24h, local)
+                <div className="cfield">
+                  <label>
+                    {t("tasks.hour")}/{t("tasks.minute")}
                   </label>
                   <input
                     type="time"
-                    className={inputClass}
                     value={`${pad(draft.hour)}:${pad(draft.minute)}`}
                     onChange={(e) => {
                       const [h, m] = e.target.value.split(":").map((n) => parseInt(n, 10));
@@ -339,14 +294,11 @@ export default function ScheduledTasksPanel({
               )}
 
               {draft.scheduleType === "every_n_minutes" && (
-                <div>
-                  <label className="block text-xs text-[var(--text-secondary)] mb-1">
-                    Every N minutes
-                  </label>
+                <div className="cfield">
+                  <label>{t("tasks.minutes")}</label>
                   <input
                     type="number"
                     min={1}
-                    className={inputClass}
                     value={draft.minutes}
                     onChange={(e) =>
                       setDraft({ ...draft, minutes: Math.max(1, Number(e.target.value) || 1) })
@@ -356,14 +308,11 @@ export default function ScheduledTasksPanel({
               )}
 
               {draft.scheduleType === "every_n_hours" && (
-                <div>
-                  <label className="block text-xs text-[var(--text-secondary)] mb-1">
-                    Every N hours
-                  </label>
+                <div className="cfield">
+                  <label>{t("tasks.hours")}</label>
                   <input
                     type="number"
                     min={1}
-                    className={inputClass}
                     value={draft.hours}
                     onChange={(e) =>
                       setDraft({ ...draft, hours: Math.max(1, Number(e.target.value) || 1) })
@@ -372,181 +321,163 @@ export default function ScheduledTasksPanel({
                 </div>
               )}
 
-              <label className="flex items-center gap-2 text-sm text-[var(--text-primary)] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={draft.enabled}
-                  onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
-                  className="accent-[var(--accent)]"
-                />
-                Enabled
-              </label>
-
-              {error && <p className="text-xs text-red-400">{error}</p>}
-
-              <div className="flex gap-2 pt-1">
+              <div className="srow" style={{ paddingLeft: 0, paddingRight: 0 }}>
+                <span>{draft.enabled ? t("tasks.enabled") : t("tasks.disabled")}</span>
                 <button
+                  className={`toggle ${draft.enabled ? "on" : ""}`}
+                  onClick={() => setDraft({ ...draft, enabled: !draft.enabled })}
+                  aria-pressed={draft.enabled}
+                />
+              </div>
+
+              {error && <p className="banner-danger" style={{ padding: "8px 12px" }}>{error}</p>}
+
+              <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+                <button
+                  className="btn btn-primary"
+                  style={{ flex: 1 }}
                   onClick={saveDraft}
-                  className="flex-1 px-3 py-2 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium transition-colors"
+                  disabled={!draftValid}
                 >
-                  {draft.id ? "Save" : "Create"}
+                  {draft.id ? t("common.save") : t("common.confirm")}
                 </button>
                 <button
+                  className="btn"
+                  style={{ background: "var(--surface-2)" }}
                   onClick={() => {
                     setDraft(null);
                     setError(null);
                   }}
-                  className="px-3 py-2 rounded-lg bg-[var(--bg-tertiary)] hover:opacity-80 text-[var(--text-primary)] text-xs font-medium transition-colors"
                 >
-                  Cancel
+                  {t("common.cancel")}
                 </button>
               </div>
-            </section>
-          )}
-
-          {/* Task list */}
-          <section className="space-y-2">
-            {tasks.length === 0 && !draft && (
-              <p className="text-xs text-[var(--text-secondary)] text-center py-4">
-                No scheduled tasks yet.
-              </p>
-            )}
-            {tasks.map((t) => {
-              const wsMissing = !workspaces.some((w) => w.path === t.workspace);
-              return (
-                <div
-                  key={t.id}
-                  className="bg-[var(--bg-primary)] rounded-xl p-3 border border-[var(--border-color)]"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-medium text-[var(--text-primary)] truncate">
-                          {t.name}
-                        </span>
-                        {!t.enabled && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-tertiary)] text-[var(--text-secondary)]">
-                            paused
-                          </span>
-                        )}
-                      </div>
-                      <p
-                        className={`text-xs truncate ${
-                          wsMissing ? "text-red-400" : "text-[var(--text-secondary)]"
-                        }`}
-                        title={t.workspace}
-                      >
-                        {wsMissing ? "⚠ missing: " : ""}
-                        {workspaceName(t.workspace)}
-                      </p>
-                    </div>
-                    <button
-                      onClick={() => onToggle(t.id, !t.enabled)}
-                      title={t.enabled ? "Disable" : "Enable"}
-                      className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${
-                        t.enabled ? "bg-[var(--accent)]" : "bg-[var(--bg-tertiary)]"
-                      }`}
-                    >
-                      <span
-                        className={`absolute top-0.5 w-4 h-4 rounded-full bg-white transition-all ${
-                          t.enabled ? "left-4" : "left-0.5"
-                        }`}
-                      />
-                    </button>
-                  </div>
-
-                  <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-secondary)]">
-                    <span>⏱ {formatSchedule(t.schedule)}</span>
-                    <span>next: {relativeFromIso(t.next_run)}</span>
-                    <span>last: {relativeFromIso(t.last_run)}</span>
-                  </div>
-
-                  <div className="mt-2 flex items-center gap-2">
-                    <button
-                      onClick={() => onRunNow(t.id)}
-                      className="px-2.5 py-1 rounded-lg bg-[var(--bg-tertiary)] hover:bg-[var(--accent)]/20 text-[11px] text-[var(--text-primary)] transition-colors"
-                    >
-                      Run now
-                    </button>
-                    <button
-                      onClick={() => {
-                        setError(null);
-                        setDraft(taskToDraft(t));
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-[var(--bg-tertiary)] hover:opacity-80 text-[11px] text-[var(--text-primary)] transition-colors"
-                    >
-                      Edit
-                    </button>
-                    <button
-                      onClick={() => {
-                        if (confirm(`Delete task "${t.name}"?`)) onDelete(t.id);
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-[var(--bg-tertiary)] hover:bg-red-500/20 hover:text-red-300 text-[11px] text-[var(--text-secondary)] transition-colors"
-                    >
-                      Delete
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+            </div>
           </section>
+        )}
 
-          {/* Recent runs */}
-          {recentRuns.length > 0 && (
-            <section>
-              <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-3">
-                Recent Runs
-              </h3>
-              <div className="space-y-2">
-                {recentRuns.map((r) => (
-                  <div
-                    key={r.id}
-                    className="bg-[var(--bg-primary)] rounded-xl p-3 border border-[var(--border-color)]"
-                  >
-                    <button
-                      onClick={() =>
-                        setExpandedRun(expandedRun === r.id ? null : r.id)
-                      }
-                      className="w-full flex items-center justify-between gap-2 text-left"
-                    >
-                      <span className="text-sm text-[var(--text-primary)] truncate">
-                        {r.task_name}
-                      </span>
-                      <span
-                        className={`text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
-                          r.status === "ok"
-                            ? "bg-green-500/15 text-green-400"
-                            : "bg-red-500/15 text-red-400"
-                        }`}
-                      >
-                        {r.status}
-                      </span>
-                    </button>
-                    <div className="mt-1 text-[11px] text-[var(--text-secondary)]">
-                      {relativeFromIso(r.finished_at)} · {workspaceName(r.workspace)}
-                    </div>
-                    {expandedRun === r.id && (
-                      <div className="mt-2 space-y-2 text-xs">
-                        <div>
-                          <div className="text-[var(--text-secondary)] mb-0.5">Prompt</div>
-                          <div className="whitespace-pre-wrap text-[var(--text-primary)] bg-[var(--bg-tertiary)]/40 rounded p-2">
-                            {r.prompt}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-[var(--text-secondary)] mb-0.5">Result</div>
-                          <div className="whitespace-pre-wrap text-[var(--text-primary)] bg-[var(--bg-tertiary)]/40 rounded p-2 max-h-64 overflow-y-auto">
-                            {r.result || (r.status === "error" ? "(failed)" : "(no output)")}
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </section>
+        {!draft && (
+          <button className="btn btn-primary" style={{ width: "100%" }} onClick={startNew} disabled={workspaces.length === 0}>
+            ＋ {t("tasks.create")}
+          </button>
+        )}
+
+        {/* Task list */}
+        <div style={{ marginTop: 14 }}>
+          {tasks.length === 0 && !draft && (
+            <div style={{ textAlign: "center", padding: "28px 0", color: "var(--text-3)" }}>
+              <div style={{ fontSize: 15, color: "var(--text-2)" }}>{t("tasks.noTasks")}</div>
+              <div style={{ fontSize: 12, marginTop: 6 }}>{t("tasks.noTasksSub")}</div>
+            </div>
           )}
+          {tasks.map((task) => {
+            const wsMissing = !workspaces.some((w) => w.path === task.workspace);
+            return (
+              <div key={task.id} className="task-card">
+                <div className="t-head">
+                  <span className="t-name">{task.name}</span>
+                  <span className={`task-tag ${task.enabled ? "ok" : "paused"}`}>
+                    {task.enabled ? t("tasks.enabled") : t("tasks.disabled")}
+                  </span>
+                  <button
+                    className={`toggle ${task.enabled ? "on" : ""}`}
+                    onClick={() => onToggle(task.id, !task.enabled)}
+                    title={task.enabled ? t("tasks.enabled") : t("tasks.disabled")}
+                    aria-pressed={task.enabled}
+                  />
+                </div>
+
+                <div className="t-sub">
+                  <span style={wsMissing ? { color: "var(--danger)" } : undefined}>
+                    {wsMissing ? "⚠ " : "📁 "}
+                    {workspaceName(task.workspace)}
+                  </span>
+                  <span>⏱ {scheduleLabel(task.schedule)}</span>
+                  <span>
+                    {t("tasks.nextRun")}: {relNext(task.next_run)}
+                  </span>
+                  <span>
+                    {t("tasks.lastRun")}: {relAgo(task.last_run, t)}
+                  </span>
+                </div>
+
+                <div className="t-actions">
+                  <button className="btn btn-sm" onClick={() => onRunNow(task.id)}>
+                    {t("tasks.runNow")}
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setError(null);
+                      setDraft(taskToDraft(task));
+                    }}
+                  >
+                    {t("common.edit")}
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    style={{ color: "var(--danger)" }}
+                    onClick={() => onDelete(task.id)}
+                  >
+                    {t("common.delete")}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
         </div>
+
+        {/* Recent runs */}
+        {recentRuns.length > 0 && (
+          <section style={{ marginTop: 18 }}>
+            <div className="seclabel">{t("tasks.runsTitle")}</div>
+            <div>
+              {recentRuns.map((r) => (
+                <div key={r.id} className="task-card">
+                  <button
+                    onClick={() => setExpandedRun(expandedRun === r.id ? null : r.id)}
+                    className="t-head"
+                    style={{ width: "100%", background: "none", border: "none", padding: 0, cursor: "pointer" }}
+                  >
+                    <span className="t-name">{r.task_name}</span>
+                    <span className={`task-tag ${r.status === "ok" ? "ok" : "error"}`}>
+                      {r.status === "ok" ? t("tasks.runOk") : t("tasks.runError")}
+                    </span>
+                    <span style={{ fontSize: 12, color: "var(--text-3)", flexShrink: 0 }}>
+                      {relAgo(r.finished_at, t)}
+                    </span>
+                  </button>
+                  <div className="t-sub">
+                    <span>📁 {workspaceName(r.workspace)}</span>
+                  </div>
+                  {expandedRun === r.id && (
+                    <div style={{ marginTop: 10, fontSize: 13 }}>
+                      <div style={{ color: "var(--text-3)", fontSize: 12, marginBottom: 4 }}>
+                        {t("tasks.prompt")}
+                      </div>
+                      <div
+                        className="proc-details"
+                        style={{ display: "block", position: "static", maxHeight: 140, overflowY: "auto", whiteSpace: "pre-wrap" }}
+                      >
+                        {r.prompt}
+                      </div>
+                      <div style={{ color: "var(--text-3)", fontSize: 12, margin: "8px 0 4px" }}>
+                        {t("tasks.runResult")}
+                      </div>
+                      <div
+                        className="proc-details"
+                        style={{ display: "block", position: "static", maxHeight: 220, overflowY: "auto", whiteSpace: "pre-wrap" }}
+                      >
+                        {r.result || (r.status === "error" ? "—" : "—")}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+      </div>
     </div>
   );
 }

@@ -30,6 +30,7 @@ import {
   subscribeGateway,
 } from "../lib/gateway";
 import { describeModelFailure, modelNotConfigured, type ModelFailure } from "../lib/modelErrors";
+import i18n from "../i18n";
 
 /** How long startup waits for the first key claim before reading the engine
  *  statuses. A quick claim is over well within this, so a fresh install lands
@@ -94,9 +95,11 @@ function generateTitle(content: string): string {
   // Strip KB context block if present (injected by KB toggle in InputBar).
   // The context is wrapped in <details>...</details> tags.
   const stripped = content.replace(/^<details\b[\s\S]*?<\/details>\n*/, "").trim();
-  const cleaned = stripped.replace(/\n/g, " ");
-  if (cleaned.length <= 30) return cleaned;
-  return cleaned.slice(0, 27) + "...";
+  // The title is the first line, at most 20 characters.
+  const firstLine = (stripped.split("\n")[0] ?? "").trim();
+  if (!firstLine) return i18n.t("history.untitled");
+  if (firstLine.length <= 20) return firstLine;
+  return firstLine.slice(0, 20) + "…";
 }
 
 function findWorkspaceForConversation(
@@ -929,6 +932,13 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     // usable as long as the directory still exists on disk.
   }, [workspaceFilter]);
 
+  /** Make `id` the active workspace without selecting a conversation — the
+   *  next send creates a fresh chat there. */
+  const selectWorkspace = useCallback((id: string) => {
+    setActiveWorkspaceId(id);
+    setActiveId(null);
+  }, []);
+
   // Change the configured default working directory. Config-only: it persists
   // the choice and updates what `get_default_workspace_path` returns, but does
   // NOT move existing workspaces or conversations — the new default takes
@@ -951,7 +961,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     if (!wsId) return "";
     const id = generateId();
     const conv: Conversation = {
-      id, title: "New Agent", messages: [],
+      id, title: i18n.t("chat.newConversation"), messages: [],
       createdAt: Date.now(), updatedAt: Date.now(),
       engine: engine ?? defaultEngine,
       model,
@@ -1030,6 +1040,38 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     }
   }, [activeId]);
 
+  /** Undo a delete: put the conversation back where it was. Pass
+   *  `makeActive` to also select it (what the toast's Undo button does). */
+  const restoreConversation = useCallback(
+    (entry: ConversationEntry, makeActive = false) => {
+      const { conversation, workspaceId } = entry;
+      convIndexRef.current.set(conversation.id, workspaceId);
+      setAllConversations((prev) => {
+        const list = prev[workspaceId] ?? [];
+        if (list.some((c) => c.id === conversation.id)) return prev;
+        return { ...prev, [workspaceId]: [conversation, ...list] };
+      });
+      if (makeActive) {
+        setActiveWorkspaceId(workspaceId);
+        setActiveId(conversation.id);
+      }
+    },
+    [],
+  );
+
+  /** Delete one message from a conversation (chat message long-press menu). */
+  const deleteMessage = useCallback((convId: string, messageId: string) => {
+    setAllConversations((prev) =>
+      patchConversation(prev, convId, (conv) => ({
+        ...conv,
+        messages: conv.messages.filter((m) => m.id !== messageId),
+        updatedAt: Date.now(),
+      }), convIndexRef),
+    );
+  }, []);
+
+  /** Retry from a user message: drop that message and everything after it,
+   *  then send its content again as a fresh turn. */
   const sendMessage = useCallback(
     async (content: string, convIdOverride?: string, images?: string[]) => {
       if (!content.trim() && !(images && images.length > 0)) return;
@@ -1167,6 +1209,31 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       }
     },
     [activeId, resolveTargetWorkspace, defaultEngine],
+  );
+
+  const retryUserMessage = useCallback(
+    async (convId: string, userMessageId: string) => {
+      const wsId = findWorkspaceForConversation(allConversationsRef.current, convId, convIndexRef);
+      const conv = wsId ? allConversationsRef.current[wsId]?.find((c) => c.id === convId) : undefined;
+      if (!wsId || !conv) return;
+      const idx = conv.messages.findIndex((m) => m.id === userMessageId);
+      if (idx < 0 || conv.messages[idx].role !== "user") return;
+      const content = conv.messages[idx].content
+        // Strip the KB context wrapper so it is re-resolved fresh on resend.
+        .replace(/^<details\b[\s\S]*?<\/details>\n*/, "")
+        .trim();
+      if (!content) return;
+      const kept = conv.messages.slice(0, idx);
+      setAllConversations((prev) =>
+        patchConversation(prev, convId, (c) => ({
+          ...c,
+          messages: kept,
+          updatedAt: Date.now(),
+        }), convIndexRef),
+      );
+      await sendMessage(content, convId);
+    },
+    [sendMessage],
   );
 
   const stopGeneration = useCallback(async (convId?: string) => {
@@ -1365,11 +1432,15 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     claimGatewayKey,
     addWorkspace,
     removeWorkspace,
+    selectWorkspace,
     createConversation,
     switchConversation,
     renameConversation,
     setConversationModel,
     deleteConversation,
+    restoreConversation,
+    deleteMessage,
+    retryUserMessage,
     sendMessage,
     stopGeneration,
     refreshEngineStatuses,
