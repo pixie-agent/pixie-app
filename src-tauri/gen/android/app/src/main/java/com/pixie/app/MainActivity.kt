@@ -280,5 +280,25 @@ class MainActivity : TauriActivity() {
         activity.immersiveController()?.show(WindowInsetsCompat.Type.systemBars())
       }
     }
+
+    // ---- 远程办公（P2P Screen 移植） ----
+
+    /**
+     * 顶栏「远程办公」按钮的原生入口：打开 P2P Screen 的连接页（原生相机扫码、粘贴配对地址、
+     * 最近连接）。连接结束（断开/关闭）后连接页自动 finish 回到这里（见 p2ps MainActivity 的
+     * EXTRA_FROM_PIXIE）。Android 上不再走网页版远程办公。
+     */
+    @JavascriptInterface
+    fun startRemoteOffice() {
+      mainHandler.post {
+        try {
+          val intent = android.content.Intent(activity, com.p2pscreen.app.ui.MainActivity::class.java)
+          intent.putExtra(com.p2pscreen.app.ui.MainActivity.EXTRA_FROM_PIXIE, true)
+          activity.startActivity(intent)
+        } catch (ignored: Exception) {
+          // p2ps 模块缺失这类构建错误不该把 WebView 桥弄坏：静默放弃。
+        }
+      }
+    }
   }
 }

@@ -1,0 +1,338 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 控制界面。视频铺满整个窗口，不常驻任何条；浮在画面上的只有一个很小的入口（把手）和用的时候才出现的东西
+     （控制面板、输入框、几秒后自己消失的提示）。面板开着时不盖画面：画面容器缩到面板（右沿的一条）左边，
+     保持比例完整显示，收起时回到整个窗口（0.2.5，摆法见 RemoteActivity.layoutPanel）。
+     从下往上：画面 → 光标 → 触摸层 → 触摸反馈 → 入口 → 提示 → 输入框 → 控制面板。 -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@android:color/black">
+
+    <FrameLayout
+        android:id="@+id/video_container"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent">
+
+        <org.webrtc.SurfaceViewRenderer
+            android:id="@+id/renderer"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+    </FrameLayout>
+
+    <com.p2pscreen.app.ui.CursorOverlay
+        android:id="@+id/cursor"
+        android:layout_width="28dp"
+        android:layout_height="28dp"
+        android:visibility="gone" />
+
+    <!-- 触摸层：在视频之上、入口之下，把所有触摸交给手势识别。
+         0.2.3 起可以有焦点（触摸模式下也行）：输入框关掉之后焦点挪到这里，输入法才松手（见 TouchInputView）。 -->
+    <com.p2pscreen.app.ui.TouchInputView
+        android:id="@+id/touch_layer"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:focusable="true"
+        android:focusableInTouchMode="true" />
+
+    <!-- 触摸反馈：手指按下处短暂出现的小圆点。只画不收，触摸照常落到下面的触摸层。 -->
+    <com.p2pscreen.app.ui.TouchDotsView
+        android:id="@+id/touch_dots"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- 控制面板的入口（0.2.4）：一个很小的把手，画面上只常驻它一个。点一下打开控制面板，拖着换位置（见 PanelHandle）。
+         位置由代码摆（第一次排版之前是藏着的），键盘开着的时候也藏着（输入框那一行的右边有同样打开面板的按钮）。 -->
+    <com.p2pscreen.app.ui.PanelHandle
+        android:id="@+id/panel_handle"
+        android:layout_width="22dp"
+        android:layout_height="60dp"
+        android:layout_gravity="top|start"
+        android:contentDescription="@string/remote_panel_handle"
+        android:visibility="gone" />
+
+    <!-- 提示：配对、连接进度；配对完成之后只在有话要说的时候出现几秒（「已连接」、画质换档、电脑暂停了控制）。 -->
+    <TextView
+        android:id="@+id/status_chip"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginStart="56dp"
+        android:layout_marginTop="12dp"
+        android:layout_marginEnd="56dp"
+        android:background="@null"
+        android:elevation="4dp"
+        android:gravity="center"
+        android:maxLines="2"
+        android:paddingStart="12dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="12dp"
+        android:paddingBottom="6dp"
+        android:textColor="@android:color/white"
+        android:textSize="13sp"
+        android:visibility="gone" />
+
+    <!-- 放大之后才有：当前倍数 + 「回到适应屏幕」的小按钮，在顶部正中。几秒没有操作后自动隐藏（见 RemoteActivity）。
+         这一条自己不收触摸（点在倍数上照常落到画面），只有那个小按钮收。离顶部的距离由代码按状态栏、刘海设。 -->
+    <LinearLayout
+        android:id="@+id/zoom_bar"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|center_horizontal"
+        android:layout_marginStart="56dp"
+        android:layout_marginEnd="56dp"
+        android:baselineAligned="false"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <!-- 两个控件的高度不一样（按钮多一层内边距）：各自垂直居中，文字在一条线上，不按顶边对齐。 -->
+        <TextView
+            android:id="@+id/zoom_label"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_vertical"
+            android:layout_marginEnd="6dp"
+            android:elevation="4dp"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:paddingStart="10dp"
+            android:paddingTop="8dp"
+            android:paddingEnd="10dp"
+            android:paddingBottom="8dp"
+            android:textColor="@android:color/white"
+            android:textSize="13sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/zoom_fit_button"
+            style="@style/Widget.Material3.Button"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_vertical"
+            android:elevation="4dp"
+            android:includeFontPadding="false"
+            android:insetBottom="0dp"
+            android:insetTop="0dp"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:paddingStart="12dp"
+            android:paddingTop="6dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="6dp"
+            android:text="@string/remote_fit_screen"
+            android:textColor="@android:color/white"
+            android:textSize="13sp"
+            app:backgroundTint="#CC202020"
+            app:cornerRadius="10dp"
+            app:rippleColor="#40FFFFFF" />
+    </LinearLayout>
+
+    <!-- 只有带着测试开关的调试包才显示（BuildConfig.ALLOW_SCREENSHOTS，见 RemoteActivity）：那种包不设 FLAG_SECURE，
+         这里一直标着，截下来的图上一眼看得出不是发给用户的包。左上角，让开状态栏和刘海（由代码摆）；不收触摸。 -->
+    <TextView
+        android:id="@+id/test_badge"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_marginStart="8dp"
+        android:background="#CCB3261E"
+        android:elevation="4dp"
+        android:importantForAccessibility="no"
+        android:paddingStart="10dp"
+        android:paddingTop="5dp"
+        android:paddingEnd="10dp"
+        android:paddingBottom="5dp"
+        android:text="@string/test_build_badge"
+        android:textColor="@android:color/white"
+        android:textSize="12sp"
+        android:visibility="gone" />
+
+    <!-- 输入框（0.2.3，0.2.4 改成紧贴键盘上沿的单行一条）：输入法的文字先进这里，点「发送」才发到电脑
+         （见 RemoteActivity 的输入框那一段）。键盘弹出时抬到输入法上面、紧挨着键盘，像聊天软件那样，画面不跟着让位（下边距由代码设置）。
+         键盘一收起它就没了；上面不再摞别的条。右边从左到右：「回车」（小一号）、「发送」、打开控制面板的按钮。 -->
+    <LinearLayout
+        android:id="@+id/compose_bar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:background="#F5191919"
+        android:baselineAligned="false"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="10dp"
+        android:paddingTop="4dp"
+        android:paddingEnd="6dp"
+        android:paddingBottom="4dp"
+        android:visibility="gone">
+
+        <!-- 一个普通的单行编辑框。输入框里的字（可能是密码）不交给别人：不参加自动填充和内容捕获（系统的自动填充服务、
+             内容捕获服务都看不到它），也不进界面状态。输入类型、输入法的选项和 0.2.2 的输入法接入点一样
+             （密码框的输入类型由代码换）。Android 9 及更早的系统没有内容捕获；Android 10 有，但那时还没有退出它的开关
+             （importantForContentCapture 是 Android 11 起才有的）。 -->
+        <com.p2pscreen.app.ui.ComposeEditText
+            android:id="@+id/compose_edit"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="6dp"
+            android:layout_weight="1"
+            android:background="@drawable/compose_field"
+            android:gravity="center_vertical"
+            android:hint="@string/compose_hint"
+            android:imeOptions="actionSend|flagNoFullscreen|flagNoExtractUi|flagNoPersonalizedLearning"
+            android:importantForAutofill="no"
+            android:importantForContentCapture="no"
+            android:inputType="textCapSentences"
+            android:maxLines="1"
+            android:overScrollMode="never"
+            android:paddingStart="12dp"
+            android:paddingTop="4dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="4dp"
+            android:saveEnabled="false"
+            android:textColor="@android:color/white"
+            android:textColorHint="#B3FFFFFF"
+            android:textSize="16sp" />
+
+        <com.p2pscreen.app.ui.KeyButton
+            android:id="@+id/compose_enter"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/compose_enter" />
+
+        <com.p2pscreen.app.ui.KeyButton
+            android:id="@+id/compose_send"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="4dp"
+            android:text="@string/compose_send" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/compose_panel"
+            style="@style/Widget.Material3.Button.IconButton"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:layout_marginStart="4dp"
+            android:contentDescription="@string/remote_panel"
+            android:insetBottom="0dp"
+            android:insetTop="0dp"
+            app:backgroundTint="#99202020"
+            app:icon="@drawable/ic_panel"
+            app:iconGravity="textStart"
+            app:iconPadding="0dp"
+            app:iconTint="@android:color/white" />
+    </LinearLayout>
+
+    <!-- 控制面板（0.2.5）：入口点开的一层，放在最上面。面板开着时在右沿自己占一条、不盖画面：
+         panel_scrim 盖着的只是画面让出来之后待的那一块（点一下收起面板，这一下不给电脑），
+         panel_anchor（面板那一条）由代码按 core 的 PanelSheet 算（竖屏窄些、横屏宽些，都贴右、用满高度），
+         面板本身（panel_sheet）填满那一条，画面的容器缩到面板左边、保持比例完整显示（见 RemoteActivity.layoutPanel）。
+         点过修饰键（或者锁着左键）之后要去电脑画面上点：那时 scrim 不收触摸，手指落在画面上面板收起、这一下照常发给电脑
+         （见 RemoteActivity）。 -->
+    <FrameLayout
+        android:id="@+id/panel_root"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone">
+
+        <View
+            android:id="@+id/panel_scrim"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="#5C000000"
+            android:contentDescription="@string/remote_panel_close" />
+
+        <FrameLayout
+            android:id="@+id/panel_anchor"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent">
+
+            <!-- 自己收触摸：点在面板上（没点中键的空隙）不落到画面上，也不收起面板。
+                 位置、大小由代码按 PanelSheet 摆；左边两个角是圆的（竖屏横屏都是贴右的一条）。 -->
+            <LinearLayout
+                android:id="@+id/panel_sheet"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:background="@drawable/panel_sheet_side"
+                android:clickable="true"
+                android:orientation="vertical"
+                android:paddingStart="8dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="8dp"
+                android:paddingBottom="10dp">
+
+                <!-- 顶上一行：两页的页签（按键、快捷键）和「更多」。 -->
+                <LinearLayout
+                    android:id="@+id/panel_header"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:baselineAligned="false"
+                    android:orientation="horizontal">
+
+                    <com.p2pscreen.app.ui.KeyButton
+                        android:id="@+id/panel_tab_keys"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="4dp"
+                        android:layout_weight="1"
+                        android:text="@string/remote_panel_keys" />
+
+                    <com.p2pscreen.app.ui.KeyButton
+                        android:id="@+id/panel_tab_shortcuts"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/remote_panel_shortcuts" />
+
+                    <com.p2pscreen.app.ui.KeyButton
+                        android:id="@+id/panel_more"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="12dp"
+                        android:contentDescription="@string/remote_more"
+                        android:text="@string/remote_more" />
+                </LinearLayout>
+
+                <!-- 电脑暂停了控制的时候一直写着；设置里开了「显示连接信息」的话这里也显示延迟和分辨率。没有要说的是不显示。 -->
+                <TextView
+                    android:id="@+id/panel_status"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingStart="10dp"
+                    android:paddingTop="4dp"
+                    android:paddingEnd="10dp"
+                    android:paddingBottom="2dp"
+                    android:textColor="#FFCF8C"
+                    android:textSize="13sp"
+                    android:visibility="gone" />
+
+                <!-- 两页，按键由代码加进去（RemoteActivity.buildPanel），一次只显示一页。外面一层能滚动：字调得很大、
+                     横屏加着导航栏的时候整页比面板能占的地方高，按键压到最矮也放不下时在面板里面滚。 -->
+                <ScrollView
+                    android:id="@+id/panel_pages"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:overScrollMode="never">
+
+                    <!-- ScrollView 只能有一个直接子视图：两页一起放在这一层里，代码按页切换它们的显示和隐藏。 -->
+                    <FrameLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content">
+
+                    <LinearLayout
+                        android:id="@+id/panel_page_keys"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical" />
+
+                    <LinearLayout
+                        android:id="@+id/panel_page_shortcuts"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:visibility="gone" />
+                    </FrameLayout>
+                </ScrollView>
+            </LinearLayout>
+        </FrameLayout>
+    </FrameLayout>
+</FrameLayout>

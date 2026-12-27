@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- 权限来自原工程的清单；CAMERA / INTERNET 宿主（Pixie APP）已有。
+         ACCESS_NETWORK_STATE 缺少时 WebRTC 库创建 PeerConnection 会直接崩溃，必须声明。 -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- 类型用 specialUse：Android 14+ 要求 connectedDevice 类型还必须持有蓝牙 / NFC / USB 等权限之一，而本应用都不需要。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- 长按识别为右键时的震动反馈。普通权限，不会弹窗。 -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Android 13+ 的通知权限：默认不申请，只有用户在设置里打开「常驻通知」时才请求。 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <uses-feature
+        android:name="android.hardware.touchscreen"
+        android:required="false" />
+
+    <application>
+        <!-- 远程办公的连接页（原工程的 launcher Activity）：由 Pixie 顶栏按钮经 PixieBridge 启动，
+             不再是入口 Activity，也不带 launcher intent-filter。 -->
+        <activity
+            android:name="com.p2pscreen.app.ui.MainActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- 自己处理旋转等配置变化，避免销毁重建导致视频画面闪烁。 -->
+        <activity
+            android:name="com.p2pscreen.app.ui.RemoteActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.P2PScreen.Remote"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name="com.p2pscreen.app.ui.SettingsActivity"
+            android:exported="false"
+            android:label="@string/settings_title" />
+
+        <!-- 扫码界面来自 zxing-android-embedded；全屏横竖屏都允许。 -->
+        <activity
+            android:name="com.journeyapps.barcode.CaptureActivity"
+            android:exported="false"
+            android:screenOrientation="fullSensor"
+            tools:replace="android:screenOrientation" />
+
+        <!-- specialUse 类型需要说明用途（上架应用商店时供审核查看）。 -->
+        <service
+            android:name="com.p2pscreen.app.session.RemoteSessionService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps the peer-to-peer remote desktop session (screen video and the input channel to the user's own computer) alive while the app is in the background." />
+        </service>
+    </application>
+</manifest>

@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- app_name 保留给库里引用（工具栏标题、通知标题）；合并时被宿主（Pixie APP）的同名资源覆盖成「Pixie」。 -->
+    <string name="app_name">P2P Screen</string>
+    <!-- 只有带着测试开关的调试包才用（p2ps/build.gradle.kts 里的 -PallowScreenshots）：桌面上和控制画面上都标明这是测试包。 -->
+    <string name="app_name_test">Pixie 测试包（无截屏保护）</string>
+    <string name="test_build_badge">测试包 · 没有截屏保护</string>
+    <string name="settings_title">设置</string>
+    <string name="notification_channel_name">远程办公</string>
+    <string name="notification_channel_description">显示与电脑的连接状态，并提供「断开」按钮。</string>
+
+    <!-- 连接页 -->
+    <string name="main_intro">在电脑上启动宿主程序（Pixie 或 P2P Screen），然后扫描它显示的二维码。</string>
+    <string name="main_scan">扫描二维码</string>
+    <string name="main_paste">粘贴配对地址</string>
+    <string name="main_address_hint">信令地址或配对地址</string>
+    <string name="main_room_hint">房间 ID（可选）</string>
+    <string name="main_guest_hint">访客凭据（跨网络地址用，可选）</string>
+    <string name="main_code_hint">配对码（可选）</string>
+    <string name="main_connect">连接</string>
+    <string name="main_manual_hint">不方便扫码时，可以手动输入电脑上显示的信息：信令地址、房间 ID、访客凭据（只有跨网络连接才有）和配对码。地址里已经带有房间 ID（或访客凭据）时，对应的一栏可以留空；配对码也可以等连上之后再输入。</string>
+    <string name="main_recent">最近连接</string>
+    <string name="main_session_active">与 %1$s 的连接还在进行，点这里回到控制界面</string>
+    <string name="main_session_connecting">有一个连接正在进行，点这里回到控制界面</string>
+    <string name="main_loopback">本地回环测试（不需要电脑）</string>
+
+    <!-- 控制界面 -->
+    <!-- 0.2.4：画面上只常驻一个小把手（入口），点开是控制面板；把手的位置可以拖着换（android/docs/phone-ux.md）。 -->
+    <string name="remote_panel">控制面板</string>
+    <string name="remote_panel_handle">打开控制面板（可以拖着挪位置）</string>
+    <string name="remote_panel_close">收起控制面板</string>
+    <string name="remote_panel_keys">按键</string>
+    <string name="remote_panel_shortcuts">快捷键</string>
+    <string name="remote_keyboard">键盘</string>
+    <string name="remote_lock_left">锁定左键</string>
+    <string name="remote_right_click">右键</string>
+    <string name="remote_middle_click">中键</string>
+    <string name="remote_more">更多</string>
+    <string name="remote_pair_code_message">输入电脑屏幕上显示的 6 位配对码。配对成功之前，这台手机不会向电脑发送任何操作。</string>
+    <string name="remote_pair_code_message_stale">二维码里的配对令牌已经失效（电脑端重启过，或者配对码被重置过）。请重新扫描电脑上当前显示的二维码，或者输入电脑屏幕上当前显示的 6 位配对码。配对成功之前，这台手机不会向电脑发送任何操作。</string>
+    <string name="remote_pair_code_title">输入配对码</string>
+    <string name="remote_pairing">配对中…</string>
+    <string name="remote_pair_later">稍后</string>
+    <string name="remote_pair_submit">配对</string>
+    <string name="remote_reconnect">重新连接</string>
+    <!-- 配对被电脑端拒绝之后要等一段时间才能重试（协议规定，30 秒到 60 分钟），这期间按钮上显示还要等多久 -->
+    <string name="remote_reconnect_cooldown">%1$s后可重试</string>
+    <string name="remote_close">关闭</string>
+    <string name="remote_paused">电脑上已暂停远程控制</string>
+    <string name="remote_disconnected_title">连接已断开</string>
+    <string name="remote_back_again">再按一次返回键退出</string>
+    <string name="remote_fit_screen">回到适应屏幕</string>
+    <!-- 放大之后顶部正中显示几秒的倍数，例如「2.0×」 -->
+    <string name="remote_zoom_format">%1$.1f×</string>
+
+    <!-- 宿主 error（按 code 认，配对完成时发）：说明性的提示，不断开会话。 -->
+    <string name="host_notice_no_screen_permission">电脑端还没有授予「屏幕录制」权限，暂时看不到屏幕画面。</string>
+    <string name="host_notice_no_accessibility">电脑端还没有授予「辅助功能」权限，能看画面，但鼠标键盘不会生效。</string>
+
+    <!-- 设置页 -->
+    <string name="pref_section_touch">触控</string>
+    <string name="pref_section_display">画面</string>
+    <string name="pref_section_keyboard">键盘</string>
+    <string name="pref_section_connection">连接</string>
+    <string name="pref_device_name">设备名</string>
+    <string name="pref_device_name_summary">显示在电脑端的设备列表里</string>
+    <string name="pref_touch_mode">触控模式</string>
+    <string name="pref_touch_mode_absolute">绝对定位（手指点哪儿，鼠标就在哪儿）</string>
+    <string name="pref_touch_mode_trackpad">触控板（手指滑动移动鼠标）</string>
+    <string name="pref_natural_scroll">自然滚动</string>
+    <string name="pref_natural_scroll_summary">手指上滑时内容向上移动（与手机一致）</string>
+    <string name="pref_scroll_speed">滚动速度</string>
+    <string name="pref_inertia">惯性滚动</string>
+    <string name="pref_inertia_summary">双指滑动抬起后继续滚动一段</string>
+    <string name="pref_trackpad_speed">触控板灵敏度</string>
+    <string name="pref_pan_when_zoomed">放大后双指拖动</string>
+    <string name="pref_pan_when_zoomed_pan">移动画面</string>
+    <string name="pref_pan_when_zoomed_scroll">滚动（放大和缩小用双指捏合或双指按住）</string>
+    <string name="pref_touch_feedback">触摸反馈点</string>
+    <string name="pref_touch_feedback_summary">手指按下时在手指处显示一个短暂的小圆点，约 0.3 秒后消失</string>
+    <string name="pref_fit_mode">画面比例</string>
+    <string name="pref_fit_fit">保持比例，完整显示</string>
+    <string name="pref_fit_stretch">拉伸填满屏幕</string>
+    <string name="pref_fit_crop">保持比例，裁剪填满</string>
+    <string name="pref_orientation">屏幕方向</string>
+    <string name="pref_orientation_system">跟随系统</string>
+    <string name="pref_orientation_landscape">固定横屏</string>
+    <string name="pref_quality">画质偏好</string>
+    <string name="pref_quality_auto">自动（按网络自适应）</string>
+    <string name="pref_quality_high">高（1080p）</string>
+    <string name="pref_quality_medium">中（720p）</string>
+    <string name="pref_quality_low">低（省流量）</string>
+    <!-- 自动画质换了档位时状态条上的提示：%1$s 是档位，例如「540p 10 帧」 -->
+    <string name="video_level_down">画质自动降为 %1$s</string>
+    <string name="video_level_up">画质自动恢复到 %1$s</string>
+    <string name="pref_haptics">长按震动</string>
+    <string name="pref_haptics_summary">长按识别为右键时震动一下</string>
+    <string name="pref_show_stats">显示连接信息</string>
+    <string name="pref_show_stats_summary">打开控制面板时在面板顶上显示延迟和分辨率</string>
+    <string name="pref_auto_ime">点击输入框时自动弹出键盘</string>
+    <string name="pref_auto_ime_summary">点了电脑画面上的输入框就弹出输入框和输入法，离开输入框时收起。输入框里写完点「发送」才发到电脑。电脑上没有「辅助功能」权限、或者点的是浏览器等网页应用里的输入框时不会弹，可以点屏幕边上的小把手打开控制面板，再点上面的「键盘」</string>
+    <string name="pref_send_hides_ime">发送后收起键盘</string>
+    <string name="pref_send_hides_ime_summary">点「发送」之后把键盘收起来（输入框跟着没了）。关着的时候键盘一直开着，接着输入下一句</string>
+    <string name="ime_notice_unsent">有 %1$d 个字没有发到电脑上，已复制到手机剪贴板。</string>
+    <string name="ime_notice_unsent_plain">有 %1$d 个字没有发到电脑上。</string>
+    <string name="ime_notice_not_applied">有一处改动没有发到电脑上，电脑上还是原来的文字。改动后的 %1$d 个字已复制到手机剪贴板。</string>
+    <string name="ime_notice_not_applied_plain">有一处改动没有发到电脑上，电脑上还是原来的文字。</string>
+    <!-- 控制界面上的输入框（0.2.3；0.2.4 起是紧贴键盘上沿的单行一条，键盘收起它就没了）：输入法的文字先进输入框，点「发送」才发到电脑 -->
+    <string name="compose_hint">写完点「发送」发到电脑</string>
+    <string name="compose_send">发送</string>
+    <string name="compose_enter">回车</string>
+    <string name="compose_notice_blocked">现在不能发到电脑上，文字还留在输入框里</string>
+    <string name="pref_keep_in_background">切到后台时保持连接</string>
+    <string name="pref_keep_in_background_summary">仍然会立刻松开所有按键；关闭后离开控制界面就断开</string>
+    <string name="pref_notifications">在通知栏显示连接状态</string>
+    <string name="pref_notifications_summary">Android 13 及以上需要通知权限；用于显示「断开」按钮</string>
+    <string name="pref_clear_recent">清除最近连接记录</string>
+    <string name="pref_cleared">已清除</string>
+    <string name="pref_speed_format">%1$.2f 倍</string>
+</resources>

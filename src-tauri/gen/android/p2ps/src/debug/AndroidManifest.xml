@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 只在 debug 构建里存在：让 adb 通过广播注入多点触摸和输入法文字，见 DebugHooks。
+         它必须导出（adb 是另一个进程），但只有持有 android.permission.DUMP 的进程才能发：adb shell 有这个权限，
+         手机上的其它 App 都没有（这项权限只给系统签名或特权应用）。所以装了调试包的手机上，别的 App 用不了这些钩子。 -->
+    <application>
+        <receiver
+            android:name=".debug.DebugTouchReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+    </application>
+</manifest>

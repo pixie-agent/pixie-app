@@ -402,7 +402,17 @@ function AppShell() {
         </button>
         <button
           className="tbtn"
-          onClick={() => setMainView("remote")}
+          onClick={() => {
+            // Android（有原生桥）：直接打开 P2P Screen 的原生远程办公（扫码/连接页/控制画面），
+            // 不切到网页版——网页版的工具栏、键盘面板和网页扫码在手机上不再出现。
+            // 没有原生桥的环境（浏览器/桌面开发、冒烟测试桩）才退回网页版。
+            const bridge = window as unknown as { PixieAndroid?: { startRemoteOffice?: () => void } };
+            if (bridge.PixieAndroid?.startRemoteOffice) {
+              bridge.PixieAndroid.startRemoteOffice();
+              return;
+            }
+            setMainView("remote");
+          }}
           aria-label={t("nav.remote")}
           title={t("nav.remote")}
         >

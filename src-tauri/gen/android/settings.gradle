@@ -1,3 +1,5 @@
 include ':app'
+// P2P Screen 安卓 App 0.2.5 的移植（远程办公）：Android library 模块，由 :app 依赖。
+include ':p2ps'
 
 apply from: 'tauri.settings.gradle'
