@@ -1,6 +1,6 @@
 [package]
 name = "pixie"
-version = "0.1.1"
+version = "0.1.2"
 description = "Pixie - General-Purpose AI Agent Workspace"
 authors = ["Pixie contributors"]
 license = "MIT"
