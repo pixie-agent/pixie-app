@@ -91,6 +91,9 @@ jobs:
       - name: Build split APKs and AABs
         run: pnpm tauri android build --split-per-abi --apk --aab --target aarch64 armv7 i686 x86_64
 
+      - name: Check APKs allow cleartext traffic (LAN pairing uses http/ws)
+        run: bash scripts/check-android-cleartext.sh
+
       - name: List artifacts
         run: find src-tauri/gen/android/app/build/outputs -type f \( -name '*.apk' -o -name '*.aab' \) -print -exec du -h {} \;
 

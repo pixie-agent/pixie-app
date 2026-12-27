@@ -24,7 +24,11 @@ android {
     compileSdk = 36
     namespace = "com.pixie.app"
     defaultConfig {
-        manifestPlaceholders["usesCleartextTraffic"] = "false"
+        // 必须允许明文流量，正式包也一样：远程办公的局域网配对地址是 http://<ip>:<端口>/pair，
+        // 信令是 ws://；用户自己填的 http:// 模型网关也走明文。设成 false 时 WebView 直接拦掉
+        // （ERR_CLEARTEXT_NOT_PERMITTED），页面只显示「连接已断开」。v0.1.1、v0.1.2 的正式包就是这样
+        // 连不上局域网地址的；scripts/check-android-cleartext.sh 在发布 CI 里守住这一条。
+        manifestPlaceholders["usesCleartextTraffic"] = "true"
         applicationId = "com.pixie.app"
         minSdk = 24
         targetSdk = 36
