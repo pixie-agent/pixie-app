@@ -109,3 +109,85 @@ test("没有二维码的位图解码返回 null（不误报）", () => {
   const code = jsQR(data, width, height, { inversionAttempts: "attemptBoth" });
   assert.equal(code, null);
 });
+
+// ---- 以下为「解码画布 1280 / dontInvert」参数改动的安全面与门槛测试（bench-part1 实测驱动）----
+
+/** 生成 1280×720 的合成相机帧：白底，中央放 QR（pxPerModule 支持小数，按像素中心采样，模拟相机采样）。 */
+function renderFrameWithQr(text, pxPerModule, frameW = 1280, frameH = 720) {
+  const qr = QRCode.create(text, { errorCorrectionLevel: "M" });
+  const size = qr.modules.size;
+  const quiet = 4;
+  const qrW = Math.round((size + quiet * 2) * pxPerModule);
+  const ox = Math.round((frameW - qrW) / 2);
+  const oy = Math.round((frameH - qrW) / 2);
+  const px = new Uint8ClampedArray(frameW * frameH * 4);
+  for (let i = 0; i < frameW * frameH; i++) {
+    px[i * 4] = 255;
+    px[i * 4 + 1] = 255;
+    px[i * 4 + 2] = 255;
+    px[i * 4 + 3] = 255;
+  }
+  for (let y = 0; y < frameH; y++) {
+    const my = Math.floor((y - oy) / pxPerModule) - quiet;
+    if (my < 0 || my >= size) continue;
+    for (let x = 0; x < frameW; x++) {
+      const mx = Math.floor((x - ox) / pxPerModule) - quiet;
+      if (mx < 0 || mx >= size) continue;
+      if (!qr.modules.get(mx, my)) continue;
+      const o = (y * frameW + x) * 4;
+      px[o] = 0;
+      px[o + 1] = 0;
+      px[o + 2] = 0;
+    }
+  }
+  return { data: px, width: frameW, height: frameH, modules: size };
+}
+
+/** 与桌面端同形态的公网链接（r16 / g16 / k43 / 电脑名），124+ 字符 → 49×49 模块（ECC M）。 */
+const benchUrl =
+  "https://p2ps.1forgen.site/pair?r=mwutq4cdbcrs5kp3&g=g2twu8nmc0sx7kq5" +
+  "&k=wAiUjx2j4Vq709Q6AZs8Qx7R3nBvC5dY1mKp9sT2eFg&n=office-imac";
+
+test("桌面形态链接（r16/g16/k43/名）在 ECC M 下是 49×49 模块", () => {
+  assert.equal(benchUrl.length >= 122, true, "链接长度应落在 v8 容量区间");
+  const qr = QRCode.create(benchUrl, { errorCorrectionLevel: "M" });
+  assert.equal(qr.modules.size, 49);
+});
+
+test("dontInvert 能解标准极性码（黑模块白底，attemptBoth→dontInvert 切换的安全面）", () => {
+  const { data, width, height } = renderQrToRgba(benchUrl, 4);
+  const code = jsQR(data, width, height, { inversionAttempts: "dontInvert" });
+  assert.ok(code, "标准极性码在 dontInvert 下应能解码");
+  assert.equal(code.data, benchUrl);
+});
+
+test("新解码画布（1280 长边、720p 零降采样）在 ~4.5px/模块 可解", () => {
+  const { data, width, height } = renderFrameWithQr(benchUrl, 4.5);
+  const code = jsQR(data, width, height, { inversionAttempts: "dontInvert" });
+  assert.ok(code, "4.5px/模块应能解码（对应码占 720p 帧宽约 20%）");
+});
+
+test("反色码（白模块深底）dontInvert 解不出、attemptBoth 能解（反色兜底的存在依据）", () => {
+  const { data, width, height } = renderQrToRgba(benchUrl, 4);
+  const inv = new Uint8ClampedArray(data.length);
+  for (let i = 0; i < data.length; i += 4) {
+    inv[i] = 255 - data[i];
+    inv[i + 1] = 255 - data[i + 1];
+    inv[i + 2] = 255 - data[i + 2];
+    inv[i + 3] = 255;
+  }
+  assert.equal(jsQR(inv, width, height, { inversionAttempts: "dontInvert" }), null);
+  const code = jsQR(inv, width, height, { inversionAttempts: "attemptBoth" });
+  assert.ok(code, "反色码应被 attemptBoth 兜底解出");
+  assert.equal(code.data, benchUrl);
+});
+
+test("~2.5px/模块 在理想清晰渲染下也能解（静态图是乐观上界，真实相机门槛更高，以相机基准为准）", () => {
+  // 这条与 480 旧画布时代「3.75 解不出」并不矛盾：当时的失败来自浏览器降采样的抗锯齿模糊，
+  // 而这里的合成帧是逐模块像素填充的清晰图。真实相机的模糊/噪声会把门槛抬到 ~4px/模块
+  // （模拟器相机基准实测），所以结论是：静态清晰图只能验证「参数没改坏」，不能预测真实成功率。
+  const { data, width, height } = renderFrameWithQr(benchUrl, 2.5);
+  const code = jsQR(data, width, height, { inversionAttempts: "dontInvert" });
+  assert.ok(code, "清晰渲染下 2.5px/模块应能解码（乐观上界）");
+  assert.equal(code.data, benchUrl);
+});

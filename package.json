@@ -18,7 +18,7 @@
     "lint": "eslint .",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test:qr": "node --test test/qr-decode.test.mjs"
+    "test:qr": "node --test test/qr-decode.test.mjs test/qr-i18n.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.11.0",

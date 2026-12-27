@@ -113,6 +113,7 @@
     "scan": "扫码",
     "scanTitle": "扫码连接",
     "scanHint": "对准电脑端「设置 → 远程办公」页面的二维码",
+    "scanHintCloser": "靠近一点，让二维码占满方框",
     "scanStarting": "正在打开相机…",
     "scanDenied": "需要相机权限才能扫码。扫码只用于识别二维码：不拍照、不存图、不上传。请在系统设置里允许 Pixie 使用相机。",
     "scanOpenSettings": "去设置",

@@ -39,9 +39,22 @@ function openAppSettings(): void {
   }
 }
 
-/** 解码节流与画质参数：降采样省 CPU（长边 ≤ 480px 已足够解码近距离手机拍摄的二维码）。 */
+/** 解码节流与画质参数。
+ *  · MAX_DECODE_SIDE：解码画布长边。此前 480 的做法在常用距离下把码压到 1-3 px/模块，低于 jsQR
+ *    约 4 px/模块的识别门槛（模拟器基准实测，见 bench-part1），是「取流成功却解不出」的主因。
+ *    提到 1280：720p 流零降采样，1080p 流按 1280 长边折算；模拟器实测 720p 全帧解码（dontInvert）
+ *    约 29ms/帧，140ms 节流间隔内余量充足。
+ *  · DECODE_INTERVAL_MS / DECODE_INTERVAL_MAX_MS：名义 140ms（≈7fps）。自适应慢机保护：按最近
+ *    10 帧的平均解码耗时 ×2 调整间隔，夹在 [140,400]——慢机的 JS 引擎单帧可能慢好几倍，
+ *    自动降帧避免占满主线程，快机维持原有节奏。每帧打一行纯数字耗时日志（无画面内容）。
+ *  · FALLBACK_INTERVAL_MS：反色兜底节流（见解码循环内注释）。 */
 const DECODE_INTERVAL_MS = 140;
-const MAX_DECODE_SIDE = 480;
+const DECODE_INTERVAL_MAX_MS = 400;
+const MAX_DECODE_SIDE = 1280;
+/** 开扫 3 秒还没识别出来时，提示用户靠近（提示文案见 remote.scanHintCloser，三语言）。 */
+const CLOSER_HINT_AFTER_MS = 3000;
+/** 连续这么久没识别到，才在当前帧上做一次 attemptBoth 反色兜底（含正反两次扫描）。 */
+const FALLBACK_INTERVAL_MS = 1000;
 
 export default function QrScanner({ onResult, onClose }: QrScannerProps) {
   const { t } = useTranslation();
@@ -50,6 +63,9 @@ export default function QrScanner({ onResult, onClose }: QrScannerProps) {
   const streamRef = useRef<MediaStream | null>(null);
   const timerRef = useRef<number | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  /** 「靠近一点」提示的定时器；停止/卸载时清掉。 */
+  const hintTimerRef = useRef<number | null>(null);
+  const [showCloserHint, setShowCloserHint] = useState(false);
   /** 回调引用：解码循环/事件监听里拿最新值，不重启相机 effect（render 期间不写 ref，交给 effect）。 */
   const onResultRef = useRef(onResult);
   useEffect(() => {
@@ -67,6 +83,10 @@ export default function QrScanner({ onResult, onClose }: QrScannerProps) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
+    if (hintTimerRef.current !== null) {
+      window.clearTimeout(hintTimerRef.current);
+      hintTimerRef.current = null;
+    }
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     const video = videoRef.current;
@@ -78,8 +98,9 @@ export default function QrScanner({ onResult, onClose }: QrScannerProps) {
 
     const start = async () => {
       try {
+        // 请求 1080p（ideal）：码在帧里的绝对像素更大，解码图 px/模块随之提高；不支持时相机自然回落。
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
           audio: false,
         });
         // cancelled：组件已卸载/已关闭；document.hidden：页面在后台（如权限弹窗顶上来时）。
@@ -100,11 +121,29 @@ export default function QrScanner({ onResult, onClose }: QrScannerProps) {
         }
         setPhase("active");
 
+        // 扫码时手机通常离屏幕很近，试着切连续对焦；约束不被支持（多数桌面相机/模拟器）就忽略。
+        // focusMode 来自 MediaStream Image Capture 规范，TS DOM 类型里还没有，需经 unknown 断言。
+        void stream
+          .getVideoTracks()[0]
+          ?.applyConstraints({ advanced: [{ focusMode: "continuous" }] } as unknown as MediaTrackConstraints)
+          .catch(() => {});
+
+        // 开扫 3 秒还没识别出来，提示靠近（组件卸载/停止时一并清掉）。
+        hintTimerRef.current = window.setTimeout(() => setShowCloserHint(true), CLOSER_HINT_AFTER_MS);
+
         // 解码循环：降采样 → jsQR。识别成功后停相机、停循环、回调。
-        timerRef.current = window.setInterval(() => {
+        let lastFallbackMs = 0;
+        let intervalMs = DECODE_INTERVAL_MS;
+        let lastTickAt = 0;
+        const recentCosts: number[] = [];
+        const tick = () => {
           if (doneRef.current) return;
           const v = videoRef.current;
           if (!v || v.readyState < 2 || !v.videoWidth) return;
+          const t0 = performance.now();
+          // gap=与上一帧的实际间隔；first 表示本会话第一帧
+          const gapMs = lastTickAt ? t0 - lastTickAt : null;
+          lastTickAt = t0;
           const scale = Math.min(1, MAX_DECODE_SIDE / Math.max(v.videoWidth, v.videoHeight));
           const w = Math.max(1, Math.round(v.videoWidth * scale));
           const h = Math.max(1, Math.round(v.videoHeight * scale));
@@ -121,13 +160,37 @@ export default function QrScanner({ onResult, onClose }: QrScannerProps) {
           if (!ctx) return;
           ctx.drawImage(v, 0, 0, w, h);
           const image = ctx.getImageData(0, 0, w, h);
-          const code = jsQR(image.data, w, h, { inversionAttempts: "attemptBoth" });
+          // 默认只扫标准极性（黑模块白底）：实测 attemptBoth 耗时是 dontInvert 的 2-4 倍
+          //（480p/720p/1080p 一致），省下的预算用来支撑 1280 解码画布。
+          // 反色兜底：连续 ~1 秒没识别到时，当前帧再用 attemptBoth 试一次。电脑端二维码现状是
+          // 恒定黑模块白底（commands.rs 写死 #000000/#ffffff，前端放在白底容器里，深浅主题都不变），
+          // 但万一将来出现反色码（深色主题截图、反色打印等）也不会永远扫不出；正常情况下这一步不花时间。
+          const fast = jsQR(image.data, w, h, { inversionAttempts: "dontInvert" });
+          let code = fast;
+          const nowMs = performance.now();
+          if (!fast && nowMs - lastFallbackMs >= FALLBACK_INTERVAL_MS) {
+            lastFallbackMs = nowMs;
+            code = jsQR(image.data, w, h, { inversionAttempts: "attemptBoth" });
+          }
+          // 自适应慢机保护：最近 10 帧平均解码耗时 ×2 为间隔，夹在 [140,400]；变了才重启定时器。
+          recentCosts.push(performance.now() - t0);
+          if (recentCosts.length > 10) recentCosts.shift();
+          const avg = recentCosts.reduce((a, b) => a + b, 0) / recentCosts.length;
+          const next = Math.max(DECODE_INTERVAL_MS, Math.min(DECODE_INTERVAL_MAX_MS, Math.round(avg * 2)));
+          // 每帧一行纯数字耗时日志（无画面内容），供 logcat 汇总实际间隔与耗时。
+          console.log(`[qr] cost=${(performance.now() - t0).toFixed(0)}ms avg=${avg.toFixed(0)}ms interval=${intervalMs}ms gap=${gapMs === null ? "first" : gapMs.toFixed(0)}ms canvas=${w}x${h}`);
+          if (next !== intervalMs) {
+            intervalMs = next;
+            window.clearInterval(timerRef.current!);
+            timerRef.current = window.setInterval(tick, intervalMs);
+          }
           if (code?.data) {
             doneRef.current = true;
             stopCamera();
             onResultRef.current(code.data);
           }
-        }, DECODE_INTERVAL_MS);
+        };
+        timerRef.current = window.setInterval(tick, intervalMs);
       } catch (err) {
         if (cancelled) return;
         const name = (err as DOMException)?.name ?? "";
@@ -199,7 +262,12 @@ export default function QrScanner({ onResult, onClose }: QrScannerProps) {
                 ))}
               </div>
             </div>
-            <div className="absolute bottom-8 left-0 right-0 flex justify-center pointer-events-none">
+            <div className="absolute bottom-8 left-0 right-0 flex flex-col items-center gap-2 pointer-events-none">
+              {showCloserHint && (
+                <p className="px-4 py-2 rounded-lg bg-white/15 border border-white/25 text-white text-xs font-medium">
+                  {t("remote.scanHintCloser")}
+                </p>
+              )}
               <p className="px-4 py-2 rounded-lg bg-black/60 text-white/85 text-xs">{t("remote.scanHint")}</p>
             </div>
           </>

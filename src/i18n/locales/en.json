@@ -113,6 +113,7 @@
     "scan": "Scan",
     "scanTitle": "Scan to connect",
     "scanHint": "Point the camera at the QR code in the computer’s Settings → Remote Office page",
+    "scanHintCloser": "Move closer so the QR code fills the frame",
     "scanStarting": "Starting camera…",
     "scanDenied": "Camera permission is needed to scan. The camera is only used to read QR codes: no photos are taken, stored or uploaded. Please allow Pixie to use the camera in system settings.",
     "scanOpenSettings": "Open settings",
