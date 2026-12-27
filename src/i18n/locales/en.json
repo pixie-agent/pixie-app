@@ -116,7 +116,7 @@
     "scanStarting": "Starting camera…",
     "scanDenied": "Camera permission is needed to scan. The camera is only used to read QR codes: no photos are taken, stored or uploaded. Please allow Pixie to use the camera in system settings.",
     "scanOpenSettings": "Open settings",
-    "scanFailed": "Could not open the camera (no usable camera on this device)",
+    "scanFailed": "Could not open the camera. Close other apps using the camera and try again.",
     "connect": "Connect to Computer",
     "disconnect": "Disconnect",
     "fullscreen": "Fullscreen",

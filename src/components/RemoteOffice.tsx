@@ -11,7 +11,13 @@
  *  · 剪贴板 / 取文件：页面里的 /remote-view/bridge.js 转发到 PixieAndroid（MainActivity @JavascriptInterface），
  *    只在用户手势里读写剪贴板；落盘只写 APP 自己的外部目录，不申请任何系统权限。
  *  · 扫码：WebView getUserMedia + jsQR（纯 JS，不依赖 GMS）；相机权限申请由 wry 的
- *    onPermissionRequest（VIDEO_CAPTURE→CAMERA）完成。相机只在扫码层打开期间使用，关闭即释放。
+ *    onPermissionRequest（VIDEO_CAPTURE→CAMERA）完成。相机只在扫码层打开期间使用，关闭即释放；
+ *    页面退后台也会停流关层。
+ *
+ * 安全规矩（必须守住）：相机权限是 App 级的——wry 0.55 的 onPermissionRequest 不看来源，
+ * 用户给过一次 CAMERA 后，这个 WebView 里任何页面、任何 frame 调 getUserMedia 都不再弹窗、
+ * 直接拿到相机。所以这个 WebView 里不许加载第三方网页脚本；/view 只能用 App 自带的本地副本
+ * （buildViewUrl 是同源相对路径）；不要把主 WebView 导航到远程地址。改动涉及加载外部内容时先重新评估这条。
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";

@@ -5,10 +5,16 @@
  *  · Android WebView 的 getUserMedia 走 RustWebChromeClient.onPermissionRequest——它已实现
  *    VIDEO_CAPTURE → CAMERA 运行时权限授权，成功 grant、被拒 deny（页面收到 NotAllowedError）。
  *    所以相机权限申请不需要任何原生新代码，manifest 声明 CAMERA 即可。
- *  · jsQR 是纯 JS 解码器（MIT，~40KB），不依赖谷歌服务；GMS 缺失的手机同样可用
+ *  · jsQR 是纯 JS 解码器（Apache-2.0，~40KB），不依赖谷歌服务；GMS 缺失的手机同样可用
  *    （Chromium 内置 BarcodeDetector 在无 GMS 设备上不可用，故不采用）。
  *
- * 隐私：相机流只在本页 canvas 里解码，不拍照、不存图、不上传；组件卸载/关闭即 stop 所有轨道释放相机。
+ * 安全规矩（必须守住）：相机权限是 App 级的——wry 0.55 的 onPermissionRequest 不看来源，
+ * 用户给过一次 CAMERA 之后，这个 WebView 里任何页面、任何 frame 调 getUserMedia 都不再弹窗、
+ * 直接拿到相机。因此这个 WebView 里不许加载第三方网页脚本；/view 只能用 App 自带的本地副本；
+ * 不要把主 WebView 导航到远程地址。改动涉及加载外部内容时先重新评估这条。
+ *
+ * 隐私：相机流只在本页 canvas 里解码，不拍照、不存图、不上传；组件卸载/关闭即 stop 所有轨道释放相机；
+ * 页面退到后台（visibilitychange → hidden）同样立即停流并关闭扫码层，用户回来需要时再点一次。
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -44,11 +50,15 @@ export default function QrScanner({ onResult, onClose }: QrScannerProps) {
   const streamRef = useRef<MediaStream | null>(null);
   const timerRef = useRef<number | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  /** 回调引用：解码循环里拿最新值，不重启循环（render 期间不写 ref，交给 effect）。 */
+  /** 回调引用：解码循环/事件监听里拿最新值，不重启相机 effect（render 期间不写 ref，交给 effect）。 */
   const onResultRef = useRef(onResult);
   useEffect(() => {
     onResultRef.current = onResult;
   }, [onResult]);
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
   /** 识别到一帧后立即收手，避免重复回调。 */
   const doneRef = useRef(false);
 
@@ -72,7 +82,9 @@ export default function QrScanner({ onResult, onClose }: QrScannerProps) {
           video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
           audio: false,
         });
-        if (cancelled) {
+        // cancelled：组件已卸载/已关闭；document.hidden：页面在后台（如权限弹窗顶上来时）。
+        // 迟到的 getUserMedia 结果必须立刻停掉，不能出现「相机开着没人管」。
+        if (cancelled || document.hidden) {
           stream.getTracks().forEach((track) => track.stop());
           return;
         }
@@ -129,9 +141,21 @@ export default function QrScanner({ onResult, onClose }: QrScannerProps) {
       }
     };
 
+    // 页面退到后台立即停流并关闭扫码层（用户回来需要时再点一次）。
+    // 系统权限弹窗也可能让页面短暂 hidden——这里把 cancelled 置 true，
+    // 保证迟到的 getUserMedia 结果照样被上面的守卫立刻停掉，不会「相机开着没人管」。
+    const onVisibilityChange = () => {
+      if (!document.hidden) return;
+      cancelled = true;
+      stopCamera();
+      onCloseRef.current();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
     void start();
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       stopCamera();
     };
   }, [stopCamera]);
