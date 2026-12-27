@@ -107,9 +107,16 @@
   },
   "remote": {
     "title": "远程办公",
-    "pasteHint": "粘贴电脑上给出的配对链接（Pixie 桌面端或 p2p-screen 宿主窗口里复制），连接后可以查看和操作那台电脑。",
+    "pasteHint": "粘贴或扫描电脑上给出的配对链接（Pixie 桌面端「设置 → 远程办公」页面），连接后可以查看和操作那台电脑。",
     "placeholder": "https://…/pair?r=…&k=… 或 http://192.168.…/pair?r=…",
     "paste": "粘贴",
+    "scan": "扫码",
+    "scanTitle": "扫码连接",
+    "scanHint": "对准电脑端「设置 → 远程办公」页面的二维码",
+    "scanStarting": "正在打开相机…",
+    "scanDenied": "需要相机权限才能扫码。扫码只用于识别二维码：不拍照、不存图、不上传。请在系统设置里允许 Pixie 使用相机。",
+    "scanOpenSettings": "去设置",
+    "scanFailed": "无法打开相机（设备没有可用摄像头）",
     "connect": "连接到电脑",
     "disconnect": "断开",
     "fullscreen": "全屏",
@@ -128,7 +135,8 @@
       "legacy-key": "这是旧版电脑端的配对地址：请先把电脑端更新，再重新复制地址",
       "bad-token": "配对令牌格式不对（应该是 22 个字符）",
       "bad-guest": "访客凭据格式不对（应该是 16 个字符）",
-      "bad-signal": "信令地址格式不对"
+      "bad-signal": "信令地址格式不对",
+      "not-pair-qr": "这不是配对二维码，请扫描电脑端「设置 → 远程办公」页面上的二维码"
     }
   },
   "language": {

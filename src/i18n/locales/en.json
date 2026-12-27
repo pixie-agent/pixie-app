@@ -107,9 +107,16 @@
   },
   "remote": {
     "title": "Remote Office",
-    "pasteHint": "Paste the pairing link shown on the computer (copied from Pixie desktop or the p2p-screen host window) to view and control that computer.",
+    "pasteHint": "Paste or scan the pairing link from your computer (Pixie desktop, Settings → Remote Office), then you can view and control that computer.",
     "placeholder": "https://…/pair?r=…&k=… or http://192.168.…/pair?r=…",
     "paste": "Paste",
+    "scan": "Scan",
+    "scanTitle": "Scan to connect",
+    "scanHint": "Point the camera at the QR code in the computer’s Settings → Remote Office page",
+    "scanStarting": "Starting camera…",
+    "scanDenied": "Camera permission is needed to scan. The camera is only used to read QR codes: no photos are taken, stored or uploaded. Please allow Pixie to use the camera in system settings.",
+    "scanOpenSettings": "Open settings",
+    "scanFailed": "Could not open the camera (no usable camera on this device)",
     "connect": "Connect to Computer",
     "disconnect": "Disconnect",
     "fullscreen": "Fullscreen",
@@ -128,7 +135,8 @@
       "legacy-key": "This is a legacy pairing address: please update the host first and copy the address again",
       "bad-token": "The pairing token is malformed (should be 22 characters)",
       "bad-guest": "The guest credential is malformed (should be 16 characters)",
-      "bad-signal": "The signaling address is malformed"
+      "bad-signal": "The signaling address is malformed",
+      "not-pair-qr": "This QR code is not a pairing code — scan the QR code on the computer’s Settings → Remote Office page"
     }
   },
   "language": {

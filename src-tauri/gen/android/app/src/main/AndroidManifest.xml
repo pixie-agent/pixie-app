@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 扫码连接：WebView getUserMedia 需要 CAMERA 运行时权限（wry 的 onPermissionRequest 会发起授权）。
+         相机只在扫码覆盖层打开期间使用，关掉即停流释放。 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- 无相机设备（电视/盒子）也允许安装；扫码入口在无相机时走「无法打开相机」文案。 -->
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />

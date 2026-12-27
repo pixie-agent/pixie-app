@@ -1,21 +1,24 @@
 /**
- * 远程办公（控制端）：粘贴配对链接 → 内嵌 /view 页面（同源 iframe，远程画面与操作都在页面里）。
+ * 远程办公（控制端）：粘贴配对链接 / 扫码连接 → 内嵌 /view 页面（同源 iframe，远程画面与操作都在页面里）。
  *
  * 平台事实（实测/读 wry 0.55 源码得出，见 docs）：
  *  · Tauri Android 多窗口不可用——新建 WebviewWindow 会替换主界面 webview；所以远程画面嵌在主 webview 里。
  *  · Android WebView 的 HTML5 requestFullscreen 被 wry 压掉——「全屏」走 MainActivity 暴露的
  *    PixieAndroid.enterImmersive()/exitImmersive()（沉浸式：隐藏系统栏）。页面自己的全屏按钮在
  *    Android 上没有效果，不报错。
- *  · 返回键：MainActivity 里注册的回调先问 window.__pixieRemoteBackHook——这里在会话期间挂上：
- *    全屏时先退全屏，否则关会话（模拟「先退全屏再关窗口」）；都不在则交给默认行为。
+ *  · 返回键：MainActivity 里注册的回调先问 window.__pixieRemoteBackHook——这里在扫码层/会话期间挂上：
+ *    扫码层开着先关扫码；全屏时先退全屏，否则关会话（模拟「先退全屏再关窗口」）；都不在则交给默认行为。
  *  · 剪贴板 / 取文件：页面里的 /remote-view/bridge.js 转发到 PixieAndroid（MainActivity @JavascriptInterface），
  *    只在用户手势里读写剪贴板；落盘只写 APP 自己的外部目录，不申请任何系统权限。
+ *  · 扫码：WebView getUserMedia + jsQR（纯 JS，不依赖 GMS）；相机权限申请由 wry 的
+ *    onPermissionRequest（VIDEO_CAPTURE→CAMERA）完成。相机只在扫码层打开期间使用，关闭即释放。
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { PairLinkError, buildViewUrl, parsePairLink, readClipboardForPaste } from "../lib/remotePair";
 import type { PairTarget } from "../lib/remotePair";
+import QrScanner from "./QrScanner";
 
 interface RemoteOfficeProps {
   onClose: () => void;
@@ -44,6 +47,8 @@ export default function RemoteOffice({ onClose }: RemoteOfficeProps) {
   /** 当前会话的解析结果；非空 = 全屏覆盖层（iframe）打开。 */
   const [target, setTarget] = useState<PairTarget | null>(null);
   const [immersive, setImmersive] = useState(false);
+  /** 扫码覆盖层打开中（打开期间返回键先关它，关掉即释放相机——见 QrScanner）。 */
+  const [scanning, setScanning] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(0);
 
@@ -76,11 +81,16 @@ export default function RemoteOffice({ onClose }: RemoteOfficeProps) {
     setImmersive(true);
   }, []);
 
-  // 返回键钩子（MainActivity 的 OnBackPressedCallback 调用）：会话期间全屏先退全屏，再关会话。
+  // 返回键钩子（MainActivity 的 OnBackPressedCallback 调用）：扫码层开着先关扫码，
+  // 其次全屏先退全屏，再关会话。都不在则交给默认行为。
   useEffect(() => {
-    if (!target) return;
+    if (!target && !scanning) return;
     const w = window as unknown as { __pixieRemoteBackHook?: () => boolean };
     w.__pixieRemoteBackHook = () => {
+      if (scanning) {
+        setScanning(false);
+        return true;
+      }
       if (immersive) {
         exitImmersive();
         return true;
@@ -91,7 +101,7 @@ export default function RemoteOffice({ onClose }: RemoteOfficeProps) {
     return () => {
       delete w.__pixieRemoteBackHook;
     };
-  }, [target, immersive, exitImmersive]);
+  }, [target, scanning, immersive, exitImmersive]);
 
   // 卸载时确保退出沉浸式（断开/返回键路径已经各自退出）。
   useEffect(() => () => androidBridge()?.exitImmersive?.(), []);
@@ -117,6 +127,30 @@ export default function RemoteOffice({ onClose }: RemoteOfficeProps) {
       setError(null);
     }
   }, []);
+
+  // 扫码结果：复用与粘贴链接完全相同的解析（remote_parse_pair_link，Rust 侧 17 个单测）。
+  // 解析成功直接进会话（等价于粘贴+连接）；不是配对链接只提示，不崩、不卡界面。
+  const handleScanResult = useCallback(async (text: string) => {
+    setScanning(false);
+    const trimmed = text.trim();
+    if (!trimmed) {
+      setError(t("remote.errors.not-pair-qr"));
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      const parsed = await parsePairLink(trimmed);
+      setTarget(parsed);
+    } catch (err) {
+      // 扫码场景不细分错误码：一律「这不是配对二维码」，输入框保留原文方便排查。
+      void err;
+      setError(t("remote.errors.not-pair-qr"));
+      setInput(trimmed);
+    } finally {
+      setBusy(false);
+    }
+  }, [t]);
 
   const disconnect = useCallback(() => {
     exitImmersive();
@@ -161,13 +195,28 @@ export default function RemoteOffice({ onClose }: RemoteOfficeProps) {
               placeholder={t("remote.placeholder")}
               className="flex-1 min-w-0 bg-[var(--bg-primary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-secondary)] outline-none focus:border-[var(--accent)] transition-colors resize-none break-all"
             />
-            <button
-              type="button"
-              onClick={() => void pasteFromClipboard()}
-              className="shrink-0 self-start px-3 py-2 rounded-lg bg-[var(--bg-tertiary)] hover:opacity-90 text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs font-medium transition-colors"
-            >
-              {t("remote.paste")}
-            </button>
+            <div className="shrink-0 self-start flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => void pasteFromClipboard()}
+                className="px-3 py-2 rounded-lg bg-[var(--bg-tertiary)] hover:opacity-90 text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs font-medium transition-colors"
+              >
+                {t("remote.paste")}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setError(null);
+                  setScanning(true);
+                }}
+                className="px-3 py-2 rounded-lg bg-[var(--bg-tertiary)] hover:opacity-90 text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-xs font-medium transition-colors flex items-center justify-center gap-1.5"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2M3 12h18" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                </svg>
+                {t("remote.scan")}
+              </button>
+            </div>
           </div>
           {error && <p className="text-xs text-red-400">{error}</p>}
           <button
@@ -191,6 +240,14 @@ export default function RemoteOffice({ onClose }: RemoteOfficeProps) {
           <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">{t("remote.helpStep3")}</p>
         </section>
       </div>
+
+      {/* 扫码覆盖层：开着期间返回键先关它（见返回键钩子），关掉即停相机流。 */}
+      {scanning && (
+        <QrScanner
+          onResult={(text) => void handleScanResult(text)}
+          onClose={() => setScanning(false)}
+        />
+      )}
 
       {/* 远程画面：全屏覆盖层 + 同源 iframe。sessionTitle 用 key 稳定住（不随输入变化重建）。 */}
       {target && (

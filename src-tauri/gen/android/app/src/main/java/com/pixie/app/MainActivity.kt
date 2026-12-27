@@ -243,6 +243,25 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun downloadsPath(): String = officeDir().absolutePath
 
+    // ---- 扫码：相机权限被拒后的「去设置」入口（WebView 的 getUserMedia 权限走 wry 的 onPermissionRequest） ----
+
+    @JavascriptInterface
+    fun openAppSettings() {
+      mainHandler.post {
+        try {
+          val intent = android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+          intent.data = android.net.Uri.fromParts("package", activity.packageName, null)
+          intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+          activity.startActivity(intent)
+        } catch (e: Exception) {
+          // 个别 ROM 没有这个面板：退回应用信息页，再不行就静默放弃（用户仍可手动去设置）。
+          try {
+            activity.startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_SETTINGS))
+          } catch (ignored: Exception) {}
+        }
+      }
+    }
+
     // ---- 全屏（沉浸式） ----
 
     @JavascriptInterface
