@@ -170,13 +170,16 @@ export default function QrScanner({ onResult, onClose }: QrScannerProps) {
           // 但万一将来出现反色码（深色主题截图、反色打印等）也不会永远扫不出；正常情况下这一步不花时间。
           const fast = jsQR(image.data, w, h, { inversionAttempts: "dontInvert" });
           let code = fast;
+          // 自适应间隔的平均窗口只采常规帧（dontInvert）的耗时：反色兜底那一帧（attemptBoth）
+          // 含正反两次扫描、本身就慢 2-4 倍，计入平均会让慢机上每秒一次的兜底把间隔顶到上限。
+          const fastCostMs = performance.now() - t0;
           const nowMs = performance.now();
           if (!fast && nowMs - lastFallbackMs >= FALLBACK_INTERVAL_MS) {
             lastFallbackMs = nowMs;
             code = jsQR(image.data, w, h, { inversionAttempts: "attemptBoth" });
           }
-          // 自适应慢机保护：最近 10 帧平均解码耗时 ×2 为间隔，夹在 [140,400]；变了才重启定时器。
-          recentCosts.push(performance.now() - t0);
+          // 自适应慢机保护：最近 10 帧常规解码耗时（不含反色兜底帧）的平均 ×2 为间隔，夹在 [140,400]；变了才重启定时器。
+          recentCosts.push(fastCostMs);
           if (recentCosts.length > 10) recentCosts.shift();
           const avg = recentCosts.reduce((a, b) => a + b, 0) / recentCosts.length;
           const next = Math.max(DECODE_INTERVAL_MS, Math.min(DECODE_INTERVAL_MAX_MS, Math.round(avg * 2)));
