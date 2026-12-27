@@ -1,5 +1,7 @@
 package com.p2pscreen.app.ui
 
+import android.content.Context
+import com.p2pscreen.app.R
 import com.p2pscreen.core.protocol.ConnectTarget
 import com.p2pscreen.core.protocol.EndCause
 import com.p2pscreen.core.protocol.PairCooldown
@@ -40,6 +42,17 @@ object SessionTexts {
 
         SessionPhase.PAUSED -> "电脑上已暂停远程控制"
         SessionPhase.RECONNECTING -> "连接断开，正在重连（${state.reconnectAttempt}）…"
+    }
+
+    /**
+     * 电脑端的权限/采集提示（控制界面状态条上的常驻文案，按 code 认；见 SessionController.hostNotices）。
+     * 多条同时活着时优先说「看不到画面」的那条：状态条只有一行。
+     */
+    fun hostNotice(context: Context, codes: Set<String>): String = when {
+        "no-screen-permission" in codes -> context.getString(R.string.host_notice_no_screen_permission)
+        "screen-unavailable" in codes -> context.getString(R.string.host_notice_screen_unavailable)
+        "no-accessibility" in codes -> context.getString(R.string.host_notice_no_accessibility)
+        else -> ""
     }
 
     /**

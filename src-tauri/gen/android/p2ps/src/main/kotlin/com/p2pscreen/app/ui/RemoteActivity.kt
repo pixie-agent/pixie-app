@@ -436,6 +436,7 @@ class RemoteActivity : AppCompatActivity() {
                 launch { c.videoTrack.collect { onTrack(it) } }
                 launch { c.hostDisplay.collect { applyHostDisplay(it) } }
                 launch { c.pairError.collect { error -> if (error == null) pairingLayout?.error = null } }
+                launch { c.hostNotices.collect { updateChip() } }
                 launch { c.notices.collect { toast(it.text) } }
                 launch { c.clipboardFromHost.collect { onClipboardFromHost(it) } }
             }
@@ -783,7 +784,14 @@ class RemoteActivity : AppCompatActivity() {
         val c = controller ?: return
         var text = SessionTexts.progress(s)
         if (s.phase == SessionPhase.PAIRED) {
-            text = if (chipShownAt >= 0 && SystemClock.uptimeMillis() - chipShownAt < CHIP_LINGER_MS) "已连接" else ""
+            // 电脑端的权限/采集提示是常驻的：只要活着就顶掉「已连接」和它的消失逻辑，
+            // 电脑端发 *-restored 清掉之后自然回到原来的样子（见 SessionController.hostNotices）。
+            val hostNotice = SessionTexts.hostNotice(this, c.hostNotices.value)
+            text = when {
+                hostNotice.isNotEmpty() -> hostNotice
+                chipShownAt >= 0 && SystemClock.uptimeMillis() - chipShownAt < CHIP_LINGER_MS -> "已连接"
+                else -> ""
+            }
         } else if (s.phase == SessionPhase.PAUSED) {
             text = pausedText()
         } else if (s.phase == SessionPhase.AWAITING_PAIR && c.needsPairingCode) {

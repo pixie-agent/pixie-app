@@ -938,9 +938,10 @@ class SessionDriver(
                 // 协议 7.1：宿主认为手机的协议版本太低。宿主随后会发 bye 并关闭连接，这里直接结束。
                 "unsupported-version" -> abort(EndCause.UNSUPPORTED_VERSION, "error-unsupported-version")
 
-                // 宿主的系统权限没给全（配对完成时发，之后会话照常、画面可能一直不来或操作无效）：
-                // 交给界面层按 code 显示本地语言的说明，不断开、不重连。
-                "no-accessibility", "no-screen-permission" -> listener.onHostErrorNotice(message.code)
+                // 电脑端的权限/采集状态（配对完成时或变化时发，会话照常、画面可能一直不来或操作无效）：
+                // 五个 code 全部交给界面层按 code 显示/清除本地语言的常驻提示，不断开、不重连；
+                // `*-restored` 是清除信号，清除逻辑在界面层。未知 code 走下面只打日志。
+                "no-screen-permission", "screen-unavailable", "screen-restored", "no-accessibility", "accessibility-restored" -> listener.onHostErrorNotice(message.code)
 
                 else -> env.warn("host error: ${message.code} ${message.message}")
             }

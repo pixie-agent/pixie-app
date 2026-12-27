@@ -7,7 +7,6 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import com.p2pscreen.app.BuildConfig
-import com.p2pscreen.app.R
 import com.p2pscreen.app.debug.DebugHooks
 import com.p2pscreen.app.settings.AppSettings
 import com.p2pscreen.core.geometry.CoordinateMapper
@@ -136,14 +135,17 @@ class SessionController(
         }
 
         override fun onHostErrorNotice(code: String) {
-            // 宿主的系统权限没给全（no-screen-permission / no-accessibility）：说明性提示，不断开会话。
-            // 按 code 认，文案在资源里；message 字段只是宿主侧的中文兜底，不解析。
-            val resId = when (code) {
-                "no-screen-permission" -> R.string.host_notice_no_screen_permission
-                "no-accessibility" -> R.string.host_notice_no_accessibility
+            // 电脑端的权限/采集状态（全部非致命：不断开、不重连、不挡操作），按 code 维护常驻提示集合；
+            // `*-restored` 是清除信号，把对应的提示消掉。按 code 分支，message 字段不解析（宿主侧给人看的兜底）。
+            // 未知 code 到不了这里（driver 层只打日志）。
+            val current = hostNoticesEmitter.value
+            val next = when (code) {
+                "screen-restored" -> current - setOf("no-screen-permission", "screen-unavailable")
+                "accessibility-restored" -> current - setOf("no-accessibility")
+                "no-screen-permission", "screen-unavailable", "no-accessibility" -> current + setOf(code)
                 else -> return
             }
-            noticeEmitter.tryEmit(Notice(appContext.getString(resId)))
+            if (next != current) hostNoticesEmitter.value = next
         }
 
         override fun onClipboard(text: String) {
@@ -248,6 +250,12 @@ class SessionController(
 
     private val noticeEmitter = MutableSharedFlow<Notice>(extraBufferCapacity = 32)
     val notices: SharedFlow<Notice> = noticeEmitter
+
+    /** 活着的电脑端权限/采集提示 code（no-screen-permission / screen-unavailable / no-accessibility）。 */
+    private val hostNoticesEmitter = MutableStateFlow<Set<String>>(emptySet())
+
+    /** 电脑端常驻提示的 code 集合；界面层用 [com.p2pscreen.app.ui.SessionTexts.hostNotice] 取本地语言文案。 */
+    val hostNotices: StateFlow<Set<String>> = hostNoticesEmitter
 
     private val clipboardEmitter = MutableSharedFlow<String>(extraBufferCapacity = 8)
 

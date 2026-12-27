@@ -782,11 +782,24 @@ class SessionDriverTest {
         r.paired()
         r.peer.message("""{"type":"error","code":"no-accessibility"}""")
         assertEquals(listOf("no-accessibility"), r.hostErrorNotices)
-        // 其它错误只记日志，不影响会话；宿主的屏幕录制权限没给全同样只是说明（画面不来也不超时断开）。
+        // 其它错误只记日志，不影响会话；电脑端的权限/采集状态五个 code 都只是说明，全部透传给界面层
+        // （*-restored 是清除信号，清除逻辑在界面层），画面不来也不超时断开。
         r.peer.message("""{"type":"error","code":"rate-limited","message":"too fast"}""")
         r.peer.message("""{"type":"error","code":"unsupported"}""")
         r.peer.message("""{"type":"error","code":"no-screen-permission"}""")
-        assertEquals(listOf("no-accessibility", "no-screen-permission"), r.hostErrorNotices)
+        r.peer.message("""{"type":"error","code":"screen-unavailable"}""")
+        r.peer.message("""{"type":"error","code":"screen-restored"}""")
+        r.peer.message("""{"type":"error","code":"accessibility-restored"}""")
+        assertEquals(
+            listOf(
+                "no-accessibility",
+                "no-screen-permission",
+                "screen-unavailable",
+                "screen-restored",
+                "accessibility-restored",
+            ),
+            r.hostErrorNotices,
+        )
         assertEquals(0, r.notices.size)
         assertEquals(SessionPhase.PAIRED, r.state.phase)
     }

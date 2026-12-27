@@ -55,6 +55,7 @@
 
     <!-- 宿主 error（按 code 认，配对完成时发）：说明性的提示，不断开会话。 -->
     <string name="host_notice_no_screen_permission">电脑端还没有授予「屏幕录制」权限，暂时看不到屏幕画面。</string>
+    <string name="host_notice_screen_unavailable">电脑端采不到画面（「屏幕录制」权限可能被收回，或显示器断开），暂时看不到屏幕。</string>
     <string name="host_notice_no_accessibility">电脑端还没有授予「辅助功能」权限，能看画面，但鼠标键盘不会生效。</string>
 
     <!-- 设置页 -->
