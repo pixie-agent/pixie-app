@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewTreeObserver
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
@@ -73,6 +74,27 @@ class MainActivity : TauriActivity() {
     this.webView = webView
     webView.addJavascriptInterface(PixieBridge(this), "PixieAndroid")
     installBackHandler()
+  }
+
+  override fun onResume() {
+    super.onResume()
+    clearScreenshotBlock()
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (hasFocus) clearScreenshotBlock()
+  }
+
+  /**
+   * 主人真机反馈：手机上截屏提示「安全限制不允许截屏」。我们全栈（应用源码、生成 Kotlin、合并清单、
+   * wry/tao/tauri 依赖）从未设置 FLAG_SECURE，AOSP 模拟器（含远程视频播放时）也复现不了该拦截，
+   * 判断是个别 ROM 的策略（隐私保护/安全视频）给窗口加的 FLAG_SECURE。这里在恢复与重新获得焦点时
+   * 兜底清掉，保证用户随时能截屏。clearFlags 只动 FLAG_SECURE 一个标志位，不影响沉浸式系统栏、
+   * 返回键、剪贴板桥等既有行为。
+   */
+  private fun clearScreenshotBlock() {
+    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
   }
 
   /** 注册应用级返回键处理（见类注释）。wry 的回调已由 setWebView 注册，这里晚于它，优先级更高。 */
