@@ -1,50 +1,106 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { getVersion } from "@tauri-apps/api/app";
+import { open } from "@tauri-apps/plugin-shell";
 import { useTranslation } from "react-i18next";
-import type { EngineStatus, AgentEngineId, EngineModelConfigs } from "../types";
-import { AGENT_ENGINES, ENGINE_MODEL_FIELDS } from "../types";
-import LanguageSelector from "./LanguageSelector";
+import type { EngineModelConfigs } from "../types";
+import { ENGINE_MODEL_FIELDS } from "../types";
+import {
+  daysRemaining,
+  ensureGatewayModel,
+  fetchGatewayQuota,
+  fetchGatewayStatus,
+  formatIsoDate,
+  formatTokens,
+  gatewayClaiming,
+  gatewayStatus,
+  hasCustomModelConfig,
+  quotaPercentUsed,
+  readGatewayKeyForCopy,
+  reissueGatewayModel,
+  subscribeGateway,
+  GATEWAY_PORTAL_URL,
+  type GatewayQuota,
+} from "../lib/gateway";
+import type { ThemeSetting } from "../lib/storage";
+import { SUPPORTED_LANGUAGES, LANGUAGE_NAMES } from "../i18n";
+import i18n from "../i18n";
 
 // Brand mark — same art as the app/README icon.
 const iconUrl = new URL("../assets/icon.svg", import.meta.url).href;
 
+/** Copy text: the clipboard API first, and the old way for WebViews that
+ *  restrict it (some Android builds). */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back to the old way.
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    area.style.pointerEvents = "none";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(area);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function Badge({ tone, children }: { tone: "ok" | "warn" | "bad" | "accent"; children: ReactNode }) {
+  const style =
+    tone === "ok"
+      ? { background: "var(--success-weak)", color: "var(--success)" }
+      : tone === "warn"
+        ? { background: "var(--warning-weak)", color: "var(--warning)" }
+        : tone === "bad"
+          ? { background: "var(--danger-weak)", color: "var(--danger)" }
+          : { background: "var(--accent-weak)", color: "var(--accent)" };
+  return (
+    <span className="sh-badge" style={style}>
+      {children}
+    </span>
+  );
+}
+
+const CUSTOM_FIELD_LABEL_KEYS: Record<string, string> = {
+  ANTHROPIC_API_KEY: "ai.fieldKey",
+  ANTHROPIC_BASE_URL: "ai.fieldBaseUrl",
+  ANTHROPIC_MODEL: "ai.fieldModel",
+};
+
+const FIELD_PLACEHOLDER: Record<string, string> = {
+  ANTHROPIC_API_KEY: "sk-ant-...",
+  ANTHROPIC_BASE_URL: "https://api.anthropic.com",
+  ANTHROPIC_MODEL: "claude-sonnet-4-6",
+};
+
 interface SettingsProps {
-  engineStatuses: EngineStatus[] | null;
-  onRefreshStatus: () => void;
-  /** Open the engine-setup modal (install / detect-ready / one-click login). */
-  onOpenSetup: () => void;
-  /** Engines that are installed + ready; the Preferred Engine picker is limited to these. */
-  readyEngineIds: AgentEngineId[];
-  defaultEngine: AgentEngineId;
-  onDefaultEngineChange: (engine: AgentEngineId) => void;
-  theme: "dark" | "light";
-  onThemeChange: (theme: "dark" | "light") => void;
+  theme: ThemeSetting;
+  onThemeChange: (theme: ThemeSetting) => void;
   onClose: () => void;
   systemPrompt: string;
   onSystemPromptChange: (prompt: string) => void;
   engineModelConfigs: EngineModelConfigs;
   onEngineModelConfigChange: (
-    engine: AgentEngineId,
+    engine: keyof EngineModelConfigs,
     patch: Record<string, string | undefined>,
   ) => void;
-  defaultWorkspacePath: string;
-  onPickDefaultWorkspace: () => void;
-  onResetDefaultWorkspace: () => void;
-  vaultPath: string | null;
-  onPickVault: () => void;
-  onResetVault: () => void;
-  defaultVaultPath: string | null;
-  onBackfill: () => void;
-  backfillStatus: string | null;
+  /** Clears the custom model: back to the automatically claimed gateway key. */
+  onResetCustomModel: () => void;
+  onOpenTasks: () => void;
 }
 
 export default function Settings({
-  engineStatuses,
-  onRefreshStatus,
-  onOpenSetup,
-  readyEngineIds,
-  defaultEngine,
-  onDefaultEngineChange,
   theme,
   onThemeChange,
   onClose,
@@ -52,387 +108,477 @@ export default function Settings({
   onSystemPromptChange,
   engineModelConfigs,
   onEngineModelConfigChange,
-  defaultWorkspacePath,
-  onPickDefaultWorkspace,
-  onResetDefaultWorkspace,
-  vaultPath,
-  onPickVault,
-  onResetVault,
-  defaultVaultPath,
-  onBackfill,
-  backfillStatus,
+  onResetCustomModel,
+  onOpenTasks,
 }: SettingsProps) {
   const { t } = useTranslation();
-  const [_checking, setChecking] = useState(false);
-  const [expandedEngines, setExpandedEngines] = useState<Record<AgentEngineId, boolean>>({
-    builtin: true, // expanded by default — these fields are required on mobile (no env vars)
-  });
-  const fieldPlaceholder: Record<string, string> = {
-    ANTHROPIC_API_KEY: "sk-ant-...",
-    ANTHROPIC_BASE_URL: "https://api.anthropic.com",
-    ANTHROPIC_MODEL: "claude-sonnet-4-6",
-  };
+  const [page, setPage] = useState<"root" | "ai">("root");
   const [appVersion, setAppVersion] = useState("");
+  const [styleOpen, setStyleOpen] = useState(false);
+  const [customExpanded, setCustomExpanded] = useState(false);
+  const [lang, setLang] = useState(() => (localStorage.getItem("i18nextLng") ? i18n.language : "system"));
 
   useEffect(() => {
     getVersion().then(setAppVersion).catch(() => setAppVersion(""));
   }, []);
 
-  const handleRefresh = async () => {
-    setChecking(true);
-    await onRefreshStatus();
-    setChecking(false);
+  // --- AI service (the model gateway key) ---
+  const gateway = useSyncExternalStore(subscribeGateway, gatewayStatus, gatewayStatus);
+  const claiming = useSyncExternalStore(subscribeGateway, gatewayClaiming);
+  const [quotaReading, setQuotaReading] = useState<{
+    keyMask: string;
+    quota: GatewayQuota | null;
+    error: string | null;
+  } | null>(null);
+  const [quotaLoading, setQuotaLoading] = useState(false);
+  const [issuing, setIssuing] = useState(false);
+  const [keyNote, setKeyNote] = useState<"copied" | "failed" | null>(null);
+  const noteTimerRef = useRef<number | null>(null);
+  const quotaSeqRef = useRef(0);
+
+  const builtinCfg = engineModelConfigs.builtin as Record<string, string | undefined>;
+  const customActive = hasCustomModelConfig(builtinCfg);
+  const fields = ENGINE_MODEL_FIELDS.builtin;
+  const keyMask = gateway?.keyMask ?? null;
+  const quota = keyMask !== null && quotaReading?.keyMask === keyMask ? quotaReading.quota : null;
+  const quotaError = keyMask !== null && quotaReading?.keyMask === keyMask ? quotaReading.error : null;
+
+  const refreshQuota = useCallback(async () => {
+    const seq = ++quotaSeqRef.current;
+    const keyAtAsk = gatewayStatus()?.keyMask ?? null;
+    if (keyAtAsk === null) return;
+    setQuotaLoading(true);
+    try {
+      const reply = await fetchGatewayQuota();
+      if (seq !== quotaSeqRef.current) return;
+      if (!reply) return;
+      setQuotaReading(
+        reply.ok && reply.quota
+          ? { keyMask: keyAtAsk, quota: reply.quota, error: null }
+          : { keyMask: keyAtAsk, quota: null, error: reply.error ?? "" },
+      );
+    } catch {
+      // Keep the reading shown.
+    } finally {
+      if (seq === quotaSeqRef.current) setQuotaLoading(false);
+    }
+  }, []);
+
+  // Every time the key or the model source changes: read the gateway state
+  // once, and with a key its quota.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const status = (await fetchGatewayStatus()) ?? gatewayStatus();
+      if (cancelled || !status?.hasKey) return;
+      await refreshQuota();
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [customActive, keyMask, refreshQuota]);
+
+  useEffect(() => {
+    return () => {
+      if (noteTimerRef.current !== null) window.clearTimeout(noteTimerRef.current);
+    };
+  }, []);
+
+  const handleProvision = async (reissue: boolean) => {
+    if (issuing) return;
+    setIssuing(true);
+    try {
+      if (reissue) {
+        await reissueGatewayModel();
+      } else {
+        await ensureGatewayModel({ force: true });
+      }
+    } finally {
+      setIssuing(false);
+    }
   };
 
-  return (
-    <div className="settings-enter flex flex-col flex-1 min-h-0 bg-[var(--bg-secondary)]">
-        {/* Header */}
-        <div
-          className="shrink-0 flex items-center justify-between px-5 py-4 border-b border-[var(--border-color)]"
-        >
-          <h2 className="text-base font-semibold text-[var(--text-primary)]">
-            Settings
-          </h2>
-          <button
-            onClick={onClose}
-            className="p-1.5 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] transition-colors"
-          >
-            <svg
-              width="18"
-              height="18"
-              viewBox="0 0 18 18"
-              fill="currentColor"
-            >
-              <path d="M4 4L14 14M14 4L4 14" stroke="currentColor" strokeWidth="2" strokeLinecap="round" fill="none" />
-            </svg>
+  const handleCopyKey = async () => {
+    const key = await readGatewayKeyForCopy();
+    const ok = key ? await copyText(key) : false;
+    setKeyNote(ok ? "copied" : "failed");
+    if (noteTimerRef.current !== null) window.clearTimeout(noteTimerRef.current);
+    noteTimerRef.current = window.setTimeout(() => {
+      noteTimerRef.current = null;
+      setKeyNote(null);
+    }, 6000);
+  };
+
+  const handleOpenPortal = () => {
+    const url = gateway?.portalUrl || GATEWAY_PORTAL_URL;
+    void open(url).catch(() => {
+      window.open(url, "_blank", "noopener,noreferrer");
+    });
+  };
+
+  // --- AI service card figures ---
+  const source = gateway?.activeSource ?? null;
+  const customModel = builtinCfg.ANTHROPIC_MODEL?.trim() || "";
+  const total = quota ? quota.quotaTokens : (gateway?.quotaTokens ?? null);
+  const expiresAt = quota?.expiresAt ?? gateway?.expiresAt ?? null;
+  const shownKeyMask = quota?.keyMask ?? keyMask;
+  const remainingDays = daysRemaining(expiresAt);
+  const expiryDate = formatIsoDate(expiresAt);
+  const usedPct = quota ? quotaPercentUsed({ quotaTokens: quota.quotaTokens, used: quota.used }) : null;
+  const exhausted = quota !== null && quota.quotaTokens !== null && (quota.remaining ?? 0) <= 0;
+  const keyBroken = Boolean(quota?.disabled || quota?.expired || exhausted || gateway?.error);
+  const remaining = quota && quota.quotaTokens === null ? null : (quota?.remaining ?? null);
+
+  const badge = (() => {
+    if (source === "custom") {
+      return { tone: "accent" as const, label: t("ai.customActive") };
+    }
+    if (quota?.disabled) return { tone: "bad" as const, label: t("ai.disabled") };
+    if (quota?.expired || remainingDays === 0)
+      return { tone: "warn" as const, label: t("ai.expired") };
+    if (exhausted) return { tone: "warn" as const, label: t("ai.exhausted") };
+    if (gateway?.hasKey) return { tone: "ok" as const, label: t("ai.ready") };
+    return { tone: "warn" as const, label: t("ai.notReady") };
+  })();
+
+  const title = source === "custom" ? t("ai.customTitle") : t("ai.autoTitle");
+  const modelLine =
+    source === "custom"
+      ? customModel || t("ai.fieldModel")
+      : (gateway?.model || "—");
+
+  const quotaLine = quotaLoading && !quota
+    ? t("ai.checking")
+    : quota && total === null
+      ? t("ai.unlimited")
+      : remaining !== null
+        ? t("ai.remaining", { count: formatTokens(remaining) })
+        : total !== null
+          ? t("ai.remaining", { count: formatTokens(total) })
+          : quotaError
+            ? t("ai.unknown")
+            : t("ai.checking");
+
+  const pickLanguage = (code: string) => {
+    if (code === "system") {
+      localStorage.removeItem("i18nextLng");
+      void i18n.changeLanguage();
+    } else {
+      void i18n.changeLanguage(code);
+    }
+    setLang(code);
+  };
+
+  // ------------------------------------------------------------------
+  // AI service sub-page
+  // ------------------------------------------------------------------
+  if (page === "ai") {
+    return (
+      <div className="page" style={{ flex: 1, overflowY: "auto" }}>
+        <div className="page-head">
+          <button className="page-back" onClick={() => setPage("root")} aria-label={t("common.back")}>
+            ←
           </button>
+          {t("ai.service")}
         </div>
 
-        <div className="flex-1 overflow-y-auto p-5 space-y-6">
-          {/* Agent engines */}
-          <section>
-            <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-3">
-              Agent Engines
-            </h3>
-            <div className="space-y-3">
-              {engineStatuses ? (
-                engineStatuses.map((status) => {
-                  const ready = status.available && status.auth_state === "ready";
-                  const label = !status.available
-                    ? "Not installed"
-                    : ready
-                      ? "Ready"
-                      : status.auth_state === "unknown"
-                        ? "Checking…"
-                        : "Not ready";
-                  const dot = !status.available
-                    ? "bg-red-400"
-                    : ready
-                      ? "bg-green-400"
-                      : "bg-amber-400";
-                  return (
+        <div className="setting-hero" style={{ cursor: "default" }}>
+          <div className="sh-name">
+            ⚡ {title}
+            <Badge tone={badge.tone}>{badge.label}</Badge>
+          </div>
+          <div className="sh-sub" style={{ fontFamily: "ui-monospace, Menlo, monospace" }}>
+            {modelLine}
+          </div>
+
+          {gateway?.hasKey ? (
+            <>
+              <div style={{ marginTop: 14 }}>
+                <div className="qbig">
+                  {quotaLine}
+                  {quota && total !== null && (
+                    <span className="qunit">
+                      {t("ai.usedOf", { used: formatTokens(quota.used), total: formatTokens(total) })}
+                    </span>
+                  )}
+                </div>
+                {usedPct !== null && (
+                  <div className="qbar" role="progressbar" aria-valuenow={usedPct}>
                     <div
-                      key={status.id}
-                      className="flex items-center justify-between bg-[var(--bg-primary)] rounded-xl px-4 py-3 border border-[var(--border-color)]"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <div className={`w-2.5 h-2.5 rounded-full shrink-0 ${dot}`} />
-                        <span className="text-sm font-medium text-[var(--text-primary)] truncate">
-                          {status.display_name}
-                        </span>
-                      </div>
-                      <span
-                        className={`text-xs shrink-0 ${
-                          ready ? "text-emerald-400" : "text-[var(--text-secondary)]"
-                        }`}
-                      >
-                        {label}
-                      </span>
-                    </div>
-                  );
-                })
-              ) : (
-                <p className="text-sm text-[var(--text-secondary)]">Checking...</p>
-              )}
-              <div className="flex gap-2">
-                <button
-                  onClick={onOpenSetup}
-                  className="px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-xs font-medium transition-colors"
-                >
-                  Configure
-                </button>
-                <button
-                  onClick={handleRefresh}
-                  disabled={_checking}
-                  className="px-3 py-1.5 rounded-lg bg-[var(--bg-tertiary)] hover:bg-[var(--accent)]/20 text-xs text-[var(--text-primary)] transition-colors disabled:opacity-50"
-                >
-                  {_checking ? "Checking..." : "Refresh"}
-                </button>
-              </div>
-            </div>
-          </section>
-
-          {/* Preferred engine for new sessions */}
-          <section>
-            <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-3">
-              Preferred Engine
-            </h3>
-            <select
-              value={defaultEngine}
-              onChange={(e) => onDefaultEngineChange(e.target.value as AgentEngineId)}
-              className="w-full text-sm rounded-xl px-3 py-2 bg-[var(--bg-primary)] border border-[var(--border-color)] text-[var(--text-primary)]"
-            >
-              {AGENT_ENGINES.filter((e) => readyEngineIds.includes(e.id)).map((e) => (
-                <option key={e.id} value={e.id}>
-                  {e.label}
-                </option>
-              ))}
-            </select>
-            <p className="text-xs text-[var(--text-secondary)] mt-2">
-              New sessions use this engine. Existing sessions keep their bound engine.
-            </p>
-          </section>
-
-          {/* Working directory */}
-          <section>
-            <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-3">
-              Working Directory
-            </h3>
-            <div className="bg-[var(--bg-primary)] rounded-xl p-4 border border-[var(--border-color)]">
-              <p className="text-xs text-[var(--text-secondary)] break-all font-mono mb-3">
-                {defaultWorkspacePath || "—"}
-              </p>
-              <div className="flex gap-2">
-                <button
-                  onClick={onPickDefaultWorkspace}
-                  className="px-3 py-1.5 rounded-lg bg-[var(--bg-tertiary)] hover:bg-[var(--accent)]/20 text-xs text-[var(--text-primary)] transition-colors"
-                >
-                  Change…
-                </button>
-                <button
-                  onClick={onResetDefaultWorkspace}
-                  className="px-3 py-1.5 rounded-lg bg-[var(--bg-primary)] hover:bg-[var(--bg-tertiary)] text-xs text-[var(--text-secondary)] border border-[var(--border-color)] transition-colors"
-                >
-                  Reset to ~/.pixie
-                </button>
-              </div>
-            </div>
-            <p className="text-xs text-[var(--text-secondary)] mt-2">
-              The folder Pixie uses when none is selected. Applied on a fresh start with no
-              workspaces added — existing workspaces are not changed.
-            </p>
-          </section>
-
-          {/* Knowledge Base */}
-          <section>
-            <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-3">
-              Knowledge Base
-            </h3>
-            <div className="bg-[var(--bg-primary)] rounded-xl p-4 border border-[var(--border-color)]">
-              <p className="text-xs text-[var(--text-secondary)] break-all font-mono mb-3">
-                {vaultPath || defaultVaultPath || "—"}
-              </p>
-              <div className="flex gap-2 flex-wrap">
-                <button
-                  onClick={onPickVault}
-                  className="px-3 py-1.5 rounded-lg bg-[var(--bg-tertiary)] hover:bg-[var(--accent)]/20 text-xs text-[var(--text-primary)] transition-colors"
-                >
-                  Change…
-                </button>
-                {vaultPath && (
-                  <button
-                    onClick={onResetVault}
-                    className="px-3 py-1.5 rounded-lg bg-[var(--bg-primary)] hover:bg-[var(--bg-tertiary)] text-xs text-[var(--text-secondary)] border border-[var(--border-color)] transition-colors"
-                  >
-                    Reset
-                  </button>
-                )}
-                <button
-                  onClick={onBackfill}
-                  className="px-3 py-1.5 rounded-lg bg-[var(--bg-tertiary)] hover:bg-[var(--accent)]/20 text-xs text-[var(--text-primary)] transition-colors"
-                >
-                  Backfill History
-                </button>
-              </div>
-              {backfillStatus && (
-                <p className="text-xs text-[var(--accent)] mt-2">{backfillStatus}</p>
-              )}
-            </div>
-            <p className="text-xs text-[var(--text-secondary)] mt-2">
-              {vaultPath
-                ? "Conversation notes are saved to the Pixie/ subdirectory of this folder. Open it with Obsidian or any markdown viewer."
-                : defaultVaultPath
-                  ? "Using default location. Set a custom folder to manage notes with your preferred tools."
-                  : "Set a folder to enable knowledge base features."}
-            </p>
-          </section>
-
-          {/* Theme */}
-          <section>
-            <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-3">
-              {t('settings.theme')}
-            </h3>
-            <div className="flex gap-2">
-              <button
-                onClick={() => onThemeChange("dark")}
-                className={`flex-1 py-2 px-3 rounded-lg text-sm font-medium transition-colors ${
-                  theme === "dark"
-                    ? "bg-[var(--accent)] text-white"
-                    : "bg-[var(--bg-primary)] text-[var(--text-secondary)] border border-[var(--border-color)]"
-                }`}
-              >
-                {t('settings.dark')}
-              </button>
-              <button
-                onClick={() => onThemeChange("light")}
-                className={`flex-1 py-2 px-3 rounded-lg text-sm font-medium transition-colors ${
-                  theme === "light"
-                    ? "bg-[var(--accent)] text-white"
-                    : "bg-[var(--bg-primary)] text-[var(--text-secondary)] border border-[var(--border-color)]"
-                }`}
-              >
-                {t('settings.light')}
-              </button>
-            </div>
-          </section>
-
-          {/* Language */}
-          <section>
-            <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-3">
-              {t('language.title')}
-            </h3>
-            <LanguageSelector className="w-full" />
-            <p className="text-xs text-[var(--text-secondary)] mt-2">
-              {t('language.select')}
-            </p>
-          </section>
-
-          {/* Model Configuration (per engine, collapsed by default) */}
-          <section>
-            <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-2">
-              Model Configuration
-            </h3>
-            <p className="text-xs text-[var(--text-secondary)] mb-3">
-              Set your Anthropic API key (required), an optional custom base URL, and the
-              model id. All three apply to Builtin sessions.
-            </p>
-            <div className="space-y-2">
-              {AGENT_ENGINES.map(({ id, label }) => {
-                const expanded = expandedEngines[id];
-                const fields = ENGINE_MODEL_FIELDS[id];
-                const config = engineModelConfigs[id] as Record<string, string | undefined>;
-                const filledCount = fields.filter((f) => config[f.key]?.trim()).length;
-
-                return (
-                  <div
-                    key={id}
-                    className="bg-[var(--bg-primary)] rounded-xl border border-[var(--border-color)] overflow-hidden"
-                  >
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setExpandedEngines((prev) => ({ ...prev, [id]: !prev[id] }))
-                      }
-                      className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-[var(--bg-tertiary)]/40 transition-colors"
-                    >
-                      <div className="min-w-0">
-                        <span className="text-sm font-medium text-[var(--text-primary)]">
-                          {label}
-                        </span>
-                        {!expanded && filledCount > 0 && (
-                          <span className="ml-2 text-[10px] text-[var(--text-secondary)]">
-                            {filledCount} override{filledCount === 1 ? "" : "s"}
-                          </span>
-                        )}
-                      </div>
-                      <svg
-                        width="14"
-                        height="14"
-                        viewBox="0 0 14 14"
-                        fill="none"
-                        className={`shrink-0 text-[var(--text-secondary)] transition-transform ${
-                          expanded ? "rotate-180" : ""
-                        }`}
-                      >
-                        <path
-                          d="M3 5l4 4 4-4"
-                          stroke="currentColor"
-                          strokeWidth="1.5"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        />
-                      </svg>
-                    </button>
-
-                    {expanded && (
-                      <div className="px-4 pb-4 space-y-3 border-t border-[var(--border-color)]">
-                        <p className="text-[10px] text-[var(--text-secondary)] pt-3">
-                          API Key is required. Base URL and Model are optional overrides.
-                        </p>
-                        {fields.map(({ key, label: fieldLabel, secret }) => (
-                          <div key={key}>
-                            <label className="block text-xs text-[var(--text-secondary)] mb-1">
-                              {fieldLabel}{" "}
-                              <code className="text-[10px] opacity-60">{key}</code>
-                            </label>
-                            <input
-                              type={secret ? "password" : "text"}
-                              value={config[key] ?? ""}
-                              onChange={(e) =>
-                                onEngineModelConfigChange(id, {
-                                  [key]: e.target.value || undefined,
-                                })
-                              }
-                              placeholder={fieldPlaceholder[key] ?? `$${key}`}
-                              className="w-full bg-[var(--bg-secondary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-sm text-[var(--text-primary)] placeholder-[var(--text-secondary)] outline-none focus:border-[var(--accent)] transition-colors font-mono"
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    )}
+                      className={usedPct >= 95 ? "warn" : ""}
+                      style={{ width: `${Math.max(usedPct, 1)}%` }}
+                    />
                   </div>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* System Prompt */}
-          <section>
-            <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-3">
-              System Prompt
-            </h3>
-            <textarea
-              value={systemPrompt}
-              onChange={(e) => onSystemPromptChange(e.target.value)}
-              placeholder="Enter a system prompt for the agent..."
-              rows={4}
-              className="w-full bg-[var(--bg-primary)] border border-[var(--border-color)] rounded-xl px-4 py-3 text-sm text-[var(--text-primary)] placeholder-[var(--text-secondary)] resize-none outline-none focus:border-[var(--accent)] transition-colors"
-            />
-          </section>
-
-          {/* About */}
-          <section>
-            <h3 className="text-sm font-semibold text-[var(--text-primary)] mb-3">
-              About
-            </h3>
-            <div className="bg-[var(--bg-primary)] rounded-xl p-4 border border-[var(--border-color)] space-y-1">
-              <div className="flex items-center gap-2">
-                <img src={iconUrl} alt="Pixie" className="w-8 h-8 rounded-lg" />
-                <p className="text-sm text-[var(--text-primary)]">Pixie</p>
+                )}
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    fontSize: 11,
+                    color: "var(--text-3)",
+                    flexWrap: "wrap",
+                    gap: 4,
+                  }}
+                >
+                  <span>
+                    {expiryDate
+                      ? remainingDays === 0
+                        ? t("ai.expiredOn", { date: expiryDate })
+                        : t("ai.expiresOn", { date: expiryDate })
+                      : t("ai.noExpiry")}
+                  </span>
+                  {shownKeyMask && <code>{shownKeyMask}</code>}
+                </div>
               </div>
-              <p className="text-xs text-[var(--text-secondary)]">
-                A general-purpose AI agent workspace for Android.
-              </p>
-              <p className="text-xs text-[var(--text-secondary)]">
-                Built with Tauri v2 + React + TypeScript
-              </p>
-              <p className="text-xs text-[var(--text-secondary)]">
-                Version: {appVersion || "0.1.1"}
-              </p>
+            </>
+          ) : (
+            source !== "custom" && (
+              <div style={{ marginTop: 10 }}>
+                <div className="sh-sub" role="status">
+                  {gateway?.error
+                    ? t("ai.claimFailed", { reason: gateway.error })
+                    : t("ai.autoHint")}
+                </div>
+              </div>
+            )
+          )}
 
+          {quotaError && (
+            <div className="sh-sub" role="status" style={{ color: "var(--warning)" }}>
+              {t("ai.quotaError", { reason: quotaError })}
             </div>
-          </section>
+          )}
+          {gateway?.error ? (
+            <div className="sh-sub" role="status" style={{ color: "var(--warning)" }}>
+              {t("ai.claimFailed", { reason: gateway.error })}
+            </div>
+          ) : null}
+          {keyNote && (
+            <div
+              className="sh-sub"
+              role="status"
+              style={{ color: keyNote === "copied" ? "var(--success)" : "var(--warning)" }}
+            >
+              {keyNote === "copied" ? t("ai.copied") : t("ai.copyFailed")}
+            </div>
+          )}
+
+          {gateway?.hasKey ? (
+            <div className="ai-btns">
+              <button className="btn btn-primary" onClick={handleOpenPortal}>
+                {t("ai.managePortal")}
+              </button>
+              <button className="btn btn-ghost" onClick={() => void handleCopyKey()}>
+                {t("ai.copyKey")}
+              </button>
+              <button
+                className="btn btn-ghost"
+                disabled={quotaLoading}
+                onClick={() => void refreshQuota()}
+              >
+                {quotaLoading ? t("common.loading") : t("ai.refresh")}
+              </button>
+              {keyBroken && (
+                <button
+                  className="btn btn-ghost"
+                  disabled={issuing}
+                  onClick={() => void handleProvision(true)}
+                  style={{ color: "var(--warning)" }}
+                >
+                  {issuing ? t("ai.working") : t("ai.newKey")}
+                </button>
+              )}
+            </div>
+          ) : (
+            source !== "custom" && (
+              <div className="ai-btns">
+                <button
+                  className="btn btn-primary"
+                  disabled={issuing || claiming}
+                  onClick={() => void handleProvision(false)}
+                >
+                  {issuing || claiming
+                    ? t("ai.working")
+                    : gateway?.error
+                      ? t("common.retry")
+                      : t("ai.autoTitle")}
+                </button>
+              </div>
+            )
+          )}
         </div>
+
+        {/* Custom model (collapsed card) */}
+        <div className="custom-card" style={{ marginTop: 16 }}>
+          <button
+            type="button"
+            className="custom-card-head"
+            onClick={() => setCustomExpanded((v) => !v)}
+            aria-expanded={customExpanded}
+          >
+            <span>{t("ai.customTitle")}</span>
+            <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              {customActive && <Badge tone="accent">{t("ai.customActive")}</Badge>}
+              <span style={{ color: "var(--text-3)", fontSize: 12 }}>
+                {customExpanded ? "▾" : "▸"}
+              </span>
+            </span>
+          </button>
+          {customExpanded && (
+            <div className="custom-card-body">
+              <p className="sh-sub" style={{ marginBottom: 12 }}>
+                {t("ai.customHint")}
+              </p>
+              {fields.map(({ key, label: fieldLabel, secret }) => (
+                <div key={key} className="cfield">
+                  <label htmlFor={`custom-model-${key}`}>
+                    {CUSTOM_FIELD_LABEL_KEYS[key] ? t(CUSTOM_FIELD_LABEL_KEYS[key]) : fieldLabel}
+                  </label>
+                  <input
+                    id={`custom-model-${key}`}
+                    type={secret ? "password" : "text"}
+                    autoComplete="off"
+                    value={builtinCfg[key] ?? ""}
+                    onChange={(e) =>
+                      onEngineModelConfigChange("builtin", {
+                        [key]: e.target.value || undefined,
+                      })
+                    }
+                    placeholder={FIELD_PLACEHOLDER[key] ?? `$${key}`}
+                  />
+                </div>
+              ))}
+              {customActive && (
+                <button className="btn btn-ghost btn-sm" onClick={onResetCustomModel}>
+                  {t("ai.customReset")}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // ------------------------------------------------------------------
+  // Settings root: AI service hero + 6 groups
+  // ------------------------------------------------------------------
+  return (
+    <div className="page" style={{ flex: 1, overflowY: "auto" }}>
+      <div className="page-head">
+        <button className="page-back" onClick={onClose} aria-label={t("common.back")}>
+          ←
+        </button>
+        {t("settings.title")}
+      </div>
+
+      {/* AI service hero */}
+      <div className="setting-hero" onClick={() => setPage("ai")}>
+        <div className="sh-name">
+          ⚡ {t("ai.service")}
+          <Badge tone={badge.tone}>{badge.label}</Badge>
+        </div>
+        <div className="sh-sub">
+          {source === "custom" ? t("ai.customTitle") : t("ai.autoTitle")} · {modelLine}
+        </div>
+      </div>
+
+      <div className="seclabel">{t("settings.groupChat")}</div>
+      <div className="row-group">
+        <button className="srow" onClick={() => setStyleOpen((v) => !v)}>
+          <span className="si">💬</span>
+          <span className="slabel">{t("settings.chatStyle")}</span>
+          <span className="chevron">{styleOpen ? "▾" : "▸"}</span>
+        </button>
+        {styleOpen && (
+          <div style={{ padding: "12px 16px 16px", background: "var(--surface)" }}>
+            <div className="cfield">
+              <label>{t("settings.systemPrompt")}</label>
+              <textarea
+                value={systemPrompt}
+                onChange={(e) => onSystemPromptChange(e.target.value)}
+                placeholder={t("settings.systemPromptPlaceholder")}
+                rows={4}
+              />
+            </div>
+          </div>
+        )}
+        <button className="srow" onClick={onOpenTasks}>
+          <span className="si">⏰</span>
+          <span className="slabel">{t("settings.tasksRow")}</span>
+          <span className="chevron">▸</span>
+        </button>
+      </div>
+
+      <div className="seclabel">{t("settings.groupGeneral")}</div>
+      <div className="row-group">
+        <div className="srow" style={{ cursor: "default" }}>
+          <span className="si">🎨</span>
+          <span className="slabel">{t("settings.appearance")}</span>
+          <span style={{ display: "flex", gap: 6 }}>
+            {(["system", "dark", "light"] as ThemeSetting[]).map((v) => (
+              <button
+                key={v}
+                onClick={() => onThemeChange(v)}
+                style={{
+                  height: 32,
+                  padding: "0 12px",
+                  borderRadius: 10,
+                  border: "1px solid " + (theme === v ? "var(--accent)" : "var(--border)"),
+                  background: theme === v ? "var(--accent-weak)" : "transparent",
+                  color: theme === v ? "var(--accent)" : "var(--text-2)",
+                  fontSize: 12.5,
+                  cursor: "pointer",
+                }}
+              >
+                {t(`settings.theme${v.charAt(0).toUpperCase() + v.slice(1)}`)}
+              </button>
+            ))}
+          </span>
+        </div>
+        <div className="srow" style={{ cursor: "default" }}>
+          <span className="si">🌐</span>
+          <span className="slabel">{t("settings.language")}</span>
+          <select
+            value={lang}
+            onChange={(e) => pickLanguage(e.target.value)}
+            style={{
+              background: "var(--surface-2)",
+              border: "1px solid var(--border)",
+              borderRadius: 10,
+              padding: "6px 10px",
+              fontSize: 13,
+              outline: "none",
+              maxWidth: 160,
+            }}
+          >
+            <option value="system">{t("language.followSystem")}</option>
+            {SUPPORTED_LANGUAGES.map((l) => (
+              <option key={l.code} value={l.code}>
+                {LANGUAGE_NAMES[l.code]}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      <div className="seclabel">{t("settings.groupAbout")}</div>
+      <div className="row-group">
+        <div className="srow" style={{ cursor: "default" }}>
+          <img src={iconUrl} alt="Pixie" style={{ width: 28, height: 28, borderRadius: 8 }} />
+          <span className="slabel" style={{ fontWeight: 600 }}>
+            Pixie
+          </span>
+          <span className="svalue">
+            {t("settings.version")} {appVersion || "0.1.0"}
+          </span>
+        </div>
+        <div className="srow" style={{ cursor: "default", minHeight: 40 }}>
+          <span className="svalue" style={{ maxWidth: "100%" }}>
+            {t("settings.builtWith")}
+          </span>
+        </div>
+      </div>
     </div>
   );
 }

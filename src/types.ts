@@ -132,9 +132,20 @@ export interface ResponseThinkingText {
   content: string;
 }
 
+/** A failed turn. `error` is one line as the backend words it; the optional
+ *  fields describe a failed model request so the UI can word it in the user's
+ *  language (they are absent for other errors). */
 export interface ResponseError {
   conversation_id: string;
   error: string;
+  /** "http" | "network" | "timeout" | "interrupted" | "other" */
+  kind?: string;
+  /** HTTP status of a non-2xx model reply. */
+  status?: number;
+  /** The model endpoint's own wording. Never contains the API key. */
+  detail?: string;
+  /** Why a rejected gateway key could not be swapped for a fresh one. */
+  renew_error?: string;
 }
 
 export interface WorkspaceState {
@@ -171,13 +182,6 @@ export const ENGINE_MODEL_FIELDS: Record<
     { key: "ANTHROPIC_MODEL", label: "Model" },
   ],
 };
-
-export interface FileEntry {
-  name: string;
-  path: string;
-  is_dir: boolean;
-  size: number;
-}
 
 /** A preview-open request (what callers pass to the handler). */
 export type PreviewRequest =
@@ -228,7 +232,7 @@ export interface TaskRunRecord {
   finished_at: string;
 }
 
-/** BM25 search result from the knowledge base. */
+/** BM25 search result from the conversation-note archive. */
 export interface KbSearchResult {
   title: string;
   conversation_id: string;
@@ -237,10 +241,4 @@ export interface KbSearchResult {
   tags: string[];
   created: string;
   score: number;
-}
-
-/** Statistics about the search index. */
-export interface SearchIndexStats {
-  doc_count: number;
-  term_count: number;
 }

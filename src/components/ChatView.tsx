@@ -1,151 +1,147 @@
-import { useLayoutEffect, useRef, useState, useCallback } from "react";
-import MessageBubble from "./MessageBubble";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import type { Conversation, PreviewRequest } from "../types";
-
-// Brand mark — same art as the app/README icon.
-const iconUrl = new URL("../assets/icon.svg", import.meta.url).href;
+import MessageBubble from "./MessageBubble";
 
 interface ChatViewProps {
   conversation: Conversation | null;
   isGenerating: boolean;
-  onOpenPreview: (t: PreviewRequest) => void;
+  /** The working directory — hidden from the UI, only used to strip absolute
+   *  path prefixes out of displayed tool details. */
+  basePath?: string | null;
+  onOpenPreview: (req: PreviewRequest) => void;
+  onRetryMessage: (convId: string, userMsgId: string) => void;
+  onDeleteMessage: (convId: string, messageId: string) => void;
+  onSuggestion: (text: string) => void;
 }
 
-function TypingIndicator() {
-  return (
-    <div className="flex justify-start mb-4 message-enter">
-      <div className="bg-[var(--bg-assistant-msg)] rounded-2xl rounded-bl-sm px-5 py-3">
-        <div className="flex items-center gap-1.5">
-          <span className="typing-dot" />
-          <span className="typing-dot" />
-          <span className="typing-dot" />
-        </div>
-      </div>
-    </div>
-  );
-}
+/** Empty-chat suggestions; the visible text is the inserted text (i18n'd). */
+const SUGGESTIONS: { icon: string; key: string }[] = [
+  { icon: "🗂", key: "sugg1" },
+  { icon: "✍️", key: "sugg2" },
+  { icon: "📝", key: "sugg3" },
+  { icon: "🔍", key: "sugg4" },
+];
 
-function WelcomeScreen() {
-  return (
-    <div className="flex flex-col items-center justify-center h-full text-center px-6">
-      <img
-        src={iconUrl}
-        alt="Pixie"
-        className="w-16 h-16 rounded-2xl mb-6"
-      />
-      <h2 className="text-xl font-semibold text-[var(--text-primary)] mb-2">
-        Pixie
-      </h2>
-      <p className="text-sm text-[var(--text-secondary)] max-w-sm leading-relaxed">
-        Type a message below to start. Use the AI agent for programming, documents, data analysis, news, writing, and more.
-      </p>
-      <div className="flex flex-wrap justify-center gap-2 mt-8 max-w-md">
-        {[
-          "Analyze this Excel sales data",
-          "Write a weekly project report",
-          "Implement a login feature",
-          "Summarize today's tech news",
-          "Translate this document to English",
-          "Scrape web data with Python",
-          "Polish this copy",
-          "Design a database schema",
-        ].map((suggestion) => (
-          <button
-            key={suggestion}
-            className="px-3 py-1.5 rounded-full text-xs border border-[var(--border-color)] text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)] transition-colors"
-            disabled
-          >
-            {suggestion}
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-export default function ChatView({ conversation, isGenerating, onOpenPreview }: ChatViewProps) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  // Previous message count — used to detect when the user sends a new turn.
-  const prevCountRef = useRef(0);
+/** The chat flow: messages, empty state, auto-follow scroll, jump-to-bottom. */
+export default function ChatView({
+  conversation,
+  isGenerating,
+  basePath,
+  onOpenPreview,
+  onRetryMessage,
+  onDeleteMessage,
+  onSuggestion,
+}: ChatViewProps) {
+  const { t } = useTranslation();
+  const scrollRef = useRef<HTMLDivElement>(null);
+  // Auto-follow: stick to the bottom while the user is there; any manual
+  // scroll-up pauses following until they return to the bottom.
+  const followRef = useRef(true);
   const [showJump, setShowJump] = useState(false);
 
-  // Show a "jump to latest" button only when the user has manually scrolled up.
+  const messages = useMemo(() => conversation?.messages ?? [], [conversation]);
+
+  const scrollToBottom = useCallback((smooth = false) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+  }, []);
+
   const handleScroll = useCallback(() => {
-    const el = containerRef.current;
+    const el = scrollRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setShowJump(distanceFromBottom >= 100);
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    followRef.current = nearBottom;
+    setShowJump(!nearBottom);
   }, []);
 
-  // Scroll to the bottom ONLY when a new message is added (i.e. the user just sent
-  // a new turn). The assistant's streaming reply NEVER auto-scrolls, so you can
-  // scroll freely and read at your own pace while it generates.
-  const messageCount = conversation?.messages.length ?? 0;
-  useLayoutEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    if (messageCount > prevCountRef.current) {
-      el.scrollTop = el.scrollHeight;
-      setShowJump(false);
-    }
-    prevCountRef.current = messageCount;
-  }, [messageCount]);
+  // Keep pinned to the bottom while streaming / messages arrive — unless the
+  // user scrolled up (followRef false).
+  useEffect(() => {
+    if (followRef.current) scrollToBottom();
+  }, [messages, isGenerating, scrollToBottom]);
 
-  const jumpToBottom = useCallback(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-    setShowJump(false);
-  }, []);
+  // New conversation → start following again. The programmatic scroll below
+  // fires the scroll handler, which also clears the jump button.
+  useEffect(() => {
+    followRef.current = true;
+    scrollToBottom();
+  }, [conversation?.id, scrollToBottom]);
 
-  // No conversation selected
-  if (!conversation) {
-    return (
-      <div className="flex-1 overflow-hidden">
-        <WelcomeScreen />
-      </div>
-    );
-  }
-
-  // Empty conversation
-  if (conversation.messages.length === 0) {
-    return (
-      <div className="flex-1 overflow-hidden">
-        <WelcomeScreen />
-      </div>
-    );
-  }
-
-  const lastMessage = conversation.messages[conversation.messages.length - 1];
+  const isEmpty = messages.length === 0;
 
   return (
-    <div className="flex-1 overflow-hidden relative">
+    <div style={{ position: "relative", flex: 1, minHeight: 0, display: "flex" }}>
       <div
-        ref={containerRef}
+        ref={scrollRef}
         onScroll={handleScroll}
-        className="h-full overflow-y-auto px-4 py-6"
+        className="flex-1 overflow-y-auto"
+        style={{ padding: "16px 16px 8px" }}
       >
-        <div className="max-w-4xl mx-auto w-full">
-          {conversation.messages.map((msg) => (
-            <MessageBubble key={msg.id} message={msg} onOpenPreview={onOpenPreview} />
-          ))}
-
-          {/* Show typing indicator when the last message is a user message and we're generating */}
-          {isGenerating &&
-            lastMessage.role === "user" && (
-              <TypingIndicator />
+        {isEmpty ? (
+          <div className="empty-wrap">
+            <div className="empty-logo brand-gradient">
+              <img
+                src={new URL("../assets/icon.svg", import.meta.url).href}
+                alt=""
+                style={{ width: 32, height: 32 }}
+              />
+            </div>
+            <div className="empty-title">{t("chat.emptyTitle")}</div>
+            <div className="sugg-grid">
+              {SUGGESTIONS.map((s) => (
+                <button
+                  key={s.key}
+                  className="sugg"
+                  onClick={() => onSuggestion(t(`chat.${s.key}`))}
+                >
+                  <span className="si">{s.icon}</span>
+                  <span>{t(`chat.${s.key}`)}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div style={{ maxWidth: 760, margin: "0 auto", width: "100%" }}>
+            {messages.map((m) => {
+              const isErrorAssistant =
+                m.role === "assistant" && m.status === "error";
+              const prevUser = isErrorAssistant
+                ? messages[messages.indexOf(m) - 1]
+                : undefined;
+              return (
+                <div
+                  key={m.id}
+                  className={`msg-row message-slide-in ${
+                    m.role === "user" ? "msg-user-row" : ""
+                  }`}
+                >
+                  <MessageBubble
+                    message={m}
+                    basePath={basePath}
+                    onOpenPreview={onOpenPreview}
+                    onRetry={
+                      m.role === "user"
+                        ? () => onRetryMessage(conversation?.id ?? "", m.id)
+                        : prevUser && prevUser.role === "user"
+                          ? () => onRetryMessage(conversation?.id ?? "", prevUser.id)
+                          : undefined
+                    }
+                    onDelete={() => onDeleteMessage(conversation?.id ?? "", m.id)}
+                  />
+                </div>
+              );
+            })}
+            {isGenerating && messages.length > 0 && (
+              <div style={{ height: 8 }} />
             )}
-        </div>
+          </div>
+        )}
       </div>
-
-      {showJump && (
-        <button
-          className="jump-to-bottom"
-          onClick={jumpToBottom}
-          title="Scroll to latest"
-          type="button"
-        >
-          ↓ Latest
+      {showJump && !isEmpty && (
+        <button className="jump-btn" onClick={() => { followRef.current = true; scrollToBottom(true); }}>
+          ↓ {t("chat.backToBottom")}
         </button>
       )}
     </div>

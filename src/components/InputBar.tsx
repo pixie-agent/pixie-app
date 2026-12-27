@@ -1,71 +1,47 @@
-import { useState, useRef, useEffect, useCallback } from "react";
-import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { useState, useRef, useEffect, useCallback, useSyncExternalStore } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { useTranslation } from "react-i18next";
 import type { AgentEngineId, EngineModelConfigs, ModelEntry } from "../types";
 import { ENGINE_MODEL_ENV_KEY } from "../types";
 import { getExtension, IMAGE_EXTENSIONS } from "../preview";
+import { subscribeGateway, gatewayStatus } from "../lib/gateway";
 
 interface InputBarProps {
-  onSend: (message: string, images?: string[]) => void;
+  onSend: (msg: string, images?: string[]) => void;
   onStop: () => void;
   isGenerating: boolean;
-  disabled?: boolean;
-  disabledHint?: string;
   value: string;
-  onChange: (value: string) => void;
+  onChange: (v: string) => void;
   textareaRef: React.RefObject<HTMLTextAreaElement | null>;
-  /** Active workspace folder path (= Claude's CWD). Used to render @mentions
-   *  relative to the project so they resolve cleanly. null when no workspace. */
-  workspacePath?: string | null;
-  /** Engine of the active conversation. */
   engine?: AgentEngineId;
-  /** Current model override for the active conversation. */
   model?: string;
-  /** Called when the user picks a different model. */
   onModelChange: (model: string | undefined) => void;
-  /** Global engine model configs (for showing default model label). */
   engineModelConfigs: EngineModelConfigs;
-  /** Whether knowledge base context is enabled for the next message. */
-  kbEnabled: boolean;
-  /** Toggle knowledge base context on/off. */
-  onToggleKb: () => void;
 }
 
 const MAX_CHARS = 8000;
 
-/** Trailing path segment (cross-platform): the part after the last separator. */
 function basename(p: string): string {
   const norm = p.replace(/\\/g, "/");
   const parts = norm.split("/").filter(Boolean);
   return parts[parts.length - 1] ?? p;
 }
 
-/** Express an absolute file path relative to the workspace when it lives inside
- *  it, otherwise return it unchanged (absolute). Claude Code resolves @mentions
- *  against its CWD — the workspace — so relative paths read cleanly and resolve. */
-function toWorkspaceRelative(absPath: string, workspace?: string | null): string {
-  if (!workspace) return absPath;
-  const norm = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "");
-  const base = norm(workspace);
-  const abs = norm(absPath);
-  if (abs === base) return ".";
-  if (abs.startsWith(base + "/")) return abs.slice(base.length + 1);
-  return absPath;
-}
-
-/** Map an image MIME type to a file extension for the saved paste file. */
 function mimeToExt(mime: string): string {
-  const sub = mime.split("/")[1] ?? "";
-  if (sub === "jpeg") return "jpg";
-  return sub || "png";
+  const map: Record<string, string> = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/gif": "gif",
+    "image/webp": "webp",
+    "image/svg+xml": "svg",
+  };
+  return map[mime] ?? "png";
 }
 
-/** Whether a staged attachment points at an image — previewable inline and
- *  eligible for a native image content block. Shares `IMAGE_EXTENSIONS` with the
- *  right-side preview panel so "image" means the same thing app-wide. */
 const isImagePath = (path: string) => IMAGE_EXTENSIONS.has(getExtension(basename(path)));
 
-/** Read a Blob as a bare base64 string (the data: URL prefix is stripped) so it
- *  can be sent compactly over IPC and decoded back to bytes by the backend. */
+/** Read a Blob as a bare base64 string so the backend can decode it to bytes. */
 function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -87,26 +63,21 @@ export default function InputBar({
   onSend,
   onStop,
   isGenerating,
-  disabled = false,
-  disabledHint,
   value,
   onChange,
   textareaRef,
-  workspacePath,
   engine,
   model,
   onModelChange,
   engineModelConfigs,
-  kbEnabled,
-  onToggleKb,
 }: InputBarProps) {
+  const { t } = useTranslation();
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
   const [customModelInput, setCustomModelInput] = useState("");
   const [availableModels, setAvailableModels] = useState<ModelEntry[]>([]);
-  /** Absolute file paths staged as attachments. On send these become @mentions
-   *  appended to the message so Claude Code pulls them in as context. */
+  /** Absolute file paths staged as attachments. Images ship as image content
+   *  blocks; other files become @mentions the agent can read. */
   const [attachments, setAttachments] = useState<string[]>([]);
-  const containerRef = useRef<HTMLDivElement>(null);
   const modelWrapperRef = useRef<HTMLDivElement>(null);
   const modelDropdownListRef = useRef<HTMLDivElement>(null);
 
@@ -118,29 +89,21 @@ export default function InputBar({
     return trimmed || undefined;
   }, [engine, engineModelConfigs]);
 
-  // Close any open dropdown the moment the input becomes disabled (e.g. the
-  // active workspace is removed). Adjusting state during render avoids a
-  // setState-in-effect; React discards the in-progress render and re-renders.
   // Auto-resize textarea
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
     const lineHeight = 24;
-    const minLines = 1;
-    const maxLines = 8;
-    const min = lineHeight * minLines;
-    const max = lineHeight * maxLines;
+    const min = lineHeight;
+    const max = lineHeight * 8;
     el.style.height = `${Math.max(min, Math.min(el.scrollHeight, max))}px`;
   }, [value, textareaRef]);
 
-  // Whether drops / picks should currently be accepted. Read from a ref so the
-  // window-wide drag listener (subscribed once, below) never holds a stale
-  // closure as `disabled` / `isGenerating` toggle.
   const acceptInputRef = useRef(false);
   useEffect(() => {
-    acceptInputRef.current = !disabled && !isGenerating;
-  }, [disabled, isGenerating]);
+    acceptInputRef.current = !isGenerating;
+  }, [isGenerating]);
 
   const addAttachments = useCallback((paths: string[]) => {
     if (paths.length === 0) return;
@@ -161,21 +124,14 @@ export default function InputBar({
     setAttachments((prev) => prev.filter((p) => p !== path));
   }, []);
 
-  // Native file drag-and-drop. Tauri intercepts OS-level drops and emits the
-  // real file paths here (the webview's own HTML5 drop event only yields fake
-  // `C:\fakepath\...` paths). Subscribed once on mount; the accept gate lives
-
   const handleSend = useCallback(() => {
     const trimmed = value.trim();
-    if (isGenerating || disabled) return;
+    if (isGenerating) return;
     if (!trimmed && attachments.length === 0) return;
-    // Image attachments are handed to the backend as paths (`images`) and
-    // embedded as native image content blocks. Other files become @mentions
-    // relative to the workspace.
     const imagePaths = attachments.filter(isImagePath);
     const mentions = attachments
       .filter((p) => !isImagePath(p))
-      .map((p) => "@" + toWorkspaceRelative(p, workspacePath))
+      .map((p) => "@" + p)
       .join("\n");
     const finalMessage = trimmed
       ? mentions
@@ -185,16 +141,12 @@ export default function InputBar({
     onSend(finalMessage, imagePaths.length > 0 ? imagePaths : undefined);
     onChange("");
     setAttachments([]);
-  }, [value, attachments, isGenerating, disabled, onSend, onChange, workspacePath]);
+  }, [value, attachments, isGenerating, onSend, onChange]);
 
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if (e.key === "Enter" && !e.shiftKey) {
-        // While a CJK IME (e.g. pinyin) is mid-composition, Enter confirms the
-        // candidate into the textarea — it must NOT submit the message. Allow
-        // the default composition-confirm behavior by bailing out entirely.
-        // `isComposing` is the standard signal; keyCode 229 is the legacy
-        // fallback some platforms emit during composition.
+        // CJK IME composition: Enter confirms the candidate, never submits.
         if (e.nativeEvent.isComposing || e.keyCode === 229) return;
         e.preventDefault();
         handleSend();
@@ -203,21 +155,11 @@ export default function InputBar({
     [handleSend]
   );
 
-  // Open the native multi-file picker.
-  //
-  // On Android, `tauri-plugin-dialog`'s `pick_files` returns `content://`
-  // SAF URIs which the agent's `read` tool cannot open (it uses `std::fs`,
-  // and those URIs are not real filesystem paths). So we always go through a
-  // hidden `<input type=file multiple>`: the WebView's file chooser hands us
-  // real file *content* as Blobs, which we base64-encode and persist via the
-  // `save_uploaded_file` command into `<data_dir>/uploads/`. The returned
-  // absolute path is a real file the agent can read — on every platform.
-  // (Desktop keeps working too: the same `<input>` returns the picked files'
-  // bytes, and we persist them the same way; the originals' path is not used.)
+  // Files are picked through a hidden <input type=file> so the WebView hands us
+  // real bytes, which we persist via save_uploaded_file into <data_dir>/uploads/
+  // — a real path the agent can read on every platform.
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Persist an iterable of picked Files through the backend and stage the
-  // returned real paths as attachments.
   const uploadFiles = useCallback(
     async (files: FileList | File[]) => {
       const arr = Array.from(files);
@@ -240,8 +182,7 @@ export default function InputBar({
   );
 
   const handlePickFiles = useCallback(() => {
-    if (disabled || isGenerating) return;
-    // Reuse a single hidden input; click it to open the OS file chooser.
+    if (isGenerating) return;
     if (!fileInputRef.current) {
       const input = document.createElement("input");
       input.type = "file";
@@ -250,11 +191,7 @@ export default function InputBar({
       input.addEventListener("change", () => {
         const files = input.files;
         if (files && files.length > 0) {
-          // Hand the staged FileList to the uploader; reset value so picking
-          // the same file twice still fires `change`.
-          uploadFiles(files).catch((e) =>
-            console.error("[upload] failed:", e),
-          );
+          uploadFiles(files).catch((e) => console.error("[upload] failed:", e));
           input.value = "";
         }
       });
@@ -262,19 +199,14 @@ export default function InputBar({
       fileInputRef.current = input;
     }
     fileInputRef.current.click();
-  }, [disabled, isGenerating, uploadFiles]);
+  }, [isGenerating, uploadFiles]);
 
-  // Paste a screenshot / copied image. The clipboard image Blob is base64-encoded
-  // and written to disk by the backend; the returned path is staged as an
-  // attachment, so it ships to the agent as an absolute @mention just like a
-  // dragged-in file. Honors the same accept gate as drag-and-drop.
+  // Paste a screenshot / copied image.
   const handlePaste = useCallback(
     async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
       if (!acceptInputRef.current) return;
       const items = e.clipboardData?.items;
       if (!items) return;
-      // Array.from: DataTransferItemList is not iterable (no Symbol.iterator)
-      // on some webviews (e.g. macOS WebKit).
       let sawImage = false;
       for (const item of Array.from(items)) {
         if (item.kind === "file" && item.type.startsWith("image/")) {
@@ -289,12 +221,10 @@ export default function InputBar({
             });
             addAttachments([path]);
           } catch {
-            /* ignore decode/write failures — paste silently no-ops */
+            /* ignore decode/write failures */
           }
         }
       }
-      // Swallow the default paste ONLY when there was an image, so plain text
-      // pastes still land in the textarea and raw image bytes never leak in.
       if (sawImage) e.preventDefault();
     },
     [addAttachments]
@@ -319,8 +249,6 @@ export default function InputBar({
     };
   }, [modelDropdownOpen]);
 
-  // Ensure the model dropdown always opens scrolled to the top (avoid focusing
-  // the custom input at the bottom auto-scrolling the list).
   useEffect(() => {
     if (!modelDropdownOpen) return;
     requestAnimationFrame(() => {
@@ -346,12 +274,13 @@ export default function InputBar({
       });
   }, []);
 
-  // Keep a model list for the active engine so the default model label can be
-  // shown even when the dropdown is closed.
+  // Re-read when the model origin changes (e.g. the startup key claim arrives).
+  const gateway = useSyncExternalStore(subscribeGateway, gatewayStatus, gatewayStatus);
+  const modelOrigin = gateway ? `${gateway.activeSource}:${gateway.model ?? ""}` : "";
   useEffect(() => {
     if (!engine) return;
     fetchModelsForEngine(engine);
-  }, [engine, fetchModelsForEngine]);
+  }, [engine, fetchModelsForEngine, modelOrigin]);
 
   useEffect(() => {
     if (modelDropdownOpen && engine) {
@@ -367,67 +296,56 @@ export default function InputBar({
 
   const charCount = value.length;
   const nearLimit = charCount > MAX_CHARS * 0.9;
-  const canSend = (value.trim().length > 0 || attachments.length > 0) && !disabled;
+  const canSend = (value.trim().length > 0 || attachments.length > 0) && !isGenerating;
 
   const defaultModelLabel = (() => {
-    if (!engine) return "Auto";
+    if (!engine) return t("composer.autoModel");
     const configured = configuredDefaultModelId();
     const fallback = availableModels[0]?.id;
     const id = configured ?? fallback;
-    if (!id) return "Auto";
+    if (!id) return t("composer.autoModel");
     return availableModels.find((m) => m.id === id)?.label ?? id;
   })();
 
   return (
-    <div className="border-t border-[var(--border-color)] bg-[var(--bg-primary)] px-4 py-3">
-      <div ref={containerRef} className="max-w-4xl mx-auto w-full">
+    <div className="dock shrink-0">
+      <div style={{ maxWidth: 760, margin: "0 auto", width: "100%" }}>
         {attachments.length > 0 && (
-          <div className="flex flex-wrap gap-1.5 mb-2 px-1">
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: "4px 2px" }}>
             {attachments.map((path) => {
-              const rel = toWorkspaceRelative(path, workspacePath);
               const isImg = isImagePath(path);
               return (
                 <span
                   key={path}
-                  className="inline-flex items-center gap-1 max-w-[240px] pl-2 pr-1 py-1 rounded-lg bg-[var(--bg-tertiary)] border border-[var(--border-color)] text-xs text-[var(--text-primary)]"
-                  title={rel}
+                  className="dchip on"
+                  style={{ paddingRight: 4 }}
                 >
                   {isImg ? (
-                    // convertFileSrc routes through the Tauri asset protocol
-                    // (enabled in tauri.conf.json) — a raw file:// <img> is
-                    // blocked by the webview as cross-origin, which is why the
-                    // thumbnail was blank before.
                     <img
                       src={convertFileSrc(path)}
                       alt={basename(path)}
-                      className="shrink-0 w-6 h-6 rounded object-cover border border-[var(--border-color)]"
+                      style={{ width: 18, height: 18, borderRadius: 5, objectFit: "cover" }}
                     />
                   ) : (
-                    <svg
-                      width="13"
-                      height="13"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      className="shrink-0 opacity-70"
-                    >
-                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                      <polyline points="14 2 14 8 20 8" />
-                    </svg>
+                    <span>📎</span>
                   )}
-                  <span className="truncate">{basename(path)}</span>
+                  <span className="line-clamp-1" style={{ maxWidth: 140 }}>
+                    {basename(path)}
+                  </span>
                   <button
                     type="button"
                     onClick={() => removeAttachment(path)}
-                    title="Remove"
-                    className="shrink-0 flex items-center justify-center w-4 h-4 rounded text-[var(--text-secondary)] hover:bg-[var(--border-color)] hover:text-[var(--text-primary)] transition-colors"
+                    style={{
+                      background: "none",
+                      border: "none",
+                      color: "inherit",
+                      cursor: "pointer",
+                      padding: "0 2px",
+                      fontSize: 12,
+                    }}
+                    aria-label={t("common.delete")}
                   >
-                    <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
-                      <path d="M1 1l8 8M9 1l-8 8" />
-                    </svg>
+                    ✕
                   </button>
                 </span>
               );
@@ -435,87 +353,24 @@ export default function InputBar({
           </div>
         )}
 
-        <div
-          className="flex items-end bg-[var(--bg-secondary)] border rounded-2xl focus-within:border-[var(--accent)] transition-colors border-[var(--border-color)]"
-        >
-          <textarea
-            ref={textareaRef}
-            value={value}
-            onChange={(e) => onChange(e.target.value)}
-            onKeyDown={handleKeyDown}
-            onPaste={handlePaste}
-            placeholder={
-              disabled
-                ? (disabledHint ?? "Type a message… (add a workspace to send)")
-                : isGenerating
-                  ? "Type next message… (Enter to send, Shift+Enter for newline)"
-                  : "Type a message... (Enter to send, Shift+Enter for newline)"
-            }
-            rows={3}
-            className="flex-1 bg-transparent text-[var(--text-primary)] placeholder-[var(--text-secondary)] resize-none outline-none text-sm leading-6 max-h-[192px] px-4 py-2.5"
-          />
-
-          {isGenerating ? (
-            <button
-              onClick={onStop}
-              className="shrink-0 flex items-center justify-center w-8 h-8 rounded-xl bg-red-600 hover:bg-red-700 text-white transition-colors mr-2 self-end mb-2"
-              title="Stop generation (Escape)"
-            >
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
-                <rect x="3" y="3" width="10" height="10" rx="1" />
-              </svg>
-            </button>
-          ) : (
-            <button
-              onClick={handleSend}
-              disabled={!canSend}
-              className="shrink-0 flex items-center justify-center w-8 h-8 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-30 disabled:cursor-not-allowed text-white transition-colors mr-2 self-end mb-2"
-              title="Send message (Enter)"
-            >
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
-                <path d="M8 2L14 9H10V14H6V9H2L8 2Z" />
-              </svg>
-            </button>
-          )}
-        </div>
-
-        {/* Bottom action bar: Attach, Skills, Model */}
-        <div className="flex items-center gap-0.5 mt-1 px-1">
+        {/* Chips row: attach · model */}
+        <div className="dockchips">
           <button
             type="button"
+            className="dchip"
             onClick={handlePickFiles}
-            disabled={disabled || isGenerating}
-            title="Attach files"
-            className="flex items-center justify-center w-7 h-6 rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)] disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+            disabled={isGenerating}
+            title={t("common.open")}
           >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-            </svg>
-          </button>
-
-          {/* KB context toggle */}
-          <button
-            type="button"
-            onClick={onToggleKb}
-            disabled={disabled || isGenerating}
-            title={kbEnabled ? "Knowledge base active — click to disable" : "Include knowledge base context"}
-            className={`flex items-center justify-center w-7 h-6 rounded-md transition-colors ${
-              kbEnabled
-                ? "text-[var(--accent)] bg-[var(--accent)]/15"
-                : "text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)]"
-            } disabled:opacity-30 disabled:cursor-not-allowed`}
-          >
-            {/* Database icon — knowledge base retrieval */}
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <ellipse cx="12" cy="6" rx="8" ry="3" />
-              <path d="M4 6v6c0 1.5 3.5 3 8 3s8-1.5 8-3V6" />
-              <path d="M4 12v6c0 1.5 3.5 3 8 3s8-1.5 8-3v-6" />
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+              <path d="M12 5v14M5 12h14" />
             </svg>
           </button>
           {engine && (
-            <div ref={modelWrapperRef} className="relative">
+            <div ref={modelWrapperRef} style={{ position: "relative", flexShrink: 0 }}>
               <button
                 type="button"
+                className={`dchip${model ? " on" : ""}`}
                 onClick={() => {
                   if (isGenerating) return;
                   setModelDropdownOpen((v) => {
@@ -525,60 +380,73 @@ export default function InputBar({
                   });
                 }}
                 disabled={isGenerating}
-                title="Select model"
-                className={`flex items-center gap-1 h-6 px-1.5 rounded-md text-[11px] transition-colors ${
-                  model
-                    ? "text-[var(--accent)] bg-[var(--accent)]/10"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] hover:text-[var(--text-primary)]"
-                } ${isGenerating ? "opacity-50 cursor-not-allowed" : ""}`}
               >
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <rect x="4" y="4" width="16" height="16" rx="2" />
-                  <rect x="9" y="9" width="6" height="6" />
-                  <line x1="9" y1="2" x2="9" y2="4" />
-                  <line x1="15" y1="2" x2="15" y2="4" />
-                  <line x1="9" y1="20" x2="9" y2="22" />
-                  <line x1="15" y1="20" x2="15" y2="22" />
-                  <line x1="2" y1="9" x2="4" y2="9" />
-                  <line x1="2" y1="15" x2="4" y2="15" />
-                  <line x1="20" y1="9" x2="22" y2="9" />
-                  <line x1="20" y1="15" x2="22" y2="15" />
-                </svg>
-                <span className="truncate max-w-[100px]">
-                  {model
-                    ? (availableModels.find((m) => m.id === model)?.label ?? model)
-                    : defaultModelLabel}
-                </span>
+                {model
+                  ? (availableModels.find((m) => m.id === model)?.label ?? model)
+                  : defaultModelLabel}
+                <span style={{ fontSize: 9, opacity: 0.7 }}>▾</span>
               </button>
               {modelDropdownOpen && (
                 <div
                   ref={modelDropdownListRef}
-                  className="absolute bottom-full left-0 mb-1 w-52 bg-[var(--bg-secondary)] border border-[var(--border-color)] rounded-lg shadow-lg z-50 py-1 max-h-64 overflow-y-auto"
+                  className="card"
+                  style={{
+                    position: "absolute",
+                    bottom: "calc(100% + 6px)",
+                    left: 0,
+                    width: 220,
+                    maxHeight: 240,
+                    overflowY: "auto",
+                    zIndex: 50,
+                    padding: 4,
+                    boxShadow: "var(--shadow-2)",
+                  }}
                 >
                   <button
                     type="button"
                     onClick={() => handleSelectModel(undefined)}
-                    className={`w-full text-left px-3 py-1.5 text-xs hover:bg-[var(--bg-tertiary)] transition-colors ${
-                      !model ? "text-[var(--accent)] font-medium" : "text-[var(--text-primary)]"
-                    }`}
+                    className="hmenu-item"
+                    style={{
+                      display: "block",
+                      width: "100%",
+                      textAlign: "left",
+                      padding: "8px 10px",
+                      fontSize: 12.5,
+                      background: "none",
+                      border: "none",
+                      borderRadius: 8,
+                      cursor: "pointer",
+                      color: !model ? "var(--accent)" : "var(--text)",
+                      fontWeight: !model ? 600 : 400,
+                    }}
                   >
-                    {defaultModelLabel} (auto)
+                    {t("composer.autoModel")}
                   </button>
                   {availableModels.map((m) => (
                     <button
                       key={m.id}
                       type="button"
                       onClick={() => handleSelectModel(m.id)}
-                      className={`w-full text-left px-3 py-1.5 text-xs hover:bg-[var(--bg-tertiary)] transition-colors ${
-                        model === m.id ? "text-[var(--accent)] font-medium" : "text-[var(--text-primary)]"
-                      }`}
+                      style={{
+                        display: "block",
+                        width: "100%",
+                        textAlign: "left",
+                        padding: "8px 10px",
+                        fontSize: 12.5,
+                        background: "none",
+                        border: "none",
+                        borderRadius: 8,
+                        cursor: "pointer",
+                        color: model === m.id ? "var(--accent)" : "var(--text)",
+                        fontWeight: model === m.id ? 600 : 400,
+                      }}
+                      title={m.id}
                     >
                       {m.label}
-                      {m.id !== m.label && <span className="ml-1.5 text-[var(--text-secondary)] opacity-60">{m.id}</span>}
                     </button>
                   ))}
-                  <div className="border-t border-[var(--border-color)] mt-1 pt-1 px-2">
-                    <div className="flex items-center gap-1">
+                  <div style={{ borderTop: "1px solid var(--border)", marginTop: 4, paddingTop: 6, padding: "6px 8px" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                       <input
                         type="text"
                         value={customModelInput}
@@ -589,16 +457,33 @@ export default function InputBar({
                             handleSelectModel(customModelInput.trim());
                           }
                         }}
-                        placeholder="Custom model..."
-                        className="flex-1 text-xs bg-[var(--bg-primary)] border border-[var(--border-color)] rounded px-2 py-1 text-[var(--text-primary)] placeholder:text-[var(--text-secondary)]/50 outline-none focus:border-[var(--accent)]"
+                        placeholder={t("ai.fieldModel")}
+                        style={{
+                          flex: 1,
+                          fontSize: 12,
+                          background: "var(--surface-2)",
+                          border: "1px solid var(--border)",
+                          borderRadius: 8,
+                          padding: "5px 8px",
+                          outline: "none",
+                          color: "var(--text)",
+                          minWidth: 0,
+                        }}
                       />
                       {customModelInput.trim() && (
                         <button
                           type="button"
                           onClick={() => handleSelectModel(customModelInput.trim())}
-                          className="text-[10px] text-[var(--accent)] hover:underline shrink-0"
+                          style={{
+                            fontSize: 11,
+                            color: "var(--accent)",
+                            background: "none",
+                            border: "none",
+                            cursor: "pointer",
+                            flexShrink: 0,
+                          }}
                         >
-                          Apply
+                          {t("common.confirm")}
                         </button>
                       )}
                     </div>
@@ -607,18 +492,53 @@ export default function InputBar({
               )}
             </div>
           )}
+        </div>
 
-          <span className="flex-1" />
-          {charCount > 0 && (
-            <span
-              className={`text-[10px] ${
-                nearLimit ? "text-red-400" : "text-[var(--text-secondary)] opacity-60"
-              }`}
+        {/* Composer pill */}
+        <div className="composer">
+          <textarea
+            ref={textareaRef}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            onKeyDown={handleKeyDown}
+            onPaste={handlePaste}
+            placeholder={t("composer.placeholder")}
+            rows={1}
+            maxLength={MAX_CHARS}
+          />
+          {isGenerating ? (
+            <button
+              onClick={onStop}
+              className="cbtn cbtn-stop"
+              title={t("composer.stop")}
+              aria-label={t("composer.stop")}
             >
-              {charCount.toLocaleString()} / {MAX_CHARS.toLocaleString()}
-            </span>
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
+                <rect x="3" y="3" width="10" height="10" rx="1" />
+              </svg>
+            </button>
+          ) : (
+            <button
+              onClick={handleSend}
+              disabled={!canSend}
+              className="cbtn cbtn-send"
+              title={t("common.confirm")}
+              aria-label={t("common.confirm")}
+            >
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor">
+                <path d="M8 2L14 9H10V14H6V9H2L8 2Z" />
+              </svg>
+            </button>
           )}
         </div>
+
+        {charCount > MAX_CHARS * 0.9 && (
+          <div className="dock-note">
+            <span style={nearLimit ? { color: "var(--danger)" } : undefined}>
+              {charCount.toLocaleString()} / {MAX_CHARS.toLocaleString()}
+            </span>
+          </div>
+        )}
       </div>
     </div>
   );

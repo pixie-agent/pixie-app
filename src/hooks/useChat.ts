@@ -21,6 +21,53 @@ import type {
 } from "../types";
 import { AGENT_ENGINES } from "../types";
 import { getConfig, getHistory, setHistory, updateConfig } from "../lib/storage";
+import {
+  ensureGatewayModel,
+  fetchGatewayStatus,
+  gatewayStatus,
+  hasCustomModelConfig,
+  listenGatewayEvents,
+  subscribeGateway,
+} from "../lib/gateway";
+import { describeModelFailure, modelNotConfigured, type ModelFailure } from "../lib/modelErrors";
+import i18n from "../i18n";
+
+/** How long startup waits for the first key claim before reading the engine
+ *  statuses. A quick claim is over well within this, so a fresh install lands
+ *  in a ready app; a slow one finishes in the background and the status is
+ *  re-read when it does (see `subscribeGateway` in `useChat`). */
+const STARTUP_MODEL_WAIT_MS = 2_500;
+
+/** At most this much between two key claims triggered by the network coming back. */
+const ONLINE_RETRY_MIN_MS = 10_000;
+
+/** The engine statuses with the builtin engine already probed. That probe is a
+ *  local check — is a model key configured? — so it costs nothing to run here,
+ *  and it lets a fresh install that has just claimed its key skip the setup
+ *  screen. */
+async function fetchEngineStatuses(): Promise<EngineStatus[]> {
+  const statuses = await invoke<EngineStatus[]>("check_engines_available");
+  return Promise.all(
+    statuses.map((status) =>
+      status.id === "builtin" && status.available && status.auth_state !== "ready"
+        ? invoke<EngineStatus>("probe_engine", { engine: status.id }).catch(() => status)
+        : status,
+    ),
+  );
+}
+
+/** A fresh reading of the statuses, keeping what was probed before: the cheap
+ *  re-check knows nothing about login state, so the earlier result is kept as
+ *  long as availability is the same, and dropped when it changed. */
+function mergeEngineStatuses(prev: EngineStatus[], fresh: EngineStatus[]): EngineStatus[] {
+  return fresh.map((status) => {
+    const old = prev.find((p) => p.id === status.id);
+    if (old && old.available === status.available) {
+      return { ...status, auth_state: old.auth_state, probe_error: old.probe_error };
+    }
+    return status;
+  });
+}
 
 function basename(p: string): string {
   const norm = p.replace(/\\/g, "/");
@@ -48,9 +95,11 @@ function generateTitle(content: string): string {
   // Strip KB context block if present (injected by KB toggle in InputBar).
   // The context is wrapped in <details>...</details> tags.
   const stripped = content.replace(/^<details\b[\s\S]*?<\/details>\n*/, "").trim();
-  const cleaned = stripped.replace(/\n/g, " ");
-  if (cleaned.length <= 30) return cleaned;
-  return cleaned.slice(0, 27) + "...";
+  // The title is the first line, at most 20 characters.
+  const firstLine = (stripped.split("\n")[0] ?? "").trim();
+  if (!firstLine) return i18n.t("history.untitled");
+  if (firstLine.length <= 20) return firstLine;
+  return firstLine.slice(0, 20) + "…";
 }
 
 function findWorkspaceForConversation(
@@ -330,8 +379,6 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
   const [allConversations, setAllConversations] = useState<Record<string, Conversation[]>>({});
   const [activeId, setActiveId] = useState<string | null>(null);
-  /** null = show all workspaces in the sidebar */
-  const [workspaceFilter, setWorkspaceFilter] = useState<string | null>(null);
   const [generatingIds, setGeneratingIds] = useState<Set<string>>(new Set());
   const [engineStatuses, setEngineStatuses] = useState<EngineStatus[] | null>(null);
   /** Engine ids that have passed a readiness probe before (persisted). Lets a
@@ -342,7 +389,9 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   const [defaultEngine, setDefaultEngine] = useState<AgentEngineId>(
     () => getConfig().defaultEngine,
   );
-  const [error, setError] = useState<string | null>(null);
+  /** What the error banner shows: the message, and what the user can do about
+   *  it (retry the key claim, open Settings) when there is something to do. */
+  const [error, setError] = useState<ModelFailure | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [defaultWorkspacePath, setDefaultWorkspacePath] = useState<string>("");
 
@@ -351,6 +400,13 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   const allConversationsRef = useRef(allConversations);
   /** Reverse index: conversationId → workspaceId for O(1) lookups. */
   const convIndexRef = useRef<Map<string, string>>(new Map());
+  /** Number of the latest engine status reading; an older result is not applied. */
+  const statusCheckSeqRef = useRef(0);
+  /** Settles once the backend has the custom model config and — unless the
+   *  user brings their own model — a gateway key was made sure of. */
+  const modelReadyRef = useRef<Promise<void>>(Promise.resolve());
+  /** When the network coming back last triggered a key claim. */
+  const onlineRetryAtRef = useRef(0);
   const streamBatchesRef = useRef(new Map<string, StreamBatch>());
   const streamFlushScheduledRef = useRef(false);
   // Timestamp of the last streamed UI flush, for rate-limiting (see below).
@@ -468,17 +524,58 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
 
   const isGenerating = activeId ? generatingIds.has(activeId) : false;
 
-  // Sync per-engine model config to Rust backend
+  /** Read the engine statuses. `initial` is the reading that ends the splash
+   *  screen. Only the latest reading is applied, so a slower older one cannot
+   *  overwrite a newer state; a failed re-read keeps what is shown. */
+  const readEngineStatuses = useCallback(async (initial: boolean) => {
+    const seq = ++statusCheckSeqRef.current;
+    let fresh: EngineStatus[];
+    try {
+      fresh = await fetchEngineStatuses();
+    } catch {
+      // Nothing has been shown yet: say so rather than stay on the splash.
+      if (seq === statusCheckSeqRef.current) {
+        setEngineStatuses((prev) =>
+          prev ?? [
+            { id: "builtin", display_name: "Builtin", available: false, error: "Failed to check engines" },
+          ],
+        );
+      }
+      return;
+    }
+    if (seq !== statusCheckSeqRef.current) return;
+    setEngineStatuses((prev) => (initial || !prev ? fresh : mergeEngineStatuses(prev, fresh)));
+  }, []);
+
+  // Sync per-engine model config to Rust backend. The backend decides where the
+  // model comes from from that config, so the zero-config step follows right
+  // after it: unless the user brings their own model, make sure this device
+  // holds a gateway key (one that is already held is reused without any network
+  // access). Its outcome is reported through `subscribeGateway` below, which is
+  // what re-reads the engine statuses. With a custom model nothing is claimed,
+  // so the backend's answer is read here (the AI service card and the model
+  // list must show the user's model as soon as it is filled in, not at the
+  // next visit to Settings) and the statuses are re-read right after.
   useEffect(() => {
-    for (const { id } of AGENT_ENGINES) {
+    const syncs = AGENT_ENGINES.map(({ id }) => {
       const cfg = engineModelConfigs[id];
       const config: Record<string, string> = {};
       for (const [k, v] of Object.entries(cfg)) {
         if (v) config[k] = v;
       }
-      invoke("set_engine_model_config", { engine: id, config }).catch(() => {});
-    }
-  }, [engineModelConfigs]);
+      return invoke("set_engine_model_config", { engine: id, config }).catch(() => {});
+    });
+    modelReadyRef.current = (async () => {
+      await Promise.all(syncs);
+      const builtin = engineModelConfigs.builtin as Record<string, string | undefined>;
+      if (hasCustomModelConfig(builtin)) {
+        await fetchGatewayStatus();
+        await readEngineStatuses(false);
+      } else {
+        await ensureGatewayModel();
+      }
+    })();
+  }, [engineModelConfigs, readEngineStatuses]);
 
   // Load data
   useEffect(() => {
@@ -600,14 +697,48 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     }
   }, [activeWorkspace?.path]);
 
+  // First load: read the engine statuses once a model is in place. A key claim
+  // that is still running after `STARTUP_MODEL_WAIT_MS` goes on in the
+  // background — the app comes up as "not ready" and flips when it finishes.
   useEffect(() => {
-    invoke<EngineStatus[]>("check_engines_available")
-      .then((statuses) => setEngineStatuses(statuses))
-      .catch(() =>
-        setEngineStatuses([
-          { id: "builtin", display_name: "Builtin", available: false, error: "Failed to check engines" },
-        ])
-      );
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const wait = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, STARTUP_MODEL_WAIT_MS);
+    });
+    void (async () => {
+      await Promise.race([modelReadyRef.current, wait]);
+      if (!cancelled) await readEngineStatuses(true);
+    })();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [readEngineStatuses]);
+
+  // A key claimed, swapped or renewed anywhere — Settings, a retry, a silent
+  // swap in the middle of a turn — can change whether a model is available.
+  useEffect(
+    () =>
+      subscribeGateway(() => {
+        void readEngineStatuses(false);
+      }),
+    [readEngineStatuses],
+  );
+
+  // First launch while offline, or the key expired while the network was down:
+  // the moment the network is back, ask again (outside the cool-down).
+  useEffect(() => {
+    const onOnline = () => {
+      const status = gatewayStatus();
+      if (status && status.activeSource !== "none") return;
+      const now = Date.now();
+      if (now - onlineRetryAtRef.current < ONLINE_RETRY_MIN_MS) return;
+      onlineRetryAtRef.current = now;
+      void ensureGatewayModel({ force: true });
+    };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
   }, []);
 
   // Mirror session/settings state owned by this hook into config.json (merged
@@ -700,7 +831,9 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       const u3 = await listen<ResponseError>("agent-error", (event) => {
         const err = event.payload;
         flushStreamBatches(err.conversation_id);
-        setError(err.error);
+        // Worded here rather than by the backend, so it is in the user's
+        // language and says what they can do about it.
+        setError(describeModelFailure(err));
         setAllConversations((prev) =>
           patchConversation(prev, err.conversation_id, (conv) => {
             const msgs = [...conv.messages];
@@ -753,6 +886,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       });
       pendingUnlistens.push(u7);
 
+      // Key changes the backend made on its own (a silent swap during a turn).
+      const u8 = await listenGatewayEvents();
+      pendingUnlistens.push(u8);
+
       unlistenRefs.current = pendingUnlistens;
     }
 
@@ -770,52 +907,15 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   }, [queueStreamUpdate, flushStreamBatches]);
 
   const resolveTargetWorkspace = useCallback((): string | null => {
-    return workspaceFilter ?? activeWorkspaceId ?? sortedWorkspaces[0]?.id ?? null;
-  }, [workspaceFilter, activeWorkspaceId, sortedWorkspaces]);
-
-  const addWorkspace = useCallback(async () => {
-    try {
-      const path = await invoke<string | null>("select_workspace");
-      if (!path) return;
-      const name = path.split("/").pop() ?? path;
-      setWorkspaces((prev) =>
-        prev.some((w) => w.path === path) ? prev : [...prev, { id: path, path, name }]
-      );
-      setAllConversations((prev) => ({ ...prev, [path]: prev[path] ?? [] }));
-      setActiveWorkspaceId(path);
-    } catch { /* ignore */ }
-  }, []);
-
-  const removeWorkspace = useCallback((id: string) => {
-    setWorkspaces((prev) => prev.filter((w) => w.id !== id));
-    if (workspaceFilter === id) setWorkspaceFilter(null);
-    // Don't switch away from the removed workspace's conversations — they remain
-    // usable as long as the directory still exists on disk.
-  }, [workspaceFilter]);
-
-  // Change the configured default working directory. Config-only: it persists
-  // the choice and updates what `get_default_workspace_path` returns, but does
-  // NOT move existing workspaces or conversations — the new default takes
-  // effect when Pixie starts fresh with no workspaces added.
-  const changeDefaultWorkspace = useCallback(async (newPath: string | null) => {
-    try {
-      await invoke("set_default_workspace_path", { path: newPath });
-    } catch (e) {
-      setError(typeof e === "string" ? e : String(e));
-      return;
-    }
-    try {
-      const resolved = await invoke<string>("get_default_workspace_path");
-      setDefaultWorkspacePath(resolved);
-    } catch { /* ignore */ }
-  }, []);
+    return activeWorkspaceId ?? sortedWorkspaces[0]?.id ?? null;
+  }, [activeWorkspaceId, sortedWorkspaces]);
 
   const createConversation = useCallback((workspaceId?: string, engine?: AgentEngineId, model?: string) => {
     const wsId = workspaceId ?? resolveTargetWorkspace();
     if (!wsId) return "";
     const id = generateId();
     const conv: Conversation = {
-      id, title: "New Agent", messages: [],
+      id, title: i18n.t("chat.newConversation"), messages: [],
       createdAt: Date.now(), updatedAt: Date.now(),
       engine: engine ?? defaultEngine,
       model,
@@ -894,6 +994,38 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     }
   }, [activeId]);
 
+  /** Undo a delete: put the conversation back where it was. Pass
+   *  `makeActive` to also select it (what the toast's Undo button does). */
+  const restoreConversation = useCallback(
+    (entry: ConversationEntry, makeActive = false) => {
+      const { conversation, workspaceId } = entry;
+      convIndexRef.current.set(conversation.id, workspaceId);
+      setAllConversations((prev) => {
+        const list = prev[workspaceId] ?? [];
+        if (list.some((c) => c.id === conversation.id)) return prev;
+        return { ...prev, [workspaceId]: [conversation, ...list] };
+      });
+      if (makeActive) {
+        setActiveWorkspaceId(workspaceId);
+        setActiveId(conversation.id);
+      }
+    },
+    [],
+  );
+
+  /** Delete one message from a conversation (chat message long-press menu). */
+  const deleteMessage = useCallback((convId: string, messageId: string) => {
+    setAllConversations((prev) =>
+      patchConversation(prev, convId, (conv) => ({
+        ...conv,
+        messages: conv.messages.filter((m) => m.id !== messageId),
+        updatedAt: Date.now(),
+      }), convIndexRef),
+    );
+  }, []);
+
+  /** Retry from a user message: drop that message and everything after it,
+   *  then send its content again as a fresh turn. */
   const sendMessage = useCallback(
     async (content: string, convIdOverride?: string, images?: string[]) => {
       if (!content.trim() && !(images && images.length > 0)) return;
@@ -959,6 +1091,38 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       const engine = currentConv?.engine ?? defaultEngine;
       const convModel = currentConv?.model || undefined;
 
+      /** A send that did not work out: the banner says why and what to do about
+       *  it, and the pending reply is marked as failed. */
+      const failTurn = (failure: ModelFailure) => {
+        setError(failure);
+        setGeneratingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(convId!);
+          return next;
+        });
+        setAllConversations((prev) =>
+          patchConversation(prev, convId!, (conv) => {
+            const msgs = [...conv.messages];
+            const last = msgs[msgs.length - 1];
+            if (last && last.role === "assistant") {
+              msgs[msgs.length - 1] = { ...last, status: "error" };
+            }
+            return { ...conv, messages: msgs };
+          }, convIndexRef),
+        );
+      };
+
+      // Zero-config model: the key is normally claimed at startup. This covers
+      // a first launch that was offline — a failed claim is not repeated within
+      // its cool-down, so it stays cheap.
+      if (engine === "builtin") {
+        const gateway = await ensureGatewayModel();
+        if (gateway?.activeSource === "none") {
+          failTurn(modelNotConfigured());
+          return;
+        }
+      }
+
       // Ensure backend cwd matches the conversation's workspace before the agent runs.
       await invoke("set_active_workspace", { path: wsId }).catch(() => {});
 
@@ -995,25 +1159,35 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
           return next;
         });
       } catch (e) {
-        setError(String(e));
-        setGeneratingIds((prev) => {
-          const next = new Set(prev);
-          next.delete(convId!);
-          return next;
-        });
-        setAllConversations((prev) =>
-          patchConversation(prev, convId!, (conv) => {
-            const msgs = [...conv.messages];
-            const last = msgs[msgs.length - 1];
-            if (last && last.role === "assistant") {
-              msgs[msgs.length - 1] = { ...last, status: "error" };
-            }
-            return { ...conv, messages: msgs };
-          }, convIndexRef),
-        );
+        failTurn(describeModelFailure({ error: typeof e === "string" ? e : String(e) }));
       }
     },
     [activeId, resolveTargetWorkspace, defaultEngine],
+  );
+
+  const retryUserMessage = useCallback(
+    async (convId: string, userMessageId: string) => {
+      const wsId = findWorkspaceForConversation(allConversationsRef.current, convId, convIndexRef);
+      const conv = wsId ? allConversationsRef.current[wsId]?.find((c) => c.id === convId) : undefined;
+      if (!wsId || !conv) return;
+      const idx = conv.messages.findIndex((m) => m.id === userMessageId);
+      if (idx < 0 || conv.messages[idx].role !== "user") return;
+      const content = conv.messages[idx].content
+        // Strip the KB context wrapper so it is re-resolved fresh on resend.
+        .replace(/^<details\b[\s\S]*?<\/details>\n*/, "")
+        .trim();
+      if (!content) return;
+      const kept = conv.messages.slice(0, idx);
+      setAllConversations((prev) =>
+        patchConversation(prev, convId, (c) => ({
+          ...c,
+          messages: kept,
+          updatedAt: Date.now(),
+        }), convIndexRef),
+      );
+      await sendMessage(content, convId);
+    },
+    [sendMessage],
   );
 
   const stopGeneration = useCallback(async (convId?: string) => {
@@ -1087,7 +1261,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         engine: "builtin",
         messages: [
           { id: generateId(), role: "user", content: opts.prompt, timestamp: now, status: "done" },
-          { id: generateId(), role: "assistant", content: "Running…", timestamp: now, status: "streaming" },
+          { id: generateId(), role: "assistant", content: i18n.t("process.running"), timestamp: now, status: "streaming" },
         ],
       };
       setAllConversations((prev) => {
@@ -1106,22 +1280,22 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   const refreshEngineStatuses = useCallback(async () => {
     try {
       const fresh = await invoke<EngineStatus[]>("check_engines_available");
-      setEngineStatuses((prev) => {
-        if (!prev) return fresh;
-        // Preserve the probed auth_state across a cheap binary re-check, so
-        // clicking "Refresh" doesn't wipe the login status back to "unknown".
-        // Only reset to unknown when availability actually changed.
-        return fresh.map((s) => {
-          const old = prev.find((p) => p.id === s.id);
-          if (old && old.available === s.available) {
-            return { ...s, auth_state: old.auth_state, probe_error: old.probe_error };
-          }
-          return s;
-        });
-      });
+      // Preserve the probed auth_state across a cheap binary re-check, so
+      // clicking "Refresh" doesn't wipe the login status back to "unknown".
+      // Only reset to unknown when availability actually changed.
+      setEngineStatuses((prev) => (prev ? mergeEngineStatuses(prev, fresh) : fresh));
     } catch {
       setEngineStatuses(null);
     }
+  }, []);
+
+  /** The user clicked "retry" on the "no model yet" banner: claim the key now,
+   *  outside the cool-down. A key that arrives clears the banner; otherwise the
+   *  banner says why, with the gateway's own wording. */
+  const claimGatewayKey = useCallback(async () => {
+    const status = await ensureGatewayModel({ force: true });
+    if (!status) return;
+    setError(status.activeSource === "none" ? modelNotConfigured() : null);
   }, []);
 
   /** Run a readiness ping probe for one engine and merge the result into the
@@ -1200,20 +1374,21 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     defaultEngine,
     setDefaultEngine,
     defaultWorkspacePath,
-    changeDefaultWorkspace,
     workspaces: sortedWorkspaces,
     activeWorkspace,
     activeWorkspaceId,
-    workspaceFilter,
-    setWorkspaceFilter,
+    /** The error banner: its message and what the user can do about it. */
     error,
-    addWorkspace,
-    removeWorkspace,
+    /** Claims the gateway key outside the cool-down (banner / setup "retry"). */
+    claimGatewayKey,
     createConversation,
     switchConversation,
     renameConversation,
     setConversationModel,
     deleteConversation,
+    restoreConversation,
+    deleteMessage,
+    retryUserMessage,
     sendMessage,
     stopGeneration,
     refreshEngineStatuses,

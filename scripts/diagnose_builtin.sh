@@ -97,14 +97,21 @@ else
 fi
 echo ""
 
-# 4. 检查 API Key 配置
-echo "4️⃣  API Key 配置"
+# 4. 检查模型钥匙（网关钥匙 / 自定义模型的 API Key）
+echo "4️⃣  模型钥匙"
 echo "-------------------------------------------"
+if grep -q "\[gateway\]" "$LOG_FILE"; then
+    echo "最近 10 条模型网关日志（钥匙只以掩码出现）："
+    grep "\[gateway\]" "$LOG_FILE" | tail -10
+else
+    echo "ℹ️  没有找到模型网关日志（可能已经有钥匙，或者还没领过）"
+fi
+echo ""
 if grep -q "API key" "$LOG_FILE"; then
     echo "最近 10 条 API Key 相关日志："
     grep "API key" "$LOG_FILE" | tail -10
 else
-    echo "⚠️  没有找到 API Key 配置日志"
+    echo "✅ 没有 API Key 相关的问题日志"
 fi
 echo ""
 
@@ -136,22 +143,30 @@ echo ""
 echo "7️⃣  环境变量"
 echo "-------------------------------------------"
 if [[ -n "$ANTHROPIC_API_KEY" ]]; then
-    echo "✅ ANTHROPIC_API_KEY 已设置（已隐藏）"
+    echo "ℹ️  ANTHROPIC_API_KEY 已设置（已隐藏）：使用自己的模型"
     echo "   长度: ${#ANTHROPIC_API_KEY} 字符"
 else
-    echo "⚠️  ANTHROPIC_API_KEY 未设置"
+    echo "ℹ️  ANTHROPIC_API_KEY 未设置（默认不需要：模型钥匙由模型网关自动领取）"
 fi
 echo ""
 
 # 8. 网络连接测试
 echo "8️⃣  网络连接测试"
 echo "-------------------------------------------"
-echo "测试连接到 Anthropic API..."
+# 默认走模型网关；设置了自己的模型时才直连 Anthropic API（或自定义的接口地址）
+if [[ -n "$ANTHROPIC_API_KEY" ]]; then
+    MODEL_ENDPOINT="${ANTHROPIC_BASE_URL:-https://api.anthropic.com}"
+else
+    MODEL_ENDPOINT="https://gateway.1forgen.site"
+fi
+echo "测试连接到模型接口（不带钥匙）: $MODEL_ENDPOINT"
 if command -v curl &> /dev/null; then
-    if curl -s -o /dev/null -w "%{http_code}" --connect-timeout 5 https://api.anthropic.com 2>/dev/null | grep -q "200\|401\|404"; then
-        echo "✅ 可以连接到 Anthropic API"
+    # 只要对方回了 HTTP 状态码（哪怕是不带钥匙时的 401 / 403）就说明连得上；000 是没连上
+    HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 5 "$MODEL_ENDPOINT" 2>/dev/null || true)
+    if [[ -n "$HTTP_CODE" && "$HTTP_CODE" != "000" ]]; then
+        echo "✅ 可以连接到模型接口（HTTP $HTTP_CODE）"
     else
-        echo "❌ 无法连接到 Anthropic API"
+        echo "❌ 无法连接到模型接口"
         echo "   可能的原因："
         echo "   1. 网络连接问题"
         echo "   2. 防火墙阻止"
@@ -186,10 +201,13 @@ echo ""
 # 根据诊断结果给出建议
 ISSUES_FOUND=0
 
-if ! grep -qi "API key" "$LOG_FILE" && [[ -z "$ANTHROPIC_API_KEY" ]]; then
-    echo "❌ 问题：API Key 未配置"
+if grep -q "no API key" "$LOG_FILE"; then
+    echo "❌ 问题：没有可用的模型钥匙（既没有自定义模型，也没有领到网关钥匙）"
     echo "   解决方案："
-    echo "   export ANTHROPIC_API_KEY=\"sk-ant-xxx\""
+    echo "   1. 第一次打开应用需要联网，会自动向模型网关领钥匙；看日志里 [gateway] 开头的行"
+    echo "   2. 稍后在应用里点「领取钥匙 / 重试」"
+    echo "   3. 想用自己的模型：在「设置 → AI 服务 → 自定义模型」里填写"
+    echo "      或 export ANTHROPIC_API_KEY=\"sk-ant-xxx\""
     echo ""
     ISSUES_FOUND=1
 fi

@@ -34,11 +34,12 @@ pub fn engine_display_name(id: &str) -> &'static str {
 /// How far an engine has been verified.
 ///
 /// The builtin engine has no binary or credential store, so readiness is a
-/// single cheap check: is an API key configured? `check_available` marks it
-/// `Ready` when a key is present and leaves it `Unknown` otherwise. The remaining
-/// variants (`NotAuthenticated`, `Error`, `NoResponse`) and the old billable
-/// "ping" probe existed for the removed subprocess engines and are unused by the
-/// builtin path today.
+/// single cheap check: is an API key configured — the user's own, or the key
+/// claimed automatically from the model gateway (see `builtin::model_source`)?
+/// `check_available` marks it `Ready` when one is present and leaves it
+/// `Unknown` otherwise. The remaining variants (`NotAuthenticated`, `Error`,
+/// `NoResponse`) and the old billable "ping" probe existed for the removed
+/// subprocess engines and are unused by the builtin path today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthState {
@@ -144,6 +145,14 @@ pub enum NormalizedEvent {
     },
     Error {
         message: String,
+    },
+    /// A model request failed (non-2xx reply, unreachable endpoint, timeout, …).
+    /// Emitted once per turn, after any automatic key swap + retry, and always
+    /// together with `had_error = true`. `renew_error` is set when a rejected
+    /// gateway key could not be swapped for a fresh one.
+    ApiError {
+        failure: builtin::ApiFailure,
+        renew_error: Option<String>,
     },
 }
 

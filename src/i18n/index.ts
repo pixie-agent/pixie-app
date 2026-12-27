@@ -20,12 +20,11 @@ const resources = {
 };
 
 i18n
-  .use(LanguageDetector) // Detect user language
+  .use(LanguageDetector) // Detect user language (saved choice first, then system)
   .use(initReactI18next) // Pass i18n instance to react-i18next
   .init({
     resources,
-    fallbackLng: 'en', // Default language
-    lng: 'zh', // Default to Chinese for this project
+    fallbackLng: 'zh', // Chinese is the source language
     debug: false,
 
     interpolation: {
@@ -35,6 +34,14 @@ i18n
     detection: {
       order: ['localStorage', 'navigator'],
       caches: ['localStorage'],
+      // Only honor a previously saved choice in localStorage; without it,
+      // fall through to navigator (system language) detection.
+      lookupLocalStorage: 'i18nextLng',
+      convertDetectedLanguage: (lng: string) => {
+        // Map regional variants like "zh-CN"/"zh-TW"/"en-US" onto our codes.
+        const base = lng.split('-')[0].toLowerCase();
+        return ['zh', 'en', 'ja'].includes(base) ? base : lng;
+      },
     },
   });
 

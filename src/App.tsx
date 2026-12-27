@@ -1,38 +1,42 @@
-import { useState, useEffect, useCallback, useRef, lazy, Suspense } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { useState, useEffect, useCallback, useRef, lazy, Suspense, useSyncExternalStore } from "react";
 import { open } from "@tauri-apps/plugin-shell";
-import { useIsMobile } from "./hooks/useIsMobile";
-import Sidebar from "./components/Sidebar";
+import { useTranslation } from "react-i18next";
 import InputBar from "./components/InputBar";
-import { useChat } from "./hooks/useChat";
-import EngineBadge from "./components/EngineBadge";
+import HistorySheet from "./components/HistorySheet";
+import PreviewSheet from "./components/PreviewSheet";
+import { useChat, type ConversationEntry } from "./hooks/useChat";
+import {
+  gatewayClaiming,
+  gatewayStatus,
+  subscribeGateway,
+  fetchGatewayQuota,
+  quotaPercentUsed,
+  type GatewayStatus,
+} from "./lib/gateway";
+import i18n from "./i18n";
 
 // Lazy-load heavy panels that aren't needed on initial render or during
-// workspace/conversation switches.  React renders the fallback (loading
-// indicator) immediately, giving the user a responsive feel while the chunk
-// loads or the component re-mounts after a workspace switch.
+// conversation switches.
 const ChatView = lazy(() => import("./components/ChatView"));
 const Settings = lazy(() => import("./components/Settings"));
 const ScheduledTasksPanel = lazy(() => import("./components/ScheduledTasksPanel"));
 const RemoteOffice = lazy(() => import("./components/RemoteOffice"));
-const FileExplorer = lazy(() => import("./components/RightPanel"));
 const SearchPalette = lazy(() => import("./components/SearchPalette"));
 import { useScheduledTasks } from "./hooks/useScheduledTasks";
 import type {
-  AgentEngineId,
-  AuthState,
   EngineModelConfigs,
-  KbSearchResult,
   PreviewRequest,
   PreviewTarget,
   TaskRunRecord,
-  EngineStatus,
 } from "./types";
-import { AGENT_ENGINES } from "./types";
-import { bootstrap, getConfig, getHistory, updateConfig } from "./lib/storage";
+import { bootstrap, getConfig, updateConfig } from "./lib/storage";
+import { LANGUAGE_NAMES, SUPPORTED_LANGUAGES } from "./i18n";
 
 // Brand mark — same art as the app/README icon.
 const iconUrl = new URL("./assets/icon.svg", import.meta.url).href;
+const WELCOME_FLAG = "pixie.welcomed";
+
+type ThemeSetting = "system" | "dark" | "light";
 
 /** Lightweight loading indicator shown while lazy-loaded panels mount. */
 function LoadingPanel() {
@@ -45,226 +49,111 @@ function LoadingPanel() {
 
 function SplashScreen() {
   return (
-    <div className="flex flex-col items-center justify-center h-screen bg-[var(--bg-primary)]">
-      <img
-        src={iconUrl}
-        alt="Pixie"
-        className="w-16 h-16 rounded-2xl mb-6"
-      />
-      <div className="flex items-center gap-3">
-        <h1 className="text-xl font-semibold text-[var(--text-primary)]">Pixie</h1>
-        <span className="px-2 py-1 text-xs font-semibold bg-yellow-500/20 text-yellow-500 border border-yellow-500/30 rounded">
-          BETA
-        </span>
+    <div className="welcome">
+      <div className="welcome-logo brand-gradient">
+        <img src={iconUrl} alt="Pixie" style={{ width: 48, height: 48 }} />
       </div>
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-3">
         <div className="w-4 h-4 border-2 border-[var(--accent)] border-t-transparent rounded-full animate-spin" />
-        <span className="text-sm text-[var(--text-secondary)]">Initializing...</span>
       </div>
     </div>
   );
 }
 
-/// Builtin engine setup information shown on the setup screen.
-const ENGINE_SETUP_INFO: Record<
-  AgentEngineId,
-  { loginHint?: string; docs: string }
-> = {
-  builtin: {
-    loginHint: "在设置页面配置 ANTHROPIC_API_KEY 即可使用",
-    docs: "https://docs.anthropic.com/en/api",
-  },
-};
+/** First-launch welcome page: one button, everything else is pre-configured. */
+function Welcome({ onStart, starting }: { onStart: () => void; starting: boolean }) {
+  const { t } = useTranslation();
+  const [current, setCurrent] = useState(() => i18n.language || "zh");
+  const isSystem = !localStorage.getItem("i18nextLng");
 
-function EngineCard({
-  engineId,
-  label,
-  status,
-  onProbe,
-}: {
-  engineId: AgentEngineId;
-  label: string;
-  status: EngineStatus | undefined;
-  onProbe: (id: AgentEngineId) => void;
-}) {
-  const isBuiltin = engineId === "builtin";
-  const info = ENGINE_SETUP_INFO[engineId];
-  const installed = isBuiltin || !!status?.available;
-  const authState: AuthState = status?.auth_state ?? "unknown";
-  const ready = installed && authState === "ready";
-  const notReady = installed && !ready;
-  const probing = installed && authState === "unknown" && (!isBuiltin || !!status?.available);
+  const pick = (code: string | null) => {
+    if (code === null) {
+      localStorage.removeItem("i18nextLng");
+      void i18n.changeLanguage(); // re-detect from the system
+    } else {
+      void i18n.changeLanguage(code);
+    }
+    setCurrent(i18n.language);
+  };
 
   return (
-    <div className="border border-[var(--border-color)] rounded-xl p-4 bg-[var(--bg-primary)]">
-      <div className="flex items-center justify-between mb-3">
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="text-sm font-semibold text-[var(--text-primary)] truncate">{label}</span>
-          {!isBuiltin && installed && status?.version && (
-            <span className="text-[10px] text-[var(--text-secondary)] shrink-0">v{status.version}</span>
-          )}
-        </div>
-        {installed ? (
-          <span
-            className={`text-xs font-medium px-2 py-0.5 rounded-full shrink-0 ${
-              ready
-                ? "text-emerald-400 bg-emerald-500/10"
-                : "text-amber-400 bg-amber-500/10"
-            }`}
-          >
-            {isBuiltin ? "内置" : ready ? "就绪" : probing ? "检测中…" : "未就绪"}
+    <div className="welcome">
+      <div className="welcome-logo brand-gradient">
+        <img src={iconUrl} alt="Pixie" style={{ width: 52, height: 52 }} />
+      </div>
+      <div className="welcome-tagline">{t("welcome.tagline")}</div>
+      <div className="welcome-sub">{t("welcome.sub")}</div>
+      <button
+        className="btn btn-primary welcome-start"
+        onClick={onStart}
+        disabled={starting}
+      >
+        {starting ? (
+          <span className="flex items-center gap-2">
+            <span
+              className="inline-block w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin"
+            />
+            {t("welcome.preparing")}
           </span>
         ) : (
-          <span className="text-xs font-medium px-2 py-0.5 rounded-full text-[var(--text-secondary)] bg-[var(--bg-tertiary)] shrink-0">
-            未安装
-          </span>
+          t("welcome.start")
         )}
+      </button>
+      <div className="welcome-langs">
+        <button
+          className={isSystem ? "active" : ""}
+          onClick={() => pick(null)}
+        >
+          {t("language.followSystem")}
+        </button>
+        {SUPPORTED_LANGUAGES.map((l, i) => (
+          <span key={l.code} className="flex items-center gap-2">
+            {i > 0 && <span className="dot">·</span>}
+            <button
+              className={current === l.code && !isSystem ? "active" : ""}
+              onClick={() => pick(l.code)}
+            >
+              {LANGUAGE_NAMES[l.code]}
+            </button>
+          </span>
+        ))}
       </div>
-
-      {isBuiltin && notReady && !probing && (
-        <div className="space-y-2">
-          <p className="text-xs text-amber-400">
-            请在设置页面 → 引擎配置 → Builtin 中配置 ANTHROPIC_API_KEY。
-          </p>
-          <p className="text-[11px] text-[var(--text-secondary)]">
-            内置引擎直接调用 Anthropic Messages API，无需安装 CLI，只需配置 API Key。
-          </p>
-          <button
-            onClick={() => onProbe(engineId)}
-            className="px-3 py-1.5 rounded-lg bg-[var(--bg-tertiary)] text-[var(--text-primary)] text-xs font-medium transition-colors hover:opacity-80"
-          >
-            重新检测
-          </button>
-        </div>
-      )}
-
-      {probing && (
-        <div className="flex items-center gap-2 text-xs text-[var(--text-secondary)]">
-          <div className="w-3.5 h-3.5 border-2 border-[var(--accent)] border-t-transparent rounded-full animate-spin" />
-          正在发送 ping 检测就绪状态…
-        </div>
-      )}
-
-      {ready && <p className="text-xs text-emerald-400">已就绪，可以使用。</p>}
-
-      {isBuiltin && notReady && !probing && info.loginHint && (
-        <p className="text-[11px] text-[var(--text-secondary)]">{info.loginHint}</p>
-      )}
-
-      {installed && ready && (
-        <div className="flex justify-end mt-1">
-          <button
-            onClick={() => onProbe(engineId)}
-            className="text-xs px-3 py-1.5 rounded-lg bg-[var(--bg-tertiary)] text-[var(--text-primary)] font-medium transition-colors hover:opacity-80"
-          >
-            重新检测
-          </button>
-        </div>
-      )}
     </div>
   );
 }
 
-function EngineSetup({
-  statuses,
-  onProbe,
-  onClose,
-}: {
-  statuses: EngineStatus[];
-  onProbe: (id: AgentEngineId) => void;
-  onClose: () => void;
-}) {
-  const anyReady = statuses.some((s) => s.available && s.auth_state === "ready");
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
-      <div className="w-full max-w-2xl max-h-[90vh] flex flex-col bg-[var(--bg-secondary)] rounded-2xl border border-[var(--border-color)] shadow-2xl">
-        <div className="shrink-0 flex items-center justify-between px-5 py-4 border-b border-[var(--border-color)]">
-          <div className="flex items-center gap-2">
-            <img src={iconUrl} alt="Pixie" className="w-7 h-7 rounded-lg" />
-            <h2 className="text-base font-semibold text-[var(--text-primary)]">配置 Agent 引擎</h2>
-          </div>
-          <button
-            onClick={onClose}
-            className="p-1.5 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] transition-colors"
-            aria-label="关闭"
-          >
-            <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
-              <path d="M4 4L14 14M14 4L4 14" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-            </svg>
-          </button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-5 space-y-3">
-          <p className="text-sm text-[var(--text-secondary)] mb-2">
-            Pixie 不自带模型，安装并登录一个引擎即可。检测就绪 = 能成功 ping 通该模型。
-          </p>
-          {AGENT_ENGINES.map((e) => (
-            <EngineCard
-              key={e.id}
-              engineId={e.id}
-              label={e.label}
-              status={statuses.find((s) => s.id === e.id)}
-              onProbe={onProbe}
-            />
-          ))}
-          <p className="text-[11px] text-[var(--text-secondary)] pt-1">
-            提示：检测会向引擎发送一条 ping 消息，可能产生极少量调用费用。
-          </p>
-        </div>
-
-        <div className="shrink-0 flex items-center justify-between px-5 py-3 border-t border-[var(--border-color)]">
-          <span className={`text-xs ${anyReady ? "text-emerald-400" : "text-[var(--text-secondary)]"}`}>
-            {anyReady ? "已有引擎就绪" : "还没有就绪的引擎"}
-          </span>
-          <button
-            onClick={onClose}
-            className="px-4 py-2 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white text-sm font-medium transition-colors"
-          >
-            进入应用
-          </button>
-        </div>
-      </div>
-    </div>
-  );
+/** A toast with an optional action (used for delete → 撤销). */
+interface ToastState {
+  message: string;
+  actionLabel?: string;
+  onAction?: () => void;
 }
 
 function AppShell() {
-  const isMobile = useIsMobile();
-  // On mobile the sidebar is a full-screen overlay — start closed so the chat
-  // view is visible immediately. Desktop uses an inline sidebar, start open.
-  const [sidebarOpen, setSidebarOpen] = useState(!isMobile);
-  const [fileExplorerOpen, setFileExplorerOpen] = useState(false);
-  const [headerEditing, setHeaderEditing] = useState(false);
-  const [headerEditValue, setHeaderEditValue] = useState("");
-  const headerEditRef = useRef<HTMLInputElement>(null);
-  // Externally-requested preview target (a path/URL clicked in a chat message).
-  const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
-  // Which full-page view the main column shows. The sidebar buttons switch
-  // this; New Agent / selecting a conversation returns to "chat".
+  const { t } = useTranslation();
   const [mainView, setMainView] = useState<"chat" | "tasks" | "settings" | "remote">("chat");
-  const [theme, setTheme] = useState<"dark" | "light">(() => getConfig().theme);
+  const [theme, setTheme] = useState<ThemeSetting>(() => {
+    const saved = getConfig().theme;
+    return saved === "dark" || saved === "light" ? saved : "system";
+  });
   const [systemPrompt, setSystemPrompt] = useState(() => getConfig().systemPrompt);
   const [engineModelConfigs, setEngineModelConfigs] = useState<EngineModelConfigs>(
     () => getConfig().engineModelConfigs,
   );
 
-  const [defaultVaultPath, setDefaultVaultPath] = useState<string | null>(null);
-  const [backfillStatus, setBackfillStatus] = useState<string | null>(null);
-  // Composer drafts are kept per conversation (keyed by conversation id, derived
-  // below once activeId is known) so each session binds its own input and
-  // switching between them never clears what you've typed.
+  // Composer drafts are kept per conversation (keyed by conversation id).
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const composerRef = useRef<HTMLTextAreaElement>(null);
-  /** Engine-setup modal visibility. Auto-opens on first launch when no engine is
-   *  ready; otherwise opened manually from Settings. Does NOT auto-close when an
-   *  engine becomes ready — the user closes it (so they can see the state flip). */
-  const [setupOpen, setSetupOpen] = useState(false);
+  const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [kbEnabled, setKbEnabled] = useState(false);
-  /** Has the first-launch "auto-open if nothing ready" check run yet. Tracked
-   *  with state (not a ref) so it can drive a render-time setState — the React
-   *  "adjust state during render" pattern — without tripping effect/ref rules. */
-  const [initialChecked, setInitialChecked] = useState(false);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    desc: string;
+    onConfirm: () => void;
+  } | null>(null);
 
   const {
     unifiedConversations,
@@ -272,78 +161,166 @@ function AppShell() {
     activeId,
     isGenerating,
     generatingIds,
-    engineStatuses,
-    anyEngineReady,
-    readyEngineIds,
-    probeEngineStatus,
     defaultEngine,
-    setDefaultEngine,
     defaultWorkspacePath,
-    changeDefaultWorkspace,
-    workspaces,
     activeWorkspace,
-    activeWorkspaceId,
-    workspaceFilter,
-    setWorkspaceFilter,
     error,
-    removeWorkspace,
+    claimGatewayKey,
     createConversation,
     switchConversation,
     renameConversation,
     setConversationModel,
     deleteConversation,
+    restoreConversation,
+    deleteMessage,
+    retryUserMessage,
     sendMessage,
     stopGeneration,
-    refreshEngineStatuses,
     clearError,
     addScheduledRun,
     addRunningTask,
   } = useChat(engineModelConfigs);
 
-  // On first launch: if no engine is ready (none installed, or none logged in),
-  // pop the engine-setup modal automatically. Evaluated exactly once via the
-  // React "adjust state during render" pattern — after this the modal is only
-  // opened manually from Settings, and it does NOT auto-close when an engine
-  // later becomes ready.
-  if (!initialChecked && engineStatuses !== null) {
-    setInitialChecked(true);
-    if (!anyEngineReady) setSetupOpen(true);
-  }
+  // Fresh install: no conversations ever + no saved flag → the welcome page.
+  const [showWelcome, setShowWelcome] = useState(
+    () => !localStorage.getItem(WELCOME_FLAG),
+  );
+  const [starting, setStarting] = useState(false);
 
-  // Probe any installed engine whose readiness is still unknown — on first load
-  // and whenever the setup modal opens (so a dropped/stale probe is retried
-  // instead of leaving the card stuck on "检测中"). The in-flight guard prevents
-  // concurrent duplicate pings; resolved engines (auth_state != unknown) are
-  // skipped, so there is no re-probe loop.
-  const probingSetupRef = useRef<Set<string>>(new Set());
+  // Externally-driven gateway state for the preparing strip / banners.
+  const claiming = useSyncExternalStore(subscribeGateway, gatewayClaiming);
+  const gateway = useSyncExternalStore(subscribeGateway, gatewayStatus, gatewayStatus);
+  const [quotaWarn, setQuotaWarn] = useState(false);
+
+  const showToast = useCallback((next: ToastState) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast(next);
+    toastTimerRef.current = setTimeout(() => setToast(null), 5000);
+  }, []);
+
+  // Quota warning: fetch once per key state change; warn at ≥95% used.
   useEffect(() => {
-    if (!engineStatuses) return;
-    for (const s of engineStatuses) {
-      if (!s.available) continue;
-      if ((s.auth_state ?? "unknown") !== "unknown") continue;
-      if (probingSetupRef.current.has(s.id)) continue;
-      probingSetupRef.current.add(s.id);
-      void probeEngineStatus(s.id).finally(() => probingSetupRef.current.delete(s.id));
-    }
-  }, [engineStatuses, setupOpen, probeEngineStatus]);
+    let cancelled = false;
+    (async () => {
+      if (!gateway?.hasKey || gateway.activeSource !== "gateway") {
+        setQuotaWarn(false);
+        return;
+      }
+      const reply = await fetchGatewayQuota();
+      if (cancelled || !reply?.ok || !reply.quota) return;
+      const pct = quotaPercentUsed(reply.quota);
+      setQuotaWarn(pct !== null && pct >= 95);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [gateway?.hasKey, gateway?.activeSource, gateway?.keyMask]);
 
-  // Per-conversation composer draft. Keyed by the active conversation id so each
-  // session keeps its own input; a workspace-level scratch key covers the brief
-  // window before any conversation exists (e.g. a brand-new workspace).
-  const draftKey = activeId ?? `ws:${activeWorkspaceId ?? ""}`;
+  // Theme: resolve "system" through prefers-color-scheme.
+  const resolvedTheme: "dark" | "light" = (() => {
+    if (theme !== "system") return theme;
+    if (typeof window.matchMedia !== "function") return "dark";
+    return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  })();
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", resolvedTheme);
+    updateConfig({ theme });
+  }, [resolvedTheme, theme]);
+
+  useEffect(() => {
+    if (theme !== "system" || typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia("(prefers-color-scheme: light)");
+    const onChange = () => {
+      document.documentElement.setAttribute(
+        "data-theme",
+        mql.matches ? "light" : "dark",
+      );
+    };
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, [theme]);
+
+  useEffect(() => {
+    updateConfig({ systemPrompt });
+  }, [systemPrompt]);
+
+  useEffect(() => {
+    updateConfig({ engineModelConfigs });
+  }, [engineModelConfigs]);
+
+  const handleSystemPromptChange = useCallback((prompt: string) => setSystemPrompt(prompt), []);
+  const handleEngineModelConfigChange = useCallback(
+    (engine: keyof EngineModelConfigs, patch: Record<string, string | undefined>) => {
+      setEngineModelConfigs((prev) => ({
+        ...prev,
+        [engine]: { ...prev[engine], ...patch },
+      }));
+    },
+    [],
+  );
+
+  /** The user gave up on their own model: back to the automatically claimed
+   *  gateway key. */
+  const handleResetCustomModel = useCallback(() => {
+    setEngineModelConfigs((prev) => ({
+      ...prev,
+      builtin: {
+        ...prev.builtin,
+        ANTHROPIC_API_KEY: undefined,
+        ANTHROPIC_BASE_URL: undefined,
+        ANTHROPIC_MODEL: undefined,
+      },
+    }));
+  }, []);
+
+  const openSettings = useCallback(() => {
+    setMainView("settings");
+    setHistoryOpen(false);
+  }, []);
+
+  const handleModelChange = useCallback((model: string | undefined) => {
+    if (activeConversation) setConversationModel(activeConversation.id, model);
+  }, [activeConversation, setConversationModel]);
+
+  // Open a URL from a chat message in the system browser; open a file in the
+  // preview sheet.
+  const handleOpenPreview = useCallback((req: PreviewRequest) => {
+    if (req.kind === "url") {
+      void open(req.url);
+      return;
+    }
+    const nonce = Date.now();
+    setPreviewTarget({ kind: "file", path: req.path, nonce });
+  }, []);
+
+  const handleDeleteConversation = useCallback(
+    (id: string) => {
+      const entry: ConversationEntry | undefined = unifiedConversations.find(
+        (e) => e.conversation.id === id,
+      );
+      deleteConversation(id);
+      if (entry) {
+        showToast({
+          message: t("history.deleted"),
+          actionLabel: t("common.undo"),
+          onAction: () => {
+            restoreConversation(entry, false);
+            setToast(null);
+          },
+        });
+      }
+    },
+    [unifiedConversations, deleteConversation, restoreConversation, showToast, t],
+  );
+
+  // Per-conversation composer draft.
+  const draftKey = activeId ?? "new";
   const draft = drafts[draftKey] ?? "";
   const handleDraftChange = useCallback(
     (value: string) => setDrafts((prev) => ({ ...prev, [draftKey]: value })),
     [draftKey]
   );
-
-  const commitHeaderEdit = useCallback(() => {
-    const trimmed = headerEditValue.trim();
-    if (trimmed && activeConversation && trimmed !== activeConversation.title) {
-      renameConversation(activeConversation.id, trimmed);
-    }
-    setHeaderEditing(false);
-  }, [headerEditValue, activeConversation, renameConversation]);
 
   const {
     tasks: scheduledTasks,
@@ -355,10 +332,7 @@ function AppShell() {
     runNow: runTaskNow,
   } = useScheduledTasks();
 
-  // Surface completed scheduled runs as conversations in their workspace, so the
-  // result is viewable like any chat. On first load we seed the seen-set with all
-  // existing run ids so historical runs are NOT backfilled into the sidebar — only
-  // runs that complete after the app started watching get injected.
+  // Surface completed scheduled runs as conversations in their workspace.
   const seenRunIds = useRef<Set<string>>(new Set());
   const runsPrimed = useRef(false);
   useEffect(() => {
@@ -375,418 +349,202 @@ function AppShell() {
     });
   }, [taskRuns, addScheduledRun]);
 
-  useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-    updateConfig({ theme });
-  }, [theme]);
-
-  useEffect(() => {
-    updateConfig({ systemPrompt });
-  }, [systemPrompt]);
-
-  useEffect(() => {
-    updateConfig({ engineModelConfigs });
-  }, [engineModelConfigs]);
-
-  // Fetch the default vault path (data_dir/kb) from the backend once.
-  useEffect(() => {
-    invoke<string | null>("get_default_vault_path")
-      .then(setDefaultVaultPath)
-      .catch(() => setDefaultVaultPath(null));
-  }, []);
-
-  const handleThemeChange = useCallback((t: "dark" | "light") => setTheme(t), []);
-  const handleSystemPromptChange = useCallback((prompt: string) => setSystemPrompt(prompt), []);
-  const handleEngineModelConfigChange = useCallback(
-    (engine: keyof EngineModelConfigs, patch: Record<string, string | undefined>) => {
-      setEngineModelConfigs((prev) => ({
-        ...prev,
-        [engine]: { ...prev[engine], ...patch },
-      }));
-    },
-    [],
-  );
-
-  const handleModelChange = useCallback((model: string | undefined) => {
-    if (activeConversation) setConversationModel(activeConversation.id, model);
-  }, [activeConversation, setConversationModel]);
-
-  const handlePickDefaultWorkspace = useCallback(async () => {
-    try {
-      const path = await invoke<string | null>("pick_folder");
-      if (path) await changeDefaultWorkspace(path);
-    } catch { /* ignore */ }
-  }, [changeDefaultWorkspace]);
-  const handleResetDefaultWorkspace = useCallback(() => {
-    changeDefaultWorkspace(null);
-  }, [changeDefaultWorkspace]);
-
-  const handlePickVault = useCallback(async () => {
-    try {
-      const path = await invoke<string | null>("pick_folder");
-      if (path) {
-        updateConfig({ vaultPath: path });
-        // Immediately initialize .obsidian/ metadata so the folder is a
-        // valid Obsidian vault right away — no need to wait for the first
-        // conversation or "Open in Obsidian" click.
-        invoke("initialize_kb_vault", { vaultPath: path }).catch(() => {});
-      }
-    } catch { /* ignore */ }
-  }, []);
-  const handleResetVault = useCallback(() => {
-    updateConfig({ vaultPath: null });
-  }, []);
-
-  const handleBackfill = useCallback(async () => {
-    setBackfillStatus("Scanning…");
-    try {
-      const vaultPath = getConfig().vaultPath ?? null;
-      const missing = await invoke<
-        { conversation_id: string; workspace_id: string; title: string }[]
-      >("backfill_list", { vaultPath });
-      if (missing.length === 0) {
-        setBackfillStatus("All conversations already in knowledge base.");
-        return;
-      }
-      setBackfillStatus(`Found ${missing.length} conversations to backfill…`);
-      const history = getHistory();
-      let done = 0;
-      for (const entry of missing) {
-        const histEntry = history.find(
-          (h) => h.conversation.id === entry.conversation_id,
-        );
-        if (!histEntry) continue;
-        const conv = histEntry.conversation;
-        // Build full conversation markdown with images, tools, thinking.
-        const parts: string[] = [];
-        for (const msg of conv.messages) {
-          if (msg.role === "system") continue;
-          const heading = msg.role === "user" ? "## User" : "## Assistant";
-          const subParts: string[] = [];
-          const text = msg.content.trim();
-          if (text) subParts.push(text);
-          if (msg.images?.length) {
-            subParts.push(msg.images.map((img: string) => `![[${img.split("/").pop() ?? img}]]`).join("\n"));
-          }
-          if (msg.tools?.length) {
-            subParts.push(msg.tools.map((t: { name: string; rawInput?: string; input?: unknown; result?: string }) => {
-              let line = `> **🔧 ${t.name}**`;
-              if (t.rawInput) line += `\n> Input: \`${t.rawInput.slice(0, 200)}\``;
-              else if (t.input) line += `\n> Input: \`${JSON.stringify(t.input).slice(0, 200)}\``;
-              if (t.result) line += `\n> Result: ${t.result.slice(0, 300)}`;
-              return line;
-            }).join("\n\n"));
-          }
-          if (msg.thinking?.trim()) {
-            subParts.push(`<details>\n<summary>Thinking</summary>\n\n${msg.thinking.trim()}\n\n</details>`);
-          }
-          if (subParts.length === 0) continue;
-          parts.push(`${heading}\n\n${subParts.join("\n\n")}`);
-        }
-        const transcript = parts.join("\n\n");
-        if (!transcript.trim()) continue;
-        try {
-          await invoke("summarize_conversation", {
-            conversationId: entry.conversation_id,
-            workspacePath: entry.workspace_id,
-            title: entry.title || null,
-            vaultPath,
-            engine: conv.engine ?? null,
-            transcript,
-            forceOverwrite: true,
-          });
-          done++;
-          setBackfillStatus(`Backfilling… ${done}/${missing.length}`);
-        } catch {
-          // Skip failed entries.
-        }
-      }
-      setBackfillStatus(`Done! ${done}/${missing.length} conversations added to knowledge base.`);
-    } catch (e) {
-      setBackfillStatus(`Backfill failed: ${e}`);
+  /** Welcome → main: give the background key claim a moment to settle. */
+  const handleStart = useCallback(async () => {
+    setStarting(true);
+    const deadline = Date.now() + 2500;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 150));
+      const s: GatewayStatus | null = gatewayStatus();
+      if (s && (s.hasKey || s.activeSource === "custom")) break;
+      if (!gatewayClaiming()) break; // settled (nothing more is coming)
     }
+    localStorage.setItem(WELCOME_FLAG, "1");
+    setStarting(false);
+    setShowWelcome(false);
   }, []);
 
-  function stripHtmlTags(input: string): string {
-    return input.replace(/<\/?[^>]+>/g, " ");
-  }
-
-  function sanitizeKbText(input: string, maxChars: number): string {
-    let s = input ?? "";
-    // Remove nested KB context blocks (e.g. when a note contains copied Pixie prompts).
-    s = s.replace(/<details\b[\s\S]*?<\/details>/gi, " ");
-    // Remove any remaining HTML tags so they can't break our lightweight parser.
-    s = stripHtmlTags(s);
-    // Drop Obsidian embed syntax (images/PDFs/etc.) which is noisy in previews.
-    s = s.replace(/!\[\[[^\]]+?\]\]/g, " ");
-    // Collapse whitespace so the HTML wrapper stays single-line and regex-friendly.
-    s = s.replace(/\s+/g, " ").trim();
-    if (s.length > maxChars) s = s.slice(0, maxChars) + " …";
-    return s;
-  }
-
-  // Open a URL from a chat message in the system browser via Tauri shell plugin.
-  const handleOpenPreview = useCallback((t: PreviewRequest) => {
-    if (t.kind === "url") {
-      void open(t.url);
-      return;
-    }
-    const nonce = Date.now();
-    setPreviewTarget({ kind: "file", path: t.path, nonce });
-    setFileExplorerOpen(true);
-  }, []);
-
-  /** Format KB search results as a collapsible context block. */
-  function formatKbContext(results: KbSearchResult[]): string {
-    const entries = results
-      .slice(0, 3)
-      .map(
-        (r, i) => {
-          const title = sanitizeKbText(r.title ?? "Untitled", 120);
-          const date = sanitizeKbText(r.created?.split("T")[0] ?? "unknown date", 40);
-          const snippet = sanitizeKbText(r.snippet ?? "", 800);
-          return `<div class="kb-entry"><strong>${i + 1}. ${title}</strong> (${date})<br>${snippet}</div>`;
-        },
-      )
-      .join("\n");
-    return `\
-<details class="user-msg-details">
-<summary>Knowledge Base Context (${results.length} notes)</summary>
-
-${entries}
-
-</details>
-`;
-  }
-
-  // Show splash while loading
-  if (engineStatuses === null) {
-    return <SplashScreen />;
+  // Splash until the engine statuses first arrive.
+  if (showWelcome) {
+    return (
+      <div className="h-screen overflow-hidden safe-area-container">
+        <Welcome onStart={() => void handleStart()} starting={starting} />
+      </div>
+    );
   }
 
   return (
-    <div className="flex h-screen overflow-hidden bg-[var(--bg-primary)] text-[var(--text-primary)] safe-area-container">
-      {setupOpen && (
-        <EngineSetup
-          statuses={engineStatuses}
-          onProbe={probeEngineStatus}
-          onClose={() => setSetupOpen(false)}
-        />
+    <div className="flex flex-col h-screen overflow-hidden bg-[var(--bg)] text-[var(--text)] safe-area-container">
+      {/* Top bar — the four fixed items */}
+      <header className="topbar shrink-0">
+        <button
+          className="tbtn"
+          onClick={() => setHistoryOpen(true)}
+          aria-label={t("nav.history")}
+          title={t("nav.history")}
+        >
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+            <circle cx="10" cy="10" r="7.5" stroke="currentColor" strokeWidth="1.6" />
+            <path d="M10 6v4.2l2.8 1.8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+          </svg>
+        </button>
+        <div style={{ flex: 1 }} />
+        <button
+          className="tbtn"
+          onClick={() => setSearchOpen(true)}
+          aria-label={t("nav.search")}
+          title={t("nav.search")}
+        >
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+            <circle cx="8.5" cy="8.5" r="5.5" stroke="currentColor" strokeWidth="1.6" />
+            <path d="M13 13L17 17" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+          </svg>
+        </button>
+        <button
+          className="tbtn"
+          onClick={() => setMainView("remote")}
+          aria-label={t("nav.remote")}
+          title={t("nav.remote")}
+        >
+          {/* 显示器 + 双向箭头，沿用原侧栏远程办公入口的图标 */}
+          <svg width="20" height="20" viewBox="0 0 14 14" fill="none">
+            <rect x="1" y="2" width="12" height="8" rx="1.2" stroke="currentColor" strokeWidth="1.2" />
+            <path d="M5.5 12.5h3M7 10v2.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+            <path d="M3.2 6.2 4.6 4.6l1.4 1.6M10.8 5.8 9.4 7.4 8 5.8" stroke="currentColor" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+        <button
+          className="tbtn"
+          onClick={() => setMainView((v) => (v === "settings" ? "chat" : "settings"))}
+          aria-label={t("nav.settings")}
+          title={t("nav.settings")}
+        >
+          {mainView === "settings" ? (
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+              <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+            </svg>
+          ) : (
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
+              <circle cx="10" cy="10" r="2.6" stroke="currentColor" strokeWidth="1.6" />
+              <path
+                d="M10 2.8v2m0 10.4v2M2.8 10h2m10.4 0h2M4.7 4.7l1.4 1.4m7.8 7.8l1.4 1.4m0-10.6l-1.4 1.4M6.1 13.9l-1.4 1.4"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+              />
+            </svg>
+          )}
+        </button>
+      </header>
+
+      {/* Preparing strip: a key claim is still running in the background */}
+      {claiming && !error && (
+        <div className="preparing-strip shrink-0" role="status">
+          <span className="spin" />
+          {t("welcome.preparing")}
+        </div>
       )}
-      <Sidebar
-        entries={unifiedConversations}
-        workspaces={workspaces}
-        defaultWorkspacePath={defaultWorkspacePath}
-        workspaceFilter={workspaceFilter}
-        activeId={activeId}
-        generatingIds={generatingIds}
-        onSelect={(id, workspaceId) => {
-          setMainView("chat");
-          switchConversation(id, workspaceId);
-          if (isMobile) setSidebarOpen(false);
-        }}
-        onNew={(opts) => {
-          setMainView("chat");
-          createConversation(opts?.workspaceId, opts?.engine ?? defaultEngine, opts?.model);
-          if (isMobile) setSidebarOpen(false);
-        }}
-        defaultEngine={defaultEngine}
-        onDefaultEngineChange={setDefaultEngine}
-        engineModelConfigs={engineModelConfigs}
-        readyEngineIds={readyEngineIds}
-        onDelete={deleteConversation}
-        onRename={renameConversation}
-        onRemoveWorkspace={removeWorkspace}
-        onSetWorkspaceFilter={setWorkspaceFilter}
-        onOpenSettings={() => { setMainView("settings"); if (isMobile) setSidebarOpen(false); }}
-        onOpenTasks={() => { setMainView("tasks"); if (isMobile) setSidebarOpen(false); }}
-        onOpenRemote={() => { setMainView("remote"); if (isMobile) setSidebarOpen(false); }}
-        isOpen={sidebarOpen}
-        onClose={() => setSidebarOpen(false)}
-      />
 
-      <div className="flex-1 flex flex-col min-w-0">
-        {mainView === "chat" && (
-          <>
-            {/* Header */}
-            <header
-              className={`relative shrink-0 flex items-center px-4 py-3 border-b border-[var(--border-color)] bg-[var(--bg-primary)]`}
-            >
-              <div className="flex items-center gap-3 flex-1 min-w-0">
-                {!sidebarOpen && (
-                  <button
-                    onClick={() => {
-                      setMainView("chat");
-                      createConversation(undefined, defaultEngine);
-                    }}
-                    disabled={!activeWorkspace}
-                    className="p-1.5 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
-                    title="New session (Ctrl+N)"
-                  >
-                    <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
-                      <path d="M10 4v12M4 10h12" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-                    </svg>
-                  </button>
-                )}
-                <button
-                  onClick={() => setSidebarOpen((prev) => !prev)}
-                  className="p-1.5 rounded-lg hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] transition-colors"
-                  title={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
-                >
-                  <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
-                    <path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-                  </svg>
-                </button>
-                <div className="min-w-0 flex-1">
-                  {headerEditing ? (
-                    <input
-                      ref={headerEditRef}
-                      type="text"
-                      value={headerEditValue}
-                      onChange={(e) => setHeaderEditValue(e.target.value)}
-                      onBlur={commitHeaderEdit}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") commitHeaderEdit();
-                        if (e.key === "Escape") setHeaderEditing(false);
-                      }}
-                      className="text-sm font-semibold text-[var(--text-primary)] bg-[var(--bg-primary)] border border-[var(--accent)] rounded px-1 py-0 outline-none w-full"
-                    />
-                  ) : (
-                    <div className="flex items-center gap-2">
-                      <h1 className="text-sm font-semibold text-[var(--text-primary)] truncate">
-                        {activeConversation?.title ?? "Pixie"}
-                      </h1>
-                      <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-yellow-500/20 text-yellow-500 border border-yellow-500/30 rounded shrink-0">
-                        BETA
-                      </span>
-                      {activeConversation && (
-                        <button
-                          onClick={() => {
-                            setHeaderEditValue(activeConversation.title);
-                            setHeaderEditing(true);
-                            setTimeout(() => headerEditRef.current?.select(), 0);
-                          }}
-                          className="p-0.5 rounded hover:bg-[var(--bg-tertiary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors shrink-0"
-                          title="Edit title"
-                        >
-                          <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-                            <path d="M10.5 1.5l2 2-9 9H1.5v-2l9-9zM13.5 4.5l-2-2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
-                          </svg>
-                        </button>
-                      )}
-                    </div>
-                  )}
-                  {(activeWorkspace || activeConversation) && (
-                    <p className="text-[10px] text-[var(--text-secondary)] truncate" title={activeWorkspace?.path ?? undefined}>
-                      {activeWorkspace && defaultWorkspacePath && activeWorkspace.path !== defaultWorkspacePath && (
-                        <>
-                          📁 {activeWorkspace.name}
-                          {activeConversation && <span className="mx-1">·</span>}
-                        </>
-                      )}
-                      {activeConversation && (
-                        <EngineBadge engine={activeConversation.engine} />
-                      )}
-                    </p>
-                  )}
+      {mainView === "chat" && (
+        <>
+          {error && (
+            <div className="px-3 pt-2 shrink-0">
+              <div className="banner banner-danger" role="alert">
+                <div className="banner-body">
+                  <div className="banner-main">{error.text}</div>
+                  <div className="banner-actions">
+                    {error.action === "claim-key" && (
+                      <button
+                        className="banner-btn"
+                        onClick={() => void claimGatewayKey()}
+                      >
+                        {t("errors.retry")}
+                      </button>
+                    )}
+                    {error.action === "settings" && (
+                      <button className="banner-btn" onClick={openSettings}>
+                        {t("modelError.openSettings")}
+                      </button>
+                    )}
+                  </div>
                 </div>
+                <button
+                  className="banner-close"
+                  onClick={clearError}
+                  aria-label={t("modelError.dismiss")}
+                >
+                  ✕
+                </button>
               </div>
-              <button
-                onClick={() => setSearchOpen(true)}
-                className="shrink-0 ml-2 p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)] transition-colors"
-                title="Search knowledge base (Ctrl+K)"
-              >
-                <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
-                  <circle cx="8.5" cy="8.5" r="5.5" stroke="currentColor" strokeWidth="1.5" />
-                  <path d="M13 13L17 17" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-                </svg>
-              </button>
-              <button
-                onClick={() => setFileExplorerOpen((prev) => !prev)}
-                disabled={!activeWorkspace}
-                className={`shrink-0 ml-2 p-1.5 rounded-lg bg-[var(--bg-primary)] transition-colors ${
-                  fileExplorerOpen
-                    ? "text-[var(--accent)] hover:bg-[var(--bg-tertiary)]"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-tertiary)]"
-                } disabled:opacity-30 disabled:cursor-not-allowed`}
-                title={activeWorkspace ? "Toggle preview panel" : "Add a workspace first"}
-              >
-                {/* Right side-panel toggle */}
-                <svg width="20" height="20" viewBox="0 0 20 20" fill="none">
-                  <rect x="3" y="4" width="14" height="12" rx="2" stroke="currentColor" strokeWidth="1.5" />
-                  <line x1="13" y1="4" x2="13" y2="16" stroke="currentColor" strokeWidth="1.5" />
-                </svg>
-              </button>
-            </header>
-
-            {error && (
-              <div className="shrink-0 px-4 py-2 bg-red-900/30 border-b border-red-800/50 text-red-300 text-xs flex items-center justify-between">
-                <span>{error}</span>
-                <button onClick={clearError} className="text-red-400 hover:text-red-200 transition-colors">Dismiss</button>
+            </div>
+          )}
+          {quotaWarn && !error && (
+            <div className="px-3 pt-2 shrink-0">
+              <div className="banner banner-warning" role="status">
+                <div className="banner-body">
+                  <div className="banner-main">{t("errors.quotaWarning")}</div>
+                  <div className="banner-sub">{t("errors.quotaWarningSub")}</div>
+                </div>
+                <button
+                  className="banner-close"
+                  onClick={() => setQuotaWarn(false)}
+                  aria-label={t("common.close")}
+                >
+                  ✕
+                </button>
               </div>
-            )}
+            </div>
+          )}
 
-            <Suspense fallback={<LoadingPanel />}>
-              <ChatView conversation={activeConversation} isGenerating={isGenerating} onOpenPreview={handleOpenPreview} />
-            </Suspense>
-
-            <InputBar
-              onSend={(msg, images) => {
-                if (kbEnabled) {
-                  void (async () => {
-                    try {
-                      const vaultPath = getConfig().vaultPath ?? null;
-                      const results = await invoke<KbSearchResult[]>("search_kb", {
-                        query: msg.trim(),
-                        vaultPath,
-                      });
-                      if (results.length > 0) {
-                        const ctx = formatKbContext(results);
-                        sendMessage(`${ctx}\n${msg}`, undefined, images);
-                        return;
-                      }
-                    } catch (e) {
-                      console.error("[kb-context] search failed:", e);
-                    }
-                    // Fallback: send without KB context.
-                    sendMessage(msg, undefined, images);
-                  })();
-                } else {
-                  sendMessage(msg, undefined, images);
-                }
-              }}
-              onStop={() => stopGeneration()}
-              isGenerating={isGenerating}
-              disabled={!activeWorkspace}
-              disabledHint="Add a workspace to send"
-              value={draft}
-              onChange={handleDraftChange}
-              textareaRef={composerRef}
-              workspacePath={activeWorkspace?.path ?? null}
-              engine={activeConversation?.engine}
-              model={activeConversation?.model}
-              onModelChange={handleModelChange}
-              engineModelConfigs={engineModelConfigs}
-              kbEnabled={kbEnabled}
-              onToggleKb={() => setKbEnabled((v) => !v)}
-            />
-          </>
-        )}
-
-        {mainView === "tasks" && (
           <Suspense fallback={<LoadingPanel />}>
+            <ChatView
+              conversation={activeConversation}
+              isGenerating={isGenerating}
+              basePath={activeWorkspace?.path ?? null}
+              onOpenPreview={handleOpenPreview}
+              onRetryMessage={(convId, msgId) => void retryUserMessage(convId, msgId)}
+              onDeleteMessage={(convId, msgId) => deleteMessage(convId, msgId)}
+              onSuggestion={(text) => handleDraftChange(text)}
+            />
+          </Suspense>
+
+          <InputBar
+            onSend={(msg, images) => sendMessage(msg, undefined, images)}
+            onStop={() => stopGeneration()}
+            isGenerating={isGenerating}
+            value={draft}
+            onChange={handleDraftChange}
+            textareaRef={composerRef}
+            engine={activeConversation?.engine}
+            model={activeConversation?.model}
+            onModelChange={handleModelChange}
+            engineModelConfigs={engineModelConfigs}
+          />
+        </>
+      )}
+
+      {mainView === "tasks" && (
+        <Suspense fallback={<LoadingPanel />}>
           <ScheduledTasksPanel
-            workspaces={workspaces}
+            defaultWorkspacePath={defaultWorkspacePath}
             tasks={scheduledTasks}
             runs={taskRuns}
             onCreate={createTask}
             onUpdate={updateTask}
-            onDelete={deleteTask}
+            onDelete={(taskId) =>
+              setConfirmState({
+                title: t("tasks.deleteTitle"),
+                desc: t("tasks.deleteDesc", {
+                  name: scheduledTasks.find((x) => x.id === taskId)?.name ?? "",
+                }),
+                onConfirm: () => deleteTask(taskId),
+              })
+            }
             onToggle={toggleTask}
             onRunNow={async (taskId) => {
               try {
                 const convId = await runTaskNow(taskId);
-                const task = scheduledTasks.find((t) => t.id === taskId);
+                const task = scheduledTasks.find((x) => x.id === taskId);
                 if (task && convId) {
                   addRunningTask({
                     id: convId,
@@ -802,80 +560,112 @@ ${entries}
             }}
             onClose={() => setMainView("chat")}
           />
-          </Suspense>
-        )}
+        </Suspense>
+      )}
 
-        {mainView === "remote" && (
-          <Suspense fallback={<LoadingPanel />}>
-            <RemoteOffice onClose={() => setMainView("chat")} />
-          </Suspense>
-        )}
+      {mainView === "remote" && (
+        <Suspense fallback={<LoadingPanel />}>
+          <RemoteOffice onClose={() => setMainView("chat")} />
+        </Suspense>
+      )}
 
-        {mainView === "settings" && (
-          <Suspense fallback={<LoadingPanel />}>
+      {mainView === "settings" && (
+        <Suspense fallback={<LoadingPanel />}>
           <Settings
-            engineStatuses={engineStatuses}
-            readyEngineIds={readyEngineIds}
-            onRefreshStatus={refreshEngineStatuses}
-            onOpenSetup={() => setSetupOpen(true)}
-            defaultEngine={defaultEngine}
-            onDefaultEngineChange={setDefaultEngine}
             theme={theme}
-            onThemeChange={handleThemeChange}
+            onThemeChange={setTheme}
             onClose={() => setMainView("chat")}
             systemPrompt={systemPrompt}
             onSystemPromptChange={handleSystemPromptChange}
             engineModelConfigs={engineModelConfigs}
             onEngineModelConfigChange={handleEngineModelConfigChange}
-            defaultWorkspacePath={defaultWorkspacePath}
-            onPickDefaultWorkspace={handlePickDefaultWorkspace}
-            onResetDefaultWorkspace={handleResetDefaultWorkspace}
-            vaultPath={getConfig().vaultPath}
-            onPickVault={handlePickVault}
-            onResetVault={handleResetVault}
-            defaultVaultPath={defaultVaultPath}
-            onBackfill={handleBackfill}
-            backfillStatus={backfillStatus}
+            onResetCustomModel={handleResetCustomModel}
+            onOpenTasks={() => setMainView("tasks")}
           />
-          </Suspense>
-        )}
-      </div>
+        </Suspense>
+      )}
 
-      {/* The right panel stays mounted while a workspace is active and is just
-          hidden via `display` when closed, so its state survives close/reopen.
-          It is NOT keyed by workspace, so its per-workspace state persists
-          across workspace switches. */}
-      {activeWorkspace?.path && (
-        <div
-          className="h-full fixed inset-0 z-40 lg:relative pt-[env(safe-area-inset-top)]"
-          style={{ display: fileExplorerOpen ? "block" : "none" }}
-        >
-          <Suspense fallback={<LoadingPanel />}>
-          <FileExplorer
-            workspacePath={activeWorkspace.path}
-            previewTarget={previewTarget}
-            onClose={() => setFileExplorerOpen(false)}
+      {/* Sheets (conditionally mounted so their local state resets on close) */}
+      {historyOpen && (
+        <HistorySheet
+          onClose={() => setHistoryOpen(false)}
+          conversations={unifiedConversations.map((e) => e.conversation)}
+          activeId={activeId}
+          generatingIds={generatingIds}
+          onSelect={(id) => {
+            setMainView("chat");
+            switchConversation(id);
+            setHistoryOpen(false);
+          }}
+          onNewChat={() => {
+            setMainView("chat");
+            createConversation(undefined, defaultEngine);
+          }}
+          onRename={renameConversation}
+          onDelete={handleDeleteConversation}
+        />
+      )}
+
+      {previewTarget && (
+        <PreviewSheet
+          key={JSON.stringify(previewTarget)}
+          target={previewTarget}
+          onClose={() => setPreviewTarget(null)}
+        />
+      )}
+
+      {/* Search palette popup */}
+      {searchOpen && (
+        <Suspense fallback={null}>
+          <SearchPalette
+            onClose={() => setSearchOpen(false)}
+            onOpenPreview={(path) => handleOpenPreview({ kind: "file", path })}
           />
-          </Suspense>
+        </Suspense>
+      )}
+
+      {/* Toast (undo delete) */}
+      {toast && (
+        <div className="toast" role="status">
+          <span>{toast.message}</span>
+          {toast.actionLabel && toast.onAction && (
+            <button
+              onClick={toast.onAction}
+            >
+              {toast.actionLabel}
+            </button>
+          )}
         </div>
       )}
 
-      {/* Search palette popup — fixed overlay, doesn't shift page content */}
-      <Suspense fallback={null}>
-        <SearchPalette
-          open={searchOpen}
-          onClose={() => setSearchOpen(false)}
-          onOpenPreview={(path) => handleOpenPreview({ kind: "file", path })}
-        />
-      </Suspense>
+      {/* In-app confirm dialog */}
+      {confirmState && (
+        <div className="confirm-mask" onClick={() => setConfirmState(null)}>
+          <div className="confirm-card" onClick={(e) => e.stopPropagation()}>
+            <div className="confirm-title">{confirmState.title}</div>
+            <div className="confirm-desc">{confirmState.desc}</div>
+            <div className="confirm-actions">
+              <button className="btn btn-ghost btn-sm" onClick={() => setConfirmState(null)}>
+                {t("common.cancel")}
+              </button>
+              <button
+                className="btn btn-danger btn-sm"
+                onClick={() => {
+                  confirmState.onConfirm();
+                  setConfirmState(null);
+                }}
+              >
+                {t("common.delete")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
-/** Outer shell: load/migrate persisted state from disk before mounting AppShell.
- *  The real tree (including useChat, which seeds React state from getConfig()/
- *  getHistory()) only mounts once bootstrap() has resolved, so those reads see
- *  populated data instead of defaults. Shows the splash while loading. */
+/** Outer shell: load/migrate persisted state from disk before mounting AppShell. */
 export default function App() {
   const [ready, setReady] = useState(false);
   useEffect(() => {
@@ -885,8 +675,6 @@ export default function App() {
         if (alive) setReady(true);
       })
       .catch((e) => {
-        // Don't hang on the splash forever — proceed with defaults so the app
-        // is usable even if disk I/O fails.
         console.error("[storage] bootstrap failed", e);
         if (alive) setReady(true);
       });

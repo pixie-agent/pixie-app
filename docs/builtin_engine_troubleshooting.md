@@ -15,7 +15,7 @@
 虽然 Rust 代码跨平台，但可能存在以下问题：
 
 #### 1. **网络请求相关**
-内置引擎通过 `reqwest` 库发送 HTTP 请求到 Anthropic API：
+内置引擎通过 `reqwest` 库发送 HTTP 请求到模型接口（默认是模型网关 `https://gateway.1forgen.site`，或者在设置里填的自定义 Anthropic Messages 兼容接口）：
 ```rust
 // src-tauri/Cargo.toml
 reqwest = { version = "0.12", features = ["stream", "json", "rustls-tls"], default-features = false }
@@ -117,12 +117,24 @@ Get-Content $env:APPDATA\pixie\pixie.log
 
 #### 内置引擎初始化
 ```log
-[builtin] new session: model=xxx, base_url=xxx, cwd=xxx
-[builtin] using API key from builtin config
-[builtin] using API key from claude config
-[builtin] using API key from ANTHROPIC_API_KEY env var
-[builtin] no API key found: checked builtin config, claude config, and ANTHROPIC_API_KEY env var
+[builtin] new session: model=xxx, base_url=xxx, source=User|Gateway|Missing, cwd=xxx
+[builtin] session now uses model=xxx, base_url=xxx, source=xxx
+[builtin] no API key: No model available: no custom API key and no model gateway key (builtin_model_not_configured)
 ```
+
+`source` 是模型配置的来源：`User` 是自己的模型（设置里的自定义模型或 `ANTHROPIC_*` 环境变量），`Gateway` 是模型网关的钥匙，`Missing` 是两样都没有。
+
+#### 模型网关钥匙
+第一次打开应用时自动向网关领一把本机专用的钥匙，存在应用数据目录的 `pixie_gateway.json` 里，之后直接复用：
+```log
+[gateway] provisioned key gw_xxxxxxxx...**** (https://gateway.1forgen.site, model=standard, name=xxx)
+[gateway] loaded saved key gw_xxxxxxxx...**** (https://gateway.1forgen.site, model=standard)
+[gateway] key request failed (unreachable|timeout|server_error|refused|bad_reply): <原因>
+[gateway] unreachable https://gateway.1forgen.site: <原因>
+[gateway] https://gateway.1forgen.site returned 429: <网关的原话>
+```
+
+日志里只会出现钥匙的掩码（前 10 个字符加 `...****`），不会出现钥匙本身。
 
 #### 运行时日志
 ```log
@@ -133,18 +145,25 @@ Get-Content $env:APPDATA\pixie\pixie.log
 
 ### 3. 常见错误模式
 
-#### ❌ API Key 未配置
+#### ❌ 没有可用的模型（没领到钥匙，也没有自定义模型）
 ```log
-[builtin] no API key found: checked builtin config, claude config, and ANTHROPIC_API_KEY env var
+[builtin] no API key: No model available: no custom API key and no model gateway key (builtin_model_not_configured)
 ```
 
-**解决方案：**
-```bash
-# 设置环境变量
-export ANTHROPIC_API_KEY="sk-ant-xxx"
+**排查步骤：**
+1. 第一次打开应用时会自动向模型网关领钥匙，需要能访问 `https://gateway.1forgen.site`。看日志里 `[gateway]` 开头的行。
+2. `unreachable` / `timeout`（`[gateway] unreachable ...`、`key request failed (timeout)`）：是网络问题。恢复联网后应用会自己再试，也可以在「配置 Agent 引擎」或「设置 → AI 服务」里点「领取钥匙 / 重试」。
+3. `refused` / `returned 4xx`（例如 `今天从这个地址发的钥匙够多了`）：是网关拒绝了这次请求，过一段时间再点「重试」。
+4. 想用自己的接口：在「设置 → AI 服务 → 自定义模型」里填 `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL`，或者设置同名环境变量。填了模型或地址却没有钥匙时，日志是 `[builtin] no API key: Custom model configuration has no API key (...)`。
 
-# 或在应用设置中配置
+#### ❌ 网关钥匙被拒（401，或者额度用完的 429）
+```log
+[builtin] gateway key rejected (status=Some(401)); swapped in gw_xxxxxxxx...**** and retrying once
+[builtin] gateway key rejected (status=Some(401)) but it could not be swapped: <原因>
+[builtin] model request failed: Anthropic API error (401): Invalid or disabled API key
 ```
+
+**说明：** 钥匙过期、被停用或额度用完时，应用会自动换一把新钥匙，并把这一句重发一次（只重发一次）。换不成时旧钥匙保留，界面上的提示会写明原因；到「设置 → AI 服务」里打开门户充值，或者点「换一把新钥匙」。
 
 #### ❌ 网络连接错误
 ```log
@@ -310,9 +329,10 @@ tail -f ~/Library/Application\ Support/com.pixie.desktop/pixie.log
    grep "\[builtin\]" ~/Library/Application\ Support/com.pixie.desktop/pixie.log | tail -20
    ```
 
-3. **第三步：检查 API Key 配置**
+3. **第三步：检查模型钥匙（网关钥匙 / 自定义模型）**
    ```bash
-   grep "API key" ~/Library/Application\ Support/com.pixie.desktop/pixie.log
+   grep "\[gateway\]" ~/Library/Application\ Support/com.pixie.desktop/pixie.log | tail -20
+   grep "API key" ~/Library/Application\ Support/com.pixie.desktop/pixie.log | tail -10
    ```
 
 4. **第四步：查看是否有网络或 TLS 错误**
@@ -351,7 +371,8 @@ tail -f ~/Library/Application\ Support/com.pixie.desktop/pixie.log
 
 ## 相关代码位置
 
-- **内置引擎实现：** `src-tauri/src/engine/builtin/mod.rs`
+- **内置引擎实现：** `src-tauri/src/engine/builtin/mod.rs`（`resolve_config`：自定义模型 > 网关钥匙 > 未配置）
+- **模型网关钥匙（领取、保存、更换、额度）：** `src-tauri/src/pixie_gateway.rs`
 - **平台相关代码：** `src-tauri/src/engine/shared.rs`
 - **日志配置：** `src-tauri/src/lib.rs` （搜索 `tauri_plugin_log`）
 - **依赖配置：** `src-tauri/Cargo.toml` （搜索 `pixie-pi` 和 `reqwest`）

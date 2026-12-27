@@ -22,8 +22,10 @@ import type {
 } from "../types";
 import { DEFAULT_ENGINE_MODEL_CONFIGS } from "../types";
 
+export type ThemeSetting = "system" | "dark" | "light";
+
 export interface AppConfig {
-  theme: "dark" | "light";
+  theme: ThemeSetting;
   systemPrompt: string;
   defaultEngine: AgentEngineId;
   engineModelConfigs: EngineModelConfigs;
@@ -42,7 +44,7 @@ export interface HistoryEntry {
 }
 
 const EMPTY_CONFIG: AppConfig = {
-  theme: "dark",
+  theme: "system",
   systemPrompt: "",
   defaultEngine: "builtin",
   engineModelConfigs: {
@@ -183,7 +185,10 @@ function coerceWorkspaces(raw: unknown): WorkspaceState[] {
 function wireToConfig(w: ConfigWire | null): AppConfig {
   if (!w) return { ...EMPTY_CONFIG };
   return {
-    theme: w.theme === "light" ? "light" : "dark",
+    theme:
+      w.theme === "light" || w.theme === "dark" || w.theme === "system"
+        ? w.theme
+        : "system",
     systemPrompt: typeof w.system_prompt === "string" ? w.system_prompt : "",
     defaultEngine: isValidEngine(w.default_engine) ? w.default_engine : "builtin",
     engineModelConfigs: coerceEngineModelConfigs(w.engine_model_configs),
@@ -291,8 +296,10 @@ function migrateFromLocalStorage(): { config: AppConfig; history: HistoryEntry[]
   }
 
   const storedEngine = localStorage.getItem("pixie-default-engine");
+  const storedTheme = localStorage.getItem("pixie-theme");
   const config: AppConfig = {
-    theme: localStorage.getItem("pixie-theme") === "light" ? "light" : "dark",
+    theme:
+      storedTheme === "light" || storedTheme === "dark" ? storedTheme : "system",
     systemPrompt: localStorage.getItem("pixie-system-prompt") ?? "",
     defaultEngine: isValidEngine(storedEngine) ? storedEngine : "builtin",
     engineModelConfigs,
