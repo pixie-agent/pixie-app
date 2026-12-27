@@ -14,12 +14,15 @@
  * 不要把主 WebView 导航到远程地址。改动涉及加载外部内容时先重新评估这条。
  *
  * 隐私：相机流只在本页 canvas 里解码，不拍照、不存图、不上传；组件卸载/关闭即 stop 所有轨道释放相机；
- * 页面退到后台（visibilitychange → hidden）同样立即停流并关闭扫码层，用户回来需要时再点一次。
+ * 页面 hidden（visibilitychange）同样立即停流停相机，但层不马上关：系统权限弹窗也会引起一瞬 hidden，
+ * hidden 连续持续超过约 3 秒（用户真的离开）才关层，短暂的 hidden（弹窗）就地恢复——
+ * 见下方 visibilitychange 处理和 src/lib/qrHiddenClose.ts（纯状态机，有单测）。
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import jsQR from "jsqr";
 import { useTranslation } from "react-i18next";
+import { qrHiddenInit, qrHiddenStep, QR_LAYER_HIDDEN_CLOSE_MS } from "../lib/qrHiddenClose";
 
 interface QrScannerProps {
   /** 识别到二维码内容（已在组件内停掉相机流） */
@@ -204,20 +207,58 @@ export default function QrScanner({ onResult, onClose }: QrScannerProps) {
       }
     };
 
-    // 页面退到后台立即停流并关闭扫码层（用户回来需要时再点一次）。
-    // 系统权限弹窗也可能让页面短暂 hidden——这里把 cancelled 置 true，
-    // 保证迟到的 getUserMedia 结果照样被上面的守卫立刻停掉，不会「相机开着没人管」。
+    // 页面 hidden：照旧取消进行中的取流并停相机（退后台不占相机这条不变），但层先不关——
+    // 系统权限弹窗出现的一瞬间也会 hidden，弹窗一闪就把层关掉的话，被拒后的「去设置」永远没机会显示。
+    // hidden 连续持续超过约 3 秒（用户真的离开/去了系统设置）才关层，与旧行为一致；
+    // 更短的 hidden 在 visible 时就地恢复：权限被拒 → phase="denied"（去设置），已授权 → 重新取流继续扫。
+    // 注意 Android WebView 退后台会暂停 JS 定时器，所以 visible 事件本身也按已 hidden 时长判定
+    //（在 qrHiddenStep 里实现），下面的定时器只是定时器照跑环境下的兜底。
+    let hiddenWatch = qrHiddenInit();
+    let closeTimer: number | null = null;
+    const clearCloseTimer = () => {
+      if (closeTimer !== null) {
+        window.clearTimeout(closeTimer);
+        closeTimer = null;
+      }
+    };
     const onVisibilityChange = () => {
-      if (!document.hidden) return;
-      cancelled = true;
-      stopCamera();
-      onCloseRef.current();
+      const wasHidden = hiddenWatch.hiddenSince !== null;
+      const now = Date.now();
+      const { state, action } = qrHiddenStep(hiddenWatch, { type: document.hidden ? "hidden" : "visible", at: now });
+      hiddenWatch = state;
+      if (document.hidden) {
+        // cancelled 置 true：迟到的 getUserMedia 结果照样被 start() 里的守卫立刻停掉，不会「相机开着没人管」。
+        cancelled = true;
+        stopCamera();
+        clearCloseTimer();
+        closeTimer = window.setTimeout(() => {
+          const step = qrHiddenStep(hiddenWatch, { type: "tick", at: Date.now() });
+          hiddenWatch = step.state;
+          if (step.action === "close") {
+            stopCamera();
+            onCloseRef.current();
+          }
+        }, QR_LAYER_HIDDEN_CLOSE_MS);
+      } else {
+        clearCloseTimer();
+        if (action === "close") {
+          // hidden 超过约 3 秒：用户真的离开了（或「去设置」把 App 退到了后台），关层，回来再点一次。
+          stopCamera();
+          onCloseRef.current();
+        } else if (wasHidden) {
+          // 不足 3 秒的 hidden（权限弹窗等）：就地恢复。cancelled 复位后 start() 重新走一遍
+          // getUserMedia——被拒走 catch 的 phase="denied"（去设置），给了就继续扫。
+          cancelled = false;
+          void start();
+        }
+      }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     void start();
     return () => {
       cancelled = true;
+      clearCloseTimer();
       document.removeEventListener("visibilitychange", onVisibilityChange);
       stopCamera();
     };
