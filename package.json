@@ -9,7 +9,7 @@
   "bugs": {
     "url": "https://github.com/pixie-agent/pixie-app/issues"
   },
-  "version": "0.1.2",
+  "version": "0.1.3",
   "type": "module",
   "packageManager": "pnpm@11.5.2",
   "scripts": {
