@@ -1,3 +1,3 @@
-
-# workspace-local cargo config (shared CARGO target dir); never contains machine paths
-.cargo/
+# workspace-local cargo target-dir override for the shared cargo-target switch;
+# ignore only this file so other .cargo configs can still be committed
+/.cargo/config.toml
