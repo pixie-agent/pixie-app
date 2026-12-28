@@ -19,7 +19,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "node --test test/*.test.mjs",
-    "test:qr": "node --test test/qr-decode.test.mjs test/qr-i18n.test.mjs test/qr-hidden-close.test.mjs"
+    "test:qr": "node --test test/qr-decode.test.mjs test/qr-i18n.test.mjs test/qr-hidden-close.test.mjs",
+    "test:ime": "node --test test/ime-enter-guard.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.11.0",

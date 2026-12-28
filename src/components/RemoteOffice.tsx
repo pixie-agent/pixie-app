@@ -24,6 +24,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { PairLinkError, buildViewUrl, parsePairLink, readClipboardForPaste } from "../lib/remotePair";
 import type { PairTarget } from "../lib/remotePair";
+import { isImeEnter, noteCompositionEnd } from "../lib/imeEnterGuard";
 import QrScanner from "./QrScanner";
 
 interface RemoteOfficeProps {
@@ -193,10 +194,16 @@ export default function RemoteOffice({ onClose }: RemoteOfficeProps) {
               onChange={(ev) => setInput(ev.target.value)}
               onKeyDown={(ev) => {
                 if (ev.key === "Enter" && !ev.shiftKey) {
+                  // IME 组字回车不算提交（含 compositionend 后紧随的确认回车，见 imeEnterGuard）。
+                  if (isImeEnter(ev.currentTarget, ev.nativeEvent, performance.now())) {
+                    ev.preventDefault();
+                    return;
+                  }
                   ev.preventDefault();
                   void connect();
                 }
               }}
+              onCompositionEnd={(ev) => noteCompositionEnd(ev.currentTarget, performance.now())}
               rows={3}
               placeholder={t("remote.placeholder")}
               className="flex-1 min-w-0 bg-[var(--bg-primary)] border border-[var(--border-color)] rounded-lg px-3 py-2 text-xs text-[var(--text-primary)] placeholder-[var(--text-secondary)] outline-none focus:border-[var(--accent)] transition-colors resize-none break-all"

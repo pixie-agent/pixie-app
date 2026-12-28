@@ -6,6 +6,7 @@ import type { AgentEngineId, EngineModelConfigs, ModelEntry } from "../types";
 import { ENGINE_MODEL_ENV_KEY } from "../types";
 import { getExtension, IMAGE_EXTENSIONS } from "../preview";
 import { subscribeGateway, gatewayStatus } from "../lib/gateway";
+import { isImeEnter, noteCompositionEnd } from "../lib/imeEnterGuard";
 
 interface InputBarProps {
   onSend: (msg: string, images?: string[]) => void;
@@ -148,6 +149,13 @@ export default function InputBar({
       if (e.key === "Enter" && !e.shiftKey) {
         // CJK IME composition: Enter confirms the candidate, never submits.
         if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        // Gboard 中文、三星键盘等输入法的流程里 compositionend 先于确认回车的 keydown
+        // 到达（此时 isComposing 已是 false、keyCode 已是 13），上面两个信号都兜不住；
+        // 「刚结束窗口」内的回车仍是确认上屏，不算发送，且不留默认副作用（textarea 会插换行）。
+        if (isImeEnter(e.currentTarget, e.nativeEvent, performance.now())) {
+          e.preventDefault();
+          return;
+        }
         e.preventDefault();
         handleSend();
       }
@@ -452,11 +460,18 @@ export default function InputBar({
                         value={customModelInput}
                         onChange={(e) => setCustomModelInput(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter" && customModelInput.trim()) {
-                            e.preventDefault();
-                            handleSelectModel(customModelInput.trim());
+                          if (e.key === "Enter") {
+                            if (isImeEnter(e.currentTarget, e.nativeEvent, performance.now())) {
+                              e.preventDefault();
+                              return;
+                            }
+                            if (customModelInput.trim()) {
+                              e.preventDefault();
+                              handleSelectModel(customModelInput.trim());
+                            }
                           }
                         }}
+                        onCompositionEnd={(e) => noteCompositionEnd(e.currentTarget, performance.now())}
                         placeholder={t("ai.fieldModel")}
                         style={{
                           flex: 1,
@@ -501,6 +516,7 @@ export default function InputBar({
             value={value}
             onChange={(e) => onChange(e.target.value)}
             onKeyDown={handleKeyDown}
+            onCompositionEnd={(e) => noteCompositionEnd(e.currentTarget, performance.now())}
             onPaste={handlePaste}
             placeholder={t("composer.placeholder")}
             rows={1}
