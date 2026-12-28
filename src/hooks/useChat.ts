@@ -30,6 +30,11 @@ import {
   subscribeGateway,
 } from "../lib/gateway";
 import { describeModelFailure, modelNotConfigured, type ModelFailure } from "../lib/modelErrors";
+import {
+  generationTracker,
+  interruptedStatusFor,
+  requestNotificationPermissionOnce,
+} from "../lib/generationTracking";
 import { settleInterruptedConversations } from "../lib/recovery";
 import i18n from "../i18n";
 
@@ -81,6 +86,16 @@ function normalizeConversation(conv: Conversation): Conversation {
     ...conv,
     engine: conv.engine ?? "builtin",
   };
+}
+
+/** 故事 A：前台服务通知文案，按前端当前语言给（服务缺省时用中文兜底）。 */
+function generationNotificationPayload(): string {
+  return JSON.stringify({
+    channelName: i18n.t("notification.channelName"),
+    title: i18n.t("notification.title"),
+    text: i18n.t("notification.text"),
+    stopLabel: i18n.t("notification.stop"),
+  });
 }
 
 export interface ConversationEntry {
@@ -409,6 +424,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   const unlistenRefs = useRef<Array<() => void>>([]);
   const activeIdRef = useRef<string | null>(activeId);
   const allConversationsRef = useRef(allConversations);
+  /** 故事 A：native 事件回调（window handler）读的最新 generatingIds 快照。 */
+  const generatingIdsRef = useRef<Set<string>>(generatingIds);
+  /** 故事 A：通知「停止」回调里用的最新 stopGeneration（声明在后，先给空实现占位）。 */
+  const stopGenerationRef = useRef<(convId?: string) => Promise<void>>(async () => {});
   /** Reverse index: conversationId → workspaceId for O(1) lookups. */
   const convIndexRef = useRef<Map<string, string>>(new Map());
   /** Number of the latest engine status reading; an older result is not applied. */
@@ -493,6 +512,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   useEffect(() => {
     activeIdRef.current = activeId;
   }, [activeId]);
+
+  useEffect(() => {
+    generatingIdsRef.current = generatingIds;
+  }, [generatingIds]);
 
   useEffect(() => {
     allConversationsRef.current = allConversations;
@@ -809,6 +832,8 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
           next.delete(done.conversation_id);
           return next;
         });
+        // 故事 A：这路生成结束，归还保活（所有终态路径幂等，见 generationTracker）
+        generationTracker.finish(done.conversation_id);
         // Only clear the banner when the turn actually succeeded.
         setError(null);
 
@@ -871,6 +896,8 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
           next.delete(err.conversation_id);
           return next;
         });
+        // 故事 A：这路生成结束，归还保活
+        generationTracker.finish(err.conversation_id);
       });
       pendingUnlistens.push(u3);
 
@@ -927,6 +954,66 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       streamFlushScheduledRef.current = false;
     };
   }, [queueStreamUpdate, flushStreamBatches]);
+
+  // ---- 故事 A：native 服务 → 前端事件 ----
+  //
+  // __pixieOnGenerationStopped：dataSync 预算到点（API 35+ onTimeout）/ 看门狗连续后台
+  // 超时 / 用户从最近任务划掉应用时，服务先发本事件再收摊。前端按决策口径归位：
+  // 不伪装成 done —— 有正文 → "interrupted"（内容保留，B2 的「继续」入口挂在它上面），
+  // 无正文 → "error"。文案层面不解释预算/时限等内部概念。
+  // __pixieOnNotificationStop：通知上的「停止」按钮，与手动停止同口径（正常完成）。
+  useEffect(() => {
+    window.__pixieOnGenerationStopped = () => {
+      // 先把未刷新的流式文本落进消息内容，再判定有无正文
+      flushStreamBatches();
+      const ids = Array.from(generatingIdsRef.current);
+      if (ids.length === 0) return;
+      // native 侧已无条件收摊（服务/唤醒锁/通知），前端只清账本
+      generationTracker.finishAll();
+      startTransition(() => {
+        setGeneratingIds(new Set());
+        setAllConversations((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const [wsId, list] of Object.entries(prev)) {
+            let listChanged = false;
+            const mapped = list.map((conv) => {
+              if (!ids.includes(conv.id)) return conv;
+              const msgs = [...conv.messages];
+              const last = msgs[msgs.length - 1];
+              if (last && last.role === "assistant" && (last.status === "streaming" || last.status === "sending")) {
+                msgs[msgs.length - 1] = {
+                  ...last,
+                  status: interruptedStatusFor(last.content),
+                  timestamp: Date.now(),
+                };
+                listChanged = true;
+              }
+              return listChanged ? { ...conv, messages: msgs, updatedAt: Date.now() } : conv;
+            });
+            if (listChanged) {
+              next[wsId] = mapped;
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      });
+      // 落盘走既有 persist effect：generatingIds 清空后它立即持久化，不经 2s 防抖
+    };
+
+    window.__pixieOnNotificationStop = () => {
+      // 与手动停止同口径：停最近发起的一路（通知展示的就是它）
+      const ids = Array.from(generatingIdsRef.current);
+      const target = ids[ids.length - 1];
+      if (target) void stopGenerationRef.current(target);
+    };
+
+    return () => {
+      delete window.__pixieOnGenerationStopped;
+      delete window.__pixieOnNotificationStop;
+    };
+  }, [flushStreamBatches]);
 
   const resolveTargetWorkspace = useCallback((): string | null => {
     return activeWorkspaceId ?? sortedWorkspaces[0]?.id ?? null;
@@ -1112,6 +1199,11 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       turnErroredConvIds.delete(convId!);
       setError(null);
 
+      // 故事 A：生成期间后台保活 —— Android 上开启前台服务/唤醒锁跟踪；
+      // 首次生成顺带请求一次通知权限（系统弹窗，被拒后不再自动弹）。
+      generationTracker.begin(convId!, generationNotificationPayload());
+      requestNotificationPermissionOnce();
+
       const currentConv = allConversationsRef.current[wsId]?.find((c) => c.id === convId);
       const engine = currentConv?.engine ?? defaultEngine;
       const convModel = currentConv?.model || undefined;
@@ -1120,6 +1212,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
        *  it, and the pending reply is marked as failed. */
       const failTurn = (failure: ModelFailure) => {
         setError(failure);
+        generationTracker.finish(convId!);
         setGeneratingIds((prev) => {
           const next = new Set(prev);
           next.delete(convId!);
@@ -1190,6 +1283,8 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
           next.delete(convId!);
           return next;
         });
+        // 故事 A：turn 已返回（无论是否走 agent-done 事件），归还保活（幂等）
+        generationTracker.finish(convId!);
       } catch (e) {
         turnErroredConvIds.delete(convId!);
         failTurn(describeModelFailure({ error: typeof e === "string" ? e : String(e) }));
@@ -1234,6 +1329,8 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       next.delete(targetId);
       return next;
     });
+    // 故事 A：手动停止 = 正常完成口径，但保活必须一并归还（服务+唤醒锁随之停止）
+    generationTracker.finish(targetId);
     setAllConversations((prev) =>
       patchConversation(prev, targetId, (conv) => {
         const msgs = [...conv.messages];
@@ -1245,6 +1342,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       }, convIndexRef),
     );
   }, [activeId]);
+
+  useEffect(() => {
+    stopGenerationRef.current = stopGeneration;
+  }, [stopGeneration]);
 
   const clearError = useCallback(() => { setError(null); }, []);
 

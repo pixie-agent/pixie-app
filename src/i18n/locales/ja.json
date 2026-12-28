@@ -101,9 +101,18 @@
     "themeDark": "ダーク",
     "themeLight": "ライト",
     "language": "言語",
+    "notifRowTitle": "返信中の通知",
+    "notifRowSub": "バックグラウンド返信中に「作業中」の通知を表示",
+    "notifRowSubOff": "通知の権限がシステム設定でオフです。タップして開く",
     "about": "このアプリについて",
     "version": "バージョン",
     "builtWith": "Tauri v2 + React + TypeScript で構築"
+  },
+  "notification": {
+    "channelName": "返信の進行状況",
+    "title": "Pixie が作業中",
+    "text": "メッセージに返信中…",
+    "stop": "停止"
   },
   "ai": {
     "service": "AIサービス",

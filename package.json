@@ -20,6 +20,7 @@
     "tauri": "tauri",
     "test": "node --test test/*.test.mjs",
     "test:qr": "node --test test/qr-decode.test.mjs test/qr-i18n.test.mjs test/qr-hidden-close.test.mjs",
+    "test:generation": "node --test test/generation-tracking.test.mjs",
     "test:ime": "node --test test/ime-enter-guard.test.mjs"
   },
   "dependencies": {

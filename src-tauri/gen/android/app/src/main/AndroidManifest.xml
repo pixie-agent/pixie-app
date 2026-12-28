@@ -4,6 +4,15 @@
     <!-- 扫码连接：WebView getUserMedia 需要 CAMERA 运行时权限（wry 的 onPermissionRequest 会发起授权）。
          相机只在扫码覆盖层打开期间使用，关掉即停流释放。 -->
     <uses-permission android:name="android.permission.CAMERA" />
+
+    <!-- 故事 A：生成期间后台保活（dataSync 前台服务 + 局部唤醒锁）。
+         WAKE_LOCK：锁屏后维持 CPU 运行，SSE 不被 suspend 掐断。
+         FOREGROUND_SERVICE(_DATA_SYNC)：Android 14+ 按类型声明的清单权限（安装即得）。
+         POST_NOTIFICATIONS：Android 13+ 前台服务通知的展示权限（未授权时服务仍运行，仅通知不显示）。 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 无相机设备（电视/盒子）也允许安装；扫码入口在无相机时走「无法打开相机」文案。 -->
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
@@ -30,6 +39,13 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 故事 A：生成期间的前台服务（dataSync）。仅在回复进行期间运行，回复结束即停（见
+             GenerationForegroundService 的计数器与看门狗）。exported=false，只由本应用启动。 -->
+        <service
+            android:name=".GenerationForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <provider
           android:name="androidx.core.content.FileProvider"

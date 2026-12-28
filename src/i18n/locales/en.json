@@ -101,9 +101,18 @@
     "themeDark": "Dark",
     "themeLight": "Light",
     "language": "Language",
+    "notifRowTitle": "Notifications while replying",
+    "notifRowSub": "Show a working notice while Pixie replies in the background",
+    "notifRowSubOff": "Notification permission is off in system settings — tap to open",
     "about": "About",
     "version": "Version",
     "builtWith": "Built with Tauri v2 + React + TypeScript"
+  },
+  "notification": {
+    "channelName": "Replies in progress",
+    "title": "Pixie is working",
+    "text": "Replying to your message…",
+    "stop": "Stop"
   },
   "ai": {
     "service": "AI service",

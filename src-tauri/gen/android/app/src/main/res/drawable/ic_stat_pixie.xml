@@ -1,0 +1,18 @@
+<!-- 故事 A：生成期间前台服务通知的小图标（状态栏/通知栏用）。
+     状态栏小图标必须是单色剪影（只描 alpha，颜色由系统决定），24dp，
+     图形取自 app 图标的核心意象：圆环 + 中心点（pixie 的「豆」）。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 外环 -->
+    <path
+        android:pathData="M12,4.6 A7.4,7.4 0 1,0 12,19.4 A7.4,7.4 0 1,0 12,4.6 Z M12,6.4 A5.6,5.6 0 1,1 12,17.6 A5.6,5.6 0 1,1 12,6.4 Z"
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd" />
+    <!-- 中心点 -->
+    <path
+        android:pathData="M12,9.4 A2.6,2.6 0 1,0 12,14.6 A2.6,2.6 0 1,0 12,9.4 Z"
+        android:fillColor="#FFFFFFFF" />
+</vector>
