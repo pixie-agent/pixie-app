@@ -60,7 +60,7 @@ pub const FALLBACK_URL: &str = gateway_url(
 /// cannot be exercised at runtime — the override branch is tested through this
 /// helper instead, and the set-variable end-to-end case is verified on the
 /// built artifact (see `docs/local-gateway-test-build.md`).
-const fn gateway_url(override_url: Option<&str>, production_url: &str) -> &str {
+const fn gateway_url<'a>(override_url: Option<&'a str>, production_url: &'a str) -> &'a str {
     match override_url {
         Some(url) => url,
         None => production_url,
