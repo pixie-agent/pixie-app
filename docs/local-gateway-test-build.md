@@ -50,9 +50,9 @@ corepack pnpm tauri android build --apk --target aarch64
    「AI 服务已自动配置好」。
 3. **正式包反向核对**：`bash scripts/check-gateway-addresses.sh`（接在
    `.github/workflows/android-release.yml` 的构建步骤之后，上传/发布产物之前跑；
-   本地出正式包后也手动跑一次）。它验证每个非 debug APK 的 so **含两个生产域名**、
-   so+dex **不含 `127.0.0.1:9`**，且检查环境本身不得带 `PIXIE_GATEWAY_*`——
-   任何一条不满足即失败。
+   本地出正式包后也手动跑一次）。它验证每个非 debug 包（APK 的 `lib/*/*.so`、
+   AAB 的 `base/lib/*/*.so`）**含两个生产域名**、so+dex **不含 `127.0.0.1:9`**，且
+   检查环境本身不得带 `PIXIE_GATEWAY_*`——任何一条不满足即失败。
 
 ## 正式包纪律
 
