@@ -26,7 +26,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use pixie_pi::ai::stream::AssistantMessageEvent;
-use pixie_pi::ai::types::{Api, AssistantMessage, ContentBlock, StopReason, ToolResultContent};
+use pixie_pi::ai::types::{Api, ContentBlock, StopReason, ToolResultContent};
 use pixie_pi::{AgentEvent, AgentSession, Message, Model, ThinkingLevel, UserMessage};
 
 use super::{EngineStatus, NormalizedEvent, ToolEvent, ToolEventKind, UsageInfo};
@@ -673,6 +673,7 @@ impl BuiltinSession {
     ///   partial text and returns an empty terminal message), which is
     ///   refilled with what streamed so the model knows its reply was cut
     ///   short instead of never having spoken.
+    ///
     /// A turn that had already finished when the cancel arrived (all tool
     /// calls answered, text in place) is left untouched.
     fn repair_aborted_tail(&mut self, final_text: &str) {
@@ -768,11 +769,6 @@ impl BuiltinSession {
         if messages.len() == history_len + 1 && matches!(messages.last(), Some(Message::User(_))) {
             messages.truncate(history_len);
         }
-    }
-
-    /// Cancel the current turn.
-    pub fn cancel(&self) {
-        self.cancel_token.cancel();
     }
 }
 
@@ -1000,6 +996,7 @@ mod tests {
     use super::*;
     use crate::engine::shared::set_engine_model_config;
     use crate::pixie_gateway::{self, test_support, StoredGatewayConfig};
+    use pixie_pi::ai::types::AssistantMessage;
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -2173,8 +2170,11 @@ mod tests {
             // The future borrows the session, so it lives in this block and is
             // gone before the transcript is read below.
             let (final_text, had_error, cancel_lag) = {
-                let mut turn = std::pin::pin!(
-                    rig.session.run_turn_with_cancel_token("hello", &[], token.clone(), |evt| {
+                let mut turn = std::pin::pin!(rig.session.run_turn_with_cancel_token(
+                    "hello",
+                    &[],
+                    token.clone(),
+                    |evt| {
                         if let NormalizedEvent::TextDelta {
                             text: delta,
                             event_type,
@@ -2185,8 +2185,8 @@ mod tests {
                             }
                         }
                         events.push(evt);
-                    })
-                );
+                    }
+                ));
 
                 // Cancel as soon as the first delta has streamed — the turn is
                 // then parked on the SSE read, mid-message.
@@ -2268,7 +2268,10 @@ mod tests {
         };
         assert_eq!(a.content.len(), 2, "text + the answered tool call only");
         assert!(matches!(&a.content[1], ContentBlock::ToolCall { id, .. } if id == "toolu_1"));
-        assert!(matches!(session.session.messages[2], Message::ToolResult(_)));
+        assert!(matches!(
+            session.session.messages[2],
+            Message::ToolResult(_)
+        ));
     }
 
     #[test]
