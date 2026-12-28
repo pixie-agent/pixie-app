@@ -183,6 +183,24 @@ export function terminalEventPatchable(status: string | undefined): boolean {
   return status === undefined || status === "streaming" || status === "sending";
 }
 
+/**
+ * 缺陷③守卫的补充口径（方向B细化，5b80aba 实测驱动）：手动停止的乐观结算
+ * 与晚到的权威完成事件存在竞态——stopGeneration 在 stop_generation 返回后
+ * 立即把 status 翻成 done（内容只保留已刷新的流式缓冲），而真停（defect2
+ * 重构）让 run_turn 在 ~10ms 后带着部分全文返回并触发 agent-done/invoke
+ * 结算；此时消息已是 done，terminalEventPatchable 拒绝结算，权威全文
+ * （QA 实测 final_text_len=2925）进不了消息 → UI 只剩一个空格、磁盘
+ * done+空正文。
+ *
+ * 规则：interrupted 永不许翻成 done/error（上面的守卫不变，这是缺陷③的
+ * 本体）；但 done 且当前内容为空白（trim 后为空——一个空格也算空）的消息，
+ * 允许被携带真实内容的权威终态「只回填内容」——状态保持 done，不升级、
+ * 不翻案。正文非空的 done 照旧不可触碰（终态互不覆盖）。
+ */
+export function terminalContentBackfillable(status: string | undefined, content: string): boolean {
+  return status === "done" && content.trim().length === 0;
+}
+
 // ---- 服务 → 前端事件（window 回调，Kotlin evaluateJavascript 调用） ----
 
 declare global {
