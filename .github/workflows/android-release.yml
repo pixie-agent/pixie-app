@@ -94,6 +94,11 @@ jobs:
       - name: Check APKs allow cleartext traffic (LAN pairing uses http/ws)
         run: bash scripts/check-android-cleartext.sh
 
+      # 正式包必须编进生产网关地址、不得混入本地测试地址（PIXIE_GATEWAY_*
+      # 编译期覆盖只许用于本地测试包，见 docs/local-gateway-test-build.md）。
+      - name: Check gateway addresses are production-only in native libs
+        run: bash scripts/check-gateway-addresses.sh
+
       - name: List artifacts
         run: find src-tauri/gen/android/app/build/outputs -type f \( -name '*.apk' -o -name '*.aab' \) -print -exec du -h {} \;
 
