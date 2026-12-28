@@ -18,7 +18,6 @@ import {
   readGatewayKeyForCopy,
   reissueGatewayModel,
   subscribeGateway,
-  GATEWAY_PORTAL_URL,
   type GatewayQuota,
 } from "../lib/gateway";
 import type { ThemeSetting } from "../lib/storage";
@@ -227,7 +226,9 @@ export default function Settings({
   };
 
   const handleOpenPortal = () => {
-    const url = gateway?.portalUrl || GATEWAY_PORTAL_URL;
+    // portal 地址只来自后端状态（debug 包内是占位地址，不内置生产常量）。
+    const url = gateway?.portalUrl;
+    if (!url) return;
     void open(url).catch(() => {
       window.open(url, "_blank", "noopener,noreferrer");
     });

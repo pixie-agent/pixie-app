@@ -35,31 +35,45 @@ use crate::engine::builtin::ModelSource;
 
 /// Gateway primary address (reachable from mainland China).
 ///
-/// Compiled in: defaults to the production address, and a build may override
-/// it via the `PIXIE_GATEWAY_PRIMARY_URL` compile-time environment variable
-/// (recipe for local test builds: `docs/local-gateway-test-build.md`). This is
-/// deliberately the only override path — at runtime nothing (environment
-/// variables, config files, system properties) can change the address, so a
-/// shipped binary always talks to exactly the gateway it was compiled with.
-/// With neither variable set, the two addresses below are byte-for-byte the
-/// production ones and release behavior is unchanged.
+/// Compiled in (release): defaults to the production address, and a build may
+/// override it via the `PIXIE_GATEWAY_PRIMARY_URL` compile-time environment
+/// variable (recipe for local test builds: `docs/local-gateway-test-build.md`).
+/// This is deliberately the only override path — at runtime nothing
+/// (environment variables, config files, system properties) can change the
+/// address, so a shipped binary always talks to exactly the gateway it was
+/// compiled with. With neither variable set, the release addresses below are
+/// byte-for-byte the production ones and release behavior is unchanged.
+///
+/// 缺陷整改（2026-12-28 15:09 误连事件）：debug 构建编译成显式占位地址——
+/// 生产地址字符串不得出现在 debug 产物里（出包 grep 规则：debug 包零命中），
+/// 正常路径也到不了这里（[`issue_locked`] 的 debug 守卫先拒绝）。
+#[cfg(not(debug_assertions))]
 pub const PRIMARY_URL: &str = gateway_url(
     option_env!("PIXIE_GATEWAY_PRIMARY_URL"),
     "https://gateway.1forgen.site",
 );
+#[cfg(debug_assertions)]
+pub const PRIMARY_URL: &str = "debug-gateway-disabled.invalid";
 /// Gateway fallback address (same database as the primary; only tried when the
 /// primary is unreachable or answers 5xx). Same compile-time-only override as
-/// [`PRIMARY_URL`], via `PIXIE_GATEWAY_FALLBACK_URL`.
+/// [`PRIMARY_URL`], via `PIXIE_GATEWAY_FALLBACK_URL`; same debug placeholder.
+#[cfg(not(debug_assertions))]
 pub const FALLBACK_URL: &str = gateway_url(
     option_env!("PIXIE_GATEWAY_FALLBACK_URL"),
     "https://model-gateway.needle.workers.dev",
 );
+#[cfg(debug_assertions)]
+pub const FALLBACK_URL: &str = "debug-gateway-disabled.invalid";
 
 /// Resolution shared by the two gateway constants so both branches stay unit
 /// tested. `option_env!` is frozen when this crate is compiled and therefore
 /// cannot be exercised at runtime — the override branch is tested through this
 /// helper instead, and the set-variable end-to-end case is verified on the
 /// built artifact (see `docs/local-gateway-test-build.md`).
+///
+/// 并集解注：debug 构建的常量不经过本函数（占位符直写），此处 `allow` 只压
+/// debug 档的 dead_code；release 档它是两个常量的实际实现。
+#[allow(dead_code)]
 const fn gateway_url<'a>(override_url: Option<&'a str>, production_url: &'a str) -> &'a str {
     match override_url {
         Some(url) => url,
@@ -707,6 +721,24 @@ fn needs_issue(force: bool, source: ModelSource, has_key: bool) -> bool {
     !has_key && (force || source != ModelSource::User)
 }
 
+/// 缺陷整改（2026-12-28 15:09 debug 包误领生产网关钥匙）：debug 构建里，来源
+/// 解析到「内置网关且无任何显式测试配置」（`ModelSource::Gateway`/`Missing`）
+/// 时不发任何网络请求，直接返回下面这条可见错误——它经 `build_status().error`
+/// 进前端 `modelNotConfigured()` 的 withReason 展示。显式测试配置
+/// （`ModelSource::User`，BASE_URL 指向本机 mock）不受影响，照常使用。
+///
+/// release 构建无此函数（cfg 编译剔除），行为一字不动。
+#[cfg(debug_assertions)]
+fn debug_gateway_block() -> Option<GatewayFailure> {
+    match crate::engine::builtin::model_source() {
+        ModelSource::User => None,
+        ModelSource::Gateway | ModelSource::Missing => Some(GatewayFailure::new(
+            GatewayErrorCode::Refused,
+            "调试包不可用内置网关：请在设置里配置本地测试服务（BASE_URL 指向本机 mock）",
+        )),
+    }
+}
+
 /// Claim a key while already holding `issue_lock()`.
 /// - `replace_existing == false`: reuse a key that is already in memory or on
 ///   disk; while cooling down, a non-`force` call returns the earlier failure.
@@ -739,6 +771,13 @@ async fn issue_locked(
                 return Err(failure);
             }
         }
+    }
+
+    // 缺陷整改：debug 构建无显式测试配置时，领钥匙/换钥匙/续钥匙一律在此
+    // 拒绝（不发请求）。这是所有会联系网关的路径的唯一咽喉。
+    #[cfg(debug_assertions)]
+    if let Some(failure) = debug_gateway_block() {
+        return Err(store_failure(failure, RETRY_AFTER_REFUSED));
     }
 
     let name = device_client_name();
@@ -962,6 +1001,8 @@ pub fn pixie_gateway_copy_key(app: AppHandle) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::test_support::{dead_base, mock_gateway_once, silent_base, temp_dir};
     use super::*;
 
@@ -991,6 +1032,29 @@ mod tests {
         (guard, ClearOnDrop)
     }
 
+    /// 给引擎写显式测试配置（`ModelSource::User`）：直连 `issue_locked` /
+    /// `renew_from_if_still` 的既有单测在 debug 构建里要靠它被
+    /// `debug_gateway_block` 守卫放行（release 下该守卫不存在，此配置无影响）。
+    /// 调用方持有 [`fresh_state`] 的共享锁；测试结束须调 [`clear_engine_test_config`]。
+    fn enable_explicit_test_config() {
+        crate::engine::shared::set_engine_model_config(
+            "builtin",
+            [
+                ("ANTHROPIC_API_KEY", "test-custom-key"),
+                ("ANTHROPIC_BASE_URL", "http://127.0.0.1:9/unreachable"),
+                ("ANTHROPIC_MODEL", "test-custom-model"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        );
+    }
+
+    /// [`enable_explicit_test_config`] 的配对清理。
+    fn clear_engine_test_config() {
+        crate::engine::shared::set_engine_model_config("builtin", HashMap::new());
+    }
+
     /// Compiled without `PIXIE_GATEWAY_*` (as CI does), the constants must be
     /// the production addresses verbatim. This doubles as the tripwire for
     /// local test builds: compiling the tests with either variable set turns
@@ -1000,10 +1064,24 @@ mod tests {
     /// tested through `gateway_url` in the next test, and the set-variable case
     /// is verified end-to-end on the built artifact per
     /// `docs/local-gateway-test-build.md`.
+    ///
+    /// 并集解（集成 af87c2d）：常量按构建档位拆分（release=dup 的 option_env
+    /// 开关版，debug=守卫占位符），所以本断言只在 release 档成立；debug 档由
+    /// 下一个测试钉住占位符。
+    #[cfg(not(debug_assertions))]
     #[test]
     fn gateway_urls_default_to_production_when_env_unset() {
         assert_eq!(PRIMARY_URL, "https://gateway.1forgen.site");
         assert_eq!(FALLBACK_URL, "https://model-gateway.needle.workers.dev");
+    }
+
+    /// debug 档（`cargo test` 默认）的对应不变式：占位符地址，生产串零出现
+    /// （出包 grep 规则的源码侧镜像）。
+    #[cfg(debug_assertions)]
+    #[test]
+    fn gateway_urls_are_the_debug_placeholder() {
+        assert_eq!(PRIMARY_URL, "debug-gateway-disabled.invalid");
+        assert_eq!(FALLBACK_URL, "debug-gateway-disabled.invalid");
     }
 
     #[test]
@@ -1260,6 +1338,9 @@ mod tests {
     #[test]
     fn cooldown_blocks_auto_retry_until_forced_and_reissue_keeps_old_key_on_failure() {
         let (_guard, _clear) = fresh_state();
+        // debug 构建的 debug_gateway_block 守卫会拒绝无显式测试配置的领钥匙；
+        // 本测试走的是直连 issue_locked 的单元路径，须以显式测试配置放行。
+        enable_explicit_test_config();
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let dir = temp_dir();
@@ -1326,11 +1407,14 @@ mod tests {
 
             fs::remove_dir_all(&dir).unwrap();
         });
+        clear_engine_test_config();
     }
 
     #[test]
     fn renew_if_still_replaces_stale_key_once_and_skips_when_already_replaced() {
         let (_guard, _clear) = fresh_state();
+        // debug 构建守卫放行： renewal 直连 renew_from_if_still，须显式测试配置。
+        enable_explicit_test_config();
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let dir = temp_dir();
@@ -1384,6 +1468,67 @@ mod tests {
 
             fs::remove_dir_all(&dir).unwrap();
         });
+        clear_engine_test_config();
+    }
+
+    /// 缺陷整改单测（仅 debug 构建）：无显式测试配置时拒绝内置网关。
+    /// base 用不可达地址做判别：守卫生效 → 不发请求、立即返回调试错误；
+    /// 守卫若失效 → provision_from 会对不可达地址回 Unreachable，消息断言失败。
+    #[test]
+    #[cfg(debug_assertions)]
+    fn debug_blocks_builtin_gateway_without_explicit_test_config() {
+        let (_guard, _clear) = fresh_state();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let dir = temp_dir();
+            reset_for_test(None, Some(dir.clone()), None);
+            // fresh_state 未写引擎测试配置 → model_source() = Missing。
+            let unreachable = dead_base().await;
+            let err = issue_locked(Some(&dir), &[unreachable], true, false)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.message,
+                "调试包不可用内置网关：请在设置里配置本地测试服务（BASE_URL 指向本机 mock）"
+            );
+            // 失败原因进 build_status（前端 modelNotConfigured withReason 的来源）。
+            let status = build_status();
+            assert!(!status.has_key);
+            assert_eq!(status.error_code, Some(GatewayErrorCode::Refused));
+            assert_eq!(
+                status.error.as_deref(),
+                Some("调试包不可用内置网关：请在设置里配置本地测试服务（BASE_URL 指向本机 mock）")
+            );
+
+            fs::remove_dir_all(&dir).unwrap();
+        });
+    }
+
+    /// 缺陷整改单测（仅 debug 构建）：显式 BASE_URL 测试配置放行——
+    /// issue_locked 照常向给定地址领到钥匙。
+    #[test]
+    #[cfg(debug_assertions)]
+    fn debug_allows_explicit_base_url_test_config() {
+        let (_guard, _clear) = fresh_state();
+        enable_explicit_test_config();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let dir = temp_dir();
+            reset_for_test(None, Some(dir.clone()), None);
+            let (base, task, rx) = mock_gateway_once(
+                200,
+                r#"{"key":"gw_test_debug_allowed_key_01","quota_tokens":200000}"#,
+            )
+            .await;
+            let ok = issue_locked(Some(&dir), &[base], true, false).await.unwrap();
+            rx.await.unwrap();
+            task.await.unwrap();
+            assert_eq!(ok.key, "gw_test_debug_allowed_key_01");
+            assert!(load_from_dir(&dir).is_some());
+
+            fs::remove_dir_all(&dir).unwrap();
+        });
+        clear_engine_test_config();
     }
 
     #[test]

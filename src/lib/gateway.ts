@@ -70,8 +70,9 @@ export interface GatewayQuotaReply {
  *  same rule the backend applies. */
 export const CUSTOM_MODEL_KEYS = ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL"] as const;
 
-/** The gateway portal, used until the backend reports the address of the key in use. */
-export const GATEWAY_PORTAL_URL = "https://gateway.1forgen.site/portal";
+// 注：portal 地址只由后端下发（GatewayStatus.portalUrl，build_status 用
+// cfg(debug_assertions) 切换过的常量拼出，debug 包内是占位地址）。前端不再
+// 内置生产地址常量——出包 grep 规则：debug 包对生产网关地址必须零命中。
 
 /** Backend event fired whenever the stored key or the last failure changes, e.g.
  *  after a key was swapped in silently during a turn. Payload: `GatewayStatus`. */
