@@ -42,6 +42,17 @@ export default function ChatView({
 
   const messages = useMemo(() => conversation?.messages ?? [], [conversation]);
 
+  // Design spec §2 (v1.1): among interrupted messages in one conversation,
+  // only the MOST RECENT one shows the「内容已保留…」hint line; earlier ones
+  // show the title only, to reduce noise.
+  const lastInterruptedIdx = useMemo(
+    () =>
+      messages.findLastIndex(
+        (m) => m.role === "assistant" && m.status === "interrupted",
+      ),
+    [messages],
+  );
+
   const scrollToBottom = useCallback((smooth = false) => {
     const el = scrollRef.current;
     if (!el) return;
@@ -104,7 +115,7 @@ export default function ChatView({
           </div>
         ) : (
           <div style={{ maxWidth: 760, margin: "0 auto", width: "100%" }}>
-            {messages.map((m) => {
+            {messages.map((m, idx) => {
               const isErrorAssistant =
                 m.role === "assistant" && m.status === "error";
               const prevUser = isErrorAssistant
@@ -120,6 +131,7 @@ export default function ChatView({
                   <MessageBubble
                     message={m}
                     basePath={basePath}
+                    showHint={idx === lastInterruptedIdx}
                     onOpenPreview={onOpenPreview}
                     onRetry={
                       m.role === "user"

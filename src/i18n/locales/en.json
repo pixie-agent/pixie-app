@@ -241,5 +241,11 @@
     "retry": "Retry",
     "openSettings": "Open settings",
     "dismiss": "Got it"
+  },
+  "recovery": {
+    "interruptedTitle": "Reply interrupted",
+    "interruptedHint": "Your text is saved — tap Continue to pick up",
+    "continue": "Continue",
+    "resuming": "Continuing…"
   }
 }

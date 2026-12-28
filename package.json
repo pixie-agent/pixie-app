@@ -18,6 +18,7 @@
     "lint": "eslint .",
     "preview": "vite preview",
     "tauri": "tauri",
+    "test": "node --test test/*.test.mjs",
     "test:qr": "node --test test/qr-decode.test.mjs test/qr-i18n.test.mjs test/qr-hidden-close.test.mjs"
   },
   "dependencies": {

@@ -30,6 +30,7 @@ import {
   subscribeGateway,
 } from "../lib/gateway";
 import { describeModelFailure, modelNotConfigured, type ModelFailure } from "../lib/modelErrors";
+import { settleInterruptedConversations } from "../lib/recovery";
 import i18n from "../i18n";
 
 /** How long startup waits for the first key claim before reading the engine
@@ -593,7 +594,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       conversations: conversationsFromHistory,
     };
 
-    const conversations: Record<string, Conversation[]> = {};
+    let conversations: Record<string, Conversation[]> = {};
     const seen = new Set<string>();
     const workspaces: WorkspaceState[] = [];
     for (const w of raw.workspaces) {
@@ -614,6 +615,13 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         seen.add(key);
       }
     }
+
+    // B1 cold-start recovery: an assistant message still marked mid-flight can
+    // only be the remains of a killed process — settle it to "interrupted"
+    // (partial content kept, no generation cursor). Runs only over what this
+    // effect just loaded from history; runtime placeholders (the running-task
+    // card from addRunningTask) are created later and are never touched.
+    conversations = settleInterruptedConversations(conversations);
 
     // Ensure a default workspace exists so the user can always start a conversation.
     const ensureDefault = async () => {

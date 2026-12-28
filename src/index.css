@@ -18,6 +18,7 @@
   --accent: #7c6fff;
   --accent-strong: #6a5af5;
   --accent-weak: rgba(124, 111, 255, 0.15);
+  --accent-border: rgba(124, 111, 255, 0.25);
   --success: #3fbf8a;
   --warning: #e8a93c;
   --danger: #e5646f;
@@ -45,6 +46,7 @@
   --accent: #5b49e8;
   --accent-strong: #4c3bd6;
   --accent-weak: #ece9fd;
+  --accent-border: rgba(91, 73, 232, 0.25);
   --success: #1e9e67;
   --warning: #b97f14;
   --danger: #d4494f;
@@ -696,6 +698,78 @@ select {
   color: var(--accent);
   animation: pulse-cursor 1s steps(2) infinite;
   margin-left: 1px;
+}
+
+/* ---------------------------------------------------------------------------
+   Interrupted reply (spec sPixie-recovery §2/§3/§7). The strip sits after the
+   partial content of an "interrupted" assistant message. The「继续」button and
+   the .resuming-strip transition state land with story B2 — styles reserved
+   here now, no entry point rendered yet.
+   --------------------------------------------------------------------------- */
+.interrupt-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px 8px 12px;
+  border-radius: 14px;
+  background: var(--accent-weak);
+  border: 1px solid var(--accent-border);
+}
+.interrupt-strip .ic {
+  flex-shrink: 0;
+  display: flex;
+  color: var(--text-2);
+}
+.interrupt-strip .t {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 600;
+  color: var(--text);
+}
+.interrupt-strip .t small {
+  display: block;
+  font-weight: 400;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-2);
+}
+/* 续写中 transition strip — same family, fixed 50px so the switch never jumps.
+   Styles-only for now (B2 brings the entry); 150ms opacity fade on switch. */
+.resuming-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 9px 12px;
+  border-radius: 14px;
+  height: 50px;
+  background: var(--accent-weak);
+  border: 1px solid var(--accent-border);
+  font-size: 13px;
+  color: var(--text-2);
+  transition: opacity 0.15s;
+}
+.resuming-strip .st-spin {
+  width: 14px;
+  height: 14px;
+}
+/* 「继续」 button (spec §7) — renders with B2. */
+.btn-continue {
+  margin-left: auto;
+  flex-shrink: 0;
+  height: 32px;
+  padding: 0 16px;
+  border: none;
+  border-radius: 10px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn-continue:active {
+  background: var(--accent-strong);
 }
 
 /* ===========================================================================
