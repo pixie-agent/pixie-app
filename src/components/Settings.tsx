@@ -589,7 +589,7 @@ export default function Settings({
               style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 2 }}
             >
               {t("settings.notifRowTitle")}
-              <span style={{ fontSize: 11.5, color: "var(--text-2)", fontWeight: 400, textAlign: "left" }}>
+              <span style={{ fontSize: 12, color: notifGranted ? "var(--text-3)" : "var(--warning)", fontWeight: 400, textAlign: "left" }}>
                 {notifGranted ? t("settings.notifRowSub") : t("settings.notifRowSubOff")}
               </span>
             </span>

@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
@@ -31,8 +32,9 @@ import java.util.concurrent.atomic.AtomicInteger
  *    「从用户可见状态转换」豁免窗口，可合法重新提升（Android 12+ 后台启动限制不拦）。
  *  - 通知权限被拒（Android 13+）时系统自动不展示通知，服务与保活不受影响（A3 语义）。
  *  - 计数器支持多会话并发生成：start ++ / stop --，归零才真正收摊。
- *  - 双保险防泄漏：唤醒锁显式 15 分钟超时 + 看门狗「连续后台 15 分钟」自停（回前台即重置，
- *    避免打断前台正常长回复）；两者触发或系统 dataSync 预算到点（onTimeout，API 35+）时，
+ *  - 双保险防泄漏：唤醒锁显式 30 分钟超时 + 看门狗「连续后台 30 分钟」自停（回前台即重置，
+ *    避免打断前台正常长回复；时长依据 PO 决议 2026-12-28，debug 构建可经 Settings.Global
+ *    临时调短供 QA 验证，release 固定）；两者触发或系统 dataSync 预算到点（onTimeout，API 35+）时，
  *    都先给前端发一次归位事件（__pixieOnGenerationStopped），再无条件收摊（通知不留残影）。
  *  - 用户从最近任务划掉应用 = 主动退出（onTaskRemoved）：同样发归位事件并收摊，不保活。
  *
@@ -50,10 +52,15 @@ class GenerationForegroundService : Service() {
     private const val NOTIFICATION_ID = 4202
     private const val WAKELOCK_TAG = "pixie:generation-keepalive"
 
-    /** 唤醒锁显式超时：防泄漏；超长回复不承诺后台存活（spec §4.2）。 */
-    private const val WAKELOCK_TIMEOUT_MS = 15L * 60 * 1000
-    /** 看门狗：连续处于后台的最长自停时长（回前台即取消重置，前台不受影响）。 */
-    private const val WATCHDOG_MS = 15L * 60 * 1000
+    /**
+     * 看门狗时长（release 固定值）：连续后台 30 分钟自停，回前台即取消重置。
+     * 依据 PO 决议 2026-12-28（.orca/bots/po/stories/2026-12-28-story-a-watchdog-decision.md）：
+     * 15 分钟会切掉常见的中长 agent 回合，30 分钟符合「看一眼手机」节奏。
+     * 【QA 复核留档】数值 = 30 * 60 * 1000，位置 = 本 companion。
+     */
+    private const val WATCHDOG_BACKGROUND_MS = 30L * 60 * 1000
+    /** 唤醒锁显式超时：与看门狗同段位（30 分钟），保证看门狗窗口内 CPU 不休眠；防泄漏双保险。 */
+    private const val WAKELOCK_TIMEOUT_MS = 30L * 60 * 1000
     /** 通知「停止」按下后，等前端 stopGenerationTracking 的兜底窗口。 */
     private const val NOTIFICATION_STOP_FALLBACK_MS = 5L * 1000
 
@@ -284,7 +291,25 @@ class GenerationForegroundService : Service() {
       shutdown()
     }
     watchdogPending = task
-    mainHandler.postDelayed(task, WATCHDOG_MS)
+    // 每次转后台启动看门狗时读一次时长：debug 构建 QA 在发起生成前 put 即生效
+    mainHandler.postDelayed(task, watchdogMillis())
+  }
+
+  /**
+   * 看门狗当前时长。release 构建固定 30 分钟（不含任何读取路径，代码走查可确认）。
+   * debug 构建（BuildConfig.DEBUG）可经 Settings.Global 临时调短，供 QA 验证触发链路：
+   *   adb shell settings put global pixie_debug_watchdog_millis 120000   （调短为 2 分钟）
+   *   adb shell settings delete global pixie_debug_watchdog_millis       （恢复默认 30 分钟）
+   * key 未设置 = 30 分钟；override 只改时长——回前台计时重置与触发行为（有正文→已中断、
+   * 无正文→红色错误块、通知消失、不标完成）完全不变。
+   */
+  private fun watchdogMillis(): Long {
+    if (!BuildConfig.DEBUG) return WATCHDOG_BACKGROUND_MS
+    return try {
+      Settings.Global.getLong(contentResolver, "pixie_debug_watchdog_millis", WATCHDOG_BACKGROUND_MS)
+    } catch (e: Exception) {
+      WATCHDOG_BACKGROUND_MS
+    }
   }
 
   private fun cancelWatchdog() {
