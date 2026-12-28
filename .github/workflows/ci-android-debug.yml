@@ -1,0 +1,96 @@
+name: Android Debug APK
+
+# defect2-real-stop 分支专用：每次 push 自动出安卓 debug 包（aarch64），
+# 产物存 artifact pixie-android-debug-apk 供取件。准备步骤照 android-release.yml
+# （Java/pnpm/Node/SDK/NDK/Rust target/Gradle 缓存），去掉签名三步——debug 构建
+# 无需 keystore.properties。红线：不出 Release、不把产物 git push 回分支、
+# 不加 contents: write（默认权限）。
+# 退出码取法：管道后不许跟 || true（PIPESTATUS 会被右边命令覆盖成 0，失败被
+# 遮蔽），用 set +e 包住管道直接取 PIPESTATUS。gh 未登录读不到日志：构建输出
+# tee 成文件，失败时 ::error 注解带出错误区（换行 %0A、% 转义 %25、≤3000 字节）。
+
+on:
+  push:
+    branches: ["defect2-real-stop"]
+  workflow_dispatch:
+
+concurrency:
+  group: android-debug-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-debug-apk:
+    name: Build debug APK (aarch64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android NDK
+        run: |
+          sdkmanager "ndk;27.0.12077973"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - name: Set up Rust Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build debug APK (aarch64)
+        shell: bash
+        run: |
+          enc() { sed -e 's/%/%25/g' -e 's/\r/%0D/g' -e ':a;N;$!ba;s/\n/%0A/g' "$1"; }
+          set +e
+          pnpm tauri android build --debug --apk --target aarch64 2>&1 | tee build-out.txt
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "build rc=${rc}"
+          if [ "$rc" -ne 0 ]; then
+            # 失败区提取：错误行带行号，兜底附尾部原始输出；注解 ≤3000 字节
+            grep -nE "error(\[|:)|error TS|FAILED|FAILURE:|What went wrong|Compilation failed|panicked|Build failed|failed to" build-out.txt > err-lines.txt 2>/dev/null || true
+            { echo "--- error lines (grep) ---"; head -40 err-lines.txt; echo "--- raw tail ---"; tail -c 1200 build-out.txt; } > err-report.txt 2>/dev/null || true
+            head -c 3000 err-report.txt > err-trim.txt 2>/dev/null || { echo "no output captured" > err-trim.txt; }
+            echo "::error title=Build debug APK failed rc=${rc}::$(enc err-trim.txt)"
+          fi
+          exit "$rc"
+
+      - name: List APK outputs
+        run: find src-tauri/gen/android/app/build/outputs -type f -name '*.apk' -print -exec du -h {} \;
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixie-android-debug-apk
+          path: src-tauri/gen/android/app/build/outputs/**/*.apk
+          if-no-files-found: error
