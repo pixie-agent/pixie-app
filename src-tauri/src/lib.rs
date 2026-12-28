@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 // ---------------------------------------------------------------------------
 // Android file attachment notes
@@ -262,6 +263,12 @@ pub struct AppState {
     workspace: Arc<Mutex<Option<String>>>,
     /// Builtin engine sessions (in-process agent loop)
     builtin_sessions: BuiltinSessionMap,
+    /// Cancellation token of the in-flight builtin chat turn, keyed by
+    /// conversation id. `send_message` publishes its token under the session
+    /// map lock and removes it when the turn ends; `stop_generation` cancels
+    /// through this map only, so it never queues behind the session map lock —
+    /// which `send_message` holds for the whole turn.
+    builtin_cancel_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -461,11 +468,34 @@ async fn send_message(
         session.refresh_config(model.as_deref());
         let app_h = app.clone();
         let conv_c = conversation_id.clone();
+
+        // Publish the cancellation token while still holding the session-map
+        // lock: turns for one conversation are serialized by that lock, so the
+        // entry cannot be overwritten by a newer turn before this one ends,
+        // and the plain remove below can never delete a newer run's token.
+        // `stop_generation` cancels through that registry without touching the
+        // session map — this lock is held until the turn ends.
+        let cancel_token = CancellationToken::new();
+        state
+            .builtin_cancel_tokens
+            .lock()
+            .await
+            .insert(conversation_id.clone(), cancel_token.clone());
+
         let result = session
-            .run_turn(&message, &images_owned, |evt| {
+            .run_turn_with_cancel_token(&message, &images_owned, cancel_token, |evt| {
                 emit_agent_events(&app_h, &conv_c, &[evt]);
             })
             .await;
+
+        // Deregister while still holding the session-map lock (see above). The
+        // session itself stays in the map — a stopped turn counts as a normal
+        // completion and its partial reply remains part of the transcript.
+        state
+            .builtin_cancel_tokens
+            .lock()
+            .await
+            .remove(&conversation_id);
 
         drop(sessions);
 
@@ -594,14 +624,37 @@ async fn stop_generation(
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     // Builtin engine: cancel the in-process agent loop for this conversation.
-    let mut sessions = state.builtin_sessions.lock().await;
-    if let Some(session) = sessions.get_mut(&conversation_id) {
-        log::info!(
-            "[stop_generation] cancelling builtin session for conv {}",
-            conversation_id
-        );
-        session.cancel();
-        sessions.remove(&conversation_id);
+    // The token comes from the side registry, so this never queues behind the
+    // session-map lock — which `send_message` holds for the whole turn. The
+    // old code locked that same map here and could therefore only run once the
+    // turn had finished anyway: the stop button looked dead while the SSE
+    // stream ran on and wrote the full answer back (the "fake stop" defect).
+    let token = state
+        .builtin_cancel_tokens
+        .lock()
+        .await
+        .remove(&conversation_id);
+    match token {
+        Some(token) => {
+            log::info!(
+                "[stop_generation] cancelling builtin turn for conv {}",
+                conversation_id
+            );
+            // Cancelling makes pixie-pi stop between SSE chunks and drop the
+            // response, which closes the HTTP connection; the loop returns
+            // promptly and releases the session-map lock with it. The session
+            // itself stays — a manual stop counts as a normal completion, so
+            // the partial reply remains in the transcript for the next turn.
+            token.cancel();
+        }
+        None => {
+            // Nothing running for this conversation (already finished, or a
+            // second press): a no-op, not an error.
+            log::info!(
+                "[stop_generation] no builtin turn running for conv {}",
+                conversation_id
+            );
+        }
     }
     Ok(())
 }
@@ -1590,6 +1643,7 @@ pub fn run() {
             conversation_engines: init_conversation_engine_map(),
             workspace: Arc::new(Mutex::new(None)),
             builtin_sessions: init_builtin_sessions(),
+            builtin_cancel_tokens: Arc::new(Mutex::new(HashMap::new())),
         })
         .invoke_handler(tauri::generate_handler![
             send_message,
