@@ -1010,7 +1010,10 @@ mod tests {
     fn gateway_url_resolution_prefers_the_override_when_present() {
         const PROD: &str = "https://gateway.example";
         assert_eq!(gateway_url(None, PROD), PROD);
-        assert_eq!(gateway_url(Some("https://127.0.0.1:9/"), PROD), "https://127.0.0.1:9/");
+        assert_eq!(
+            gateway_url(Some("https://127.0.0.1:9/"), PROD),
+            "https://127.0.0.1:9/"
+        );
     }
 
     #[test]
