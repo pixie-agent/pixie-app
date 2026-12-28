@@ -34,10 +34,38 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::engine::builtin::ModelSource;
 
 /// Gateway primary address (reachable from mainland China).
-pub const PRIMARY_URL: &str = "https://gateway.1forgen.site";
+///
+/// Compiled in: defaults to the production address, and a build may override
+/// it via the `PIXIE_GATEWAY_PRIMARY_URL` compile-time environment variable
+/// (recipe for local test builds: `docs/local-gateway-test-build.md`). This is
+/// deliberately the only override path — at runtime nothing (environment
+/// variables, config files, system properties) can change the address, so a
+/// shipped binary always talks to exactly the gateway it was compiled with.
+/// With neither variable set, the two addresses below are byte-for-byte the
+/// production ones and release behavior is unchanged.
+pub const PRIMARY_URL: &str = gateway_url(
+    option_env!("PIXIE_GATEWAY_PRIMARY_URL"),
+    "https://gateway.1forgen.site",
+);
 /// Gateway fallback address (same database as the primary; only tried when the
-/// primary is unreachable or answers 5xx).
-pub const FALLBACK_URL: &str = "https://model-gateway.needle.workers.dev";
+/// primary is unreachable or answers 5xx). Same compile-time-only override as
+/// [`PRIMARY_URL`], via `PIXIE_GATEWAY_FALLBACK_URL`.
+pub const FALLBACK_URL: &str = gateway_url(
+    option_env!("PIXIE_GATEWAY_FALLBACK_URL"),
+    "https://model-gateway.needle.workers.dev",
+);
+
+/// Resolution shared by the two gateway constants so both branches stay unit
+/// tested. `option_env!` is frozen when this crate is compiled and therefore
+/// cannot be exercised at runtime — the override branch is tested through this
+/// helper instead, and the set-variable end-to-end case is verified on the
+/// built artifact (see `docs/local-gateway-test-build.md`).
+const fn gateway_url(override_url: Option<&str>, production_url: &str) -> &str {
+    match override_url {
+        Some(url) => url,
+        None => production_url,
+    }
+}
 /// Default model alias on the gateway: the automatic tier (the gateway falls back
 /// by availability and rate limits).
 pub const DEFAULT_MODEL: &str = "standard";
@@ -961,6 +989,28 @@ mod tests {
         let guard = crate::engine::shared::lock_model_configs_for_tests();
         reset_for_test(None, None, None);
         (guard, ClearOnDrop)
+    }
+
+    /// Compiled without `PIXIE_GATEWAY_*` (as CI does), the constants must be
+    /// the production addresses verbatim. This doubles as the tripwire for
+    /// local test builds: compiling the tests with either variable set turns
+    /// this red, so a test build can never be mistaken for a production build.
+    /// The override branch of `option_env!` cannot be exercised at runtime (it
+    /// is frozen when this crate is compiled), so the resolution logic is
+    /// tested through `gateway_url` in the next test, and the set-variable case
+    /// is verified end-to-end on the built artifact per
+    /// `docs/local-gateway-test-build.md`.
+    #[test]
+    fn gateway_urls_default_to_production_when_env_unset() {
+        assert_eq!(PRIMARY_URL, "https://gateway.1forgen.site");
+        assert_eq!(FALLBACK_URL, "https://model-gateway.needle.workers.dev");
+    }
+
+    #[test]
+    fn gateway_url_resolution_prefers_the_override_when_present() {
+        const PROD: &str = "https://gateway.example";
+        assert_eq!(gateway_url(None, PROD), PROD);
+        assert_eq!(gateway_url(Some("https://127.0.0.1:9/"), PROD), "https://127.0.0.1:9/");
     }
 
     #[test]
