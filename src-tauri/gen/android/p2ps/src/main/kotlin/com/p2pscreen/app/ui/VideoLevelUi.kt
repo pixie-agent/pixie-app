@@ -27,6 +27,8 @@ internal class VideoLevelUi(
     private val schedule: (delayMs: Long, run: () -> Unit) -> Unit,
     /** 提示显示多久。 */
     private val lingerMs: Long = LINGER_MS,
+    /** 档位给人看的标签（本地语言文案；原来直接用 core 的 VideoInfo.label，i18n 后从外面给）。 */
+    private val label: (VideoInfo) -> String,
 ) {
     /** 上一次看到的档位；null 表示现在不在自动档上，或者宿主还没有报告过。 */
     private var seen: VideoInfo? = null
@@ -51,7 +53,7 @@ internal class VideoLevelUi(
         }
         // 和上一份一样（例如只是延迟的数字变了）：接着显示原来的提示，不用重新计时
         if (before == null || video == before) return
-        val text = if (video.isLowerThan(before)) down(video.label) else up(video.label)
+        val text = if (video.isLowerThan(before)) down(label(video)) else up(label(video))
         notice = text to now() + lingerMs
         schedule(lingerMs + EXPIRE_SLACK_MS) { refresh() }
     }
@@ -76,7 +78,7 @@ internal class VideoLevelUi(
     /** 「更多」菜单里画质那一项的标题：自动档上宿主报告过档位时，在 [base] 后面带上它。 */
     fun menuTitle(base: String, state: SessionState, quality: QualityLevel): String {
         val video = state.video
-        return if (quality == QualityLevel.AUTO && state.phase == SessionPhase.PAIRED && video != null) "$base$SEPARATOR${video.label}" else base
+        return if (quality == QualityLevel.AUTO && state.phase == SessionPhase.PAIRED && video != null) base + SEPARATOR + label(video) else base
     }
 
     private fun VideoInfo.isLowerThan(other: VideoInfo): Boolean =

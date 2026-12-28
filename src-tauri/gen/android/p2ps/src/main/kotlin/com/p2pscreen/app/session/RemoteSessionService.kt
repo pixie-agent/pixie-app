@@ -179,19 +179,21 @@ class RemoteSessionService : Service() {
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(true)
-            .addAction(0, "断开", disconnect)
+            .addAction(0, getString(R.string.service_action_disconnect), disconnect)
             .build()
     }
 
     /** 通知栏上的一行状态文字。 */
     private fun notificationText(state: SessionState): String = when (state.phase) {
-        SessionPhase.IDLE, SessionPhase.CONNECTING -> if (state.reconnectAttempt > 0) "正在重连…" else "正在连接…"
-        SessionPhase.NEGOTIATING -> "正在建立连接…"
-        SessionPhase.AWAITING_PAIR, SessionPhase.PAIRING -> "等待配对…"
-        SessionPhase.PAIRED -> "已连接：" + (state.host?.name ?: "电脑")
-        SessionPhase.PAUSED -> "电脑上已暂停远程控制"
-        SessionPhase.RECONNECTING -> "连接断开，正在重连…"
-        SessionPhase.ENDED -> "已断开"
+        SessionPhase.IDLE, SessionPhase.CONNECTING ->
+            if (state.reconnectAttempt > 0) getString(R.string.service_state_connecting_retry)
+            else getString(R.string.session_progress_connecting)
+        SessionPhase.NEGOTIATING -> getString(R.string.service_state_negotiating)
+        SessionPhase.AWAITING_PAIR, SessionPhase.PAIRING -> getString(R.string.service_state_wait_pair)
+        SessionPhase.PAIRED -> getString(R.string.service_state_paired, state.host?.name ?: getString(R.string.service_state_host_fallback))
+        SessionPhase.PAUSED -> getString(R.string.remote_paused)
+        SessionPhase.RECONNECTING -> getString(R.string.service_state_reconnecting)
+        SessionPhase.ENDED -> getString(R.string.service_state_ended)
     }
 
     companion object {

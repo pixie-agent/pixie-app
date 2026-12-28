@@ -4,7 +4,12 @@ import java.io.UnsupportedEncodingException
 import java.net.URLDecoder
 import java.net.URLEncoder
 
-class ConnectTargetException(message: String) : RuntimeException(message)
+class ConnectTargetException(
+    /** 稳定的机器码；界面层按 code 取本地语言的文案（message 只是 zh 兜底/日志用）。 */
+    val code: String,
+    val args: List<String> = emptyList(),
+    message: String,
+) : RuntimeException(message)
 
 /** 明文 `ws://` 的地址怎么处理。界面在发起会话之前问一次，据此决定直接连接、先请用户确认，还是拒绝。 */
 enum class CleartextUse {
@@ -97,7 +102,7 @@ object ConnectTargetParser {
         var text = input.trim()
         // 中文输入法容易打出全角标点。
         text = text.replace('：', ':').replace('？', '?').replace('＆', '&')
-        if (text.isEmpty()) throw ConnectTargetException("地址不能为空")
+        if (text.isEmpty()) throw ConnectTargetException("empty-address", message = "地址不能为空")
 
         val match = SCHEME.matchEntire(text)
         val scheme = match?.groupValues?.get(1)?.lowercase()
@@ -106,7 +111,7 @@ object ConnectTargetParser {
             null -> "ws"
             "ws", "http" -> "ws"
             "wss", "https" -> "wss"
-            else -> throw ConnectTargetException("不支持的地址类型「$scheme://」，请使用 http/https/ws/wss")
+            else -> throw ConnectTargetException("bad-scheme", args = listOf(scheme), message = "不支持的地址类型「$scheme://」，请使用 http/https/ws/wss")
         }
 
         // 去掉 fragment，再拆成 查询串 和 主机+路径。
@@ -115,28 +120,28 @@ object ConnectTargetParser {
         val hostAndPath = body.substringBefore('?')
         val slash = hostAndPath.indexOf('/')
         val hostPort = (if (slash >= 0) hostAndPath.substring(0, slash) else hostAndPath).trim()
-        if (hostPort.isEmpty()) throw ConnectTargetException("地址里缺少主机名")
-        val hp = HOST_PORT.matchEntire(hostPort) ?: throw ConnectTargetException("主机名或端口格式不对：$hostPort")
+        if (hostPort.isEmpty()) throw ConnectTargetException("missing-host", message = "地址里缺少主机名")
+        val hp = HOST_PORT.matchEntire(hostPort) ?: throw ConnectTargetException("bad-host-port", args = listOf(hostPort), message = "主机名或端口格式不对：$hostPort")
         val port = hp.groupValues[2].toIntOrNull()
-        if (port != null && port !in 1..65535) throw ConnectTargetException("端口超出范围：$port")
+        if (port != null && port !in 1..65535) throw ConnectTargetException("port-out-of-range", args = listOf(port.toString()), message = "端口超出范围：$port")
 
         val params = parseQuery(query)
         val roomId = (params["r"] ?: room ?: "").trim().lowercase()
-        if (roomId.isEmpty()) throw ConnectTargetException("缺少房间 ID（地址里没有 r 参数）")
+        if (roomId.isEmpty()) throw ConnectTargetException("missing-room", message = "缺少房间 ID（地址里没有 r 参数）")
         if (!Proto.ROOM_ID_PATTERN.matches(roomId)) {
-            throw ConnectTargetException("房间 ID 应该是 16 个字符（小写字母 a-z 和数字 2-7）")
+            throw ConnectTargetException("bad-room", message = "房间 ID 应该是 16 个字符（小写字母 a-z 和数字 2-7）")
         }
         val rawToken = params["k"] ?: fallbackToken
         val token = rawToken?.trim()?.takeIf { it.isNotEmpty() }
         if (token != null && !Proto.TOKEN_PATTERN.matches(token)) {
-            throw ConnectTargetException("配对令牌格式不对（应为 22 个字符）")
+            throw ConnectTargetException("bad-token-format", message = "配对令牌格式不对（应为 22 个字符）")
         }
         val guestCredential = (params["g"] ?: guest)?.trim()?.takeIf { it.isNotEmpty() }
         if (params["key"] != null && params["g"] == null) {
-            throw ConnectTargetException("这是旧版电脑端的配对地址：请先把电脑端更新到最新版本，再重新扫描二维码")
+            throw ConnectTargetException("legacy-pair-url", message = "这是旧版电脑端的配对地址：请先把电脑端更新到最新版本，再重新扫描二维码")
         }
         if (guestCredential != null && !Proto.GUEST_PATTERN.matches(guestCredential)) {
-            throw ConnectTargetException("访客凭据格式不对（应为 16 个字符，小写字母 a-z 和数字 2-7）")
+            throw ConnectTargetException("bad-guest", message = "访客凭据格式不对（应为 16 个字符，小写字母 a-z 和数字 2-7）")
         }
         val hostName = params["n"]?.trim()?.takeIf { it.isNotEmpty() }?.let { WireText.clip(it, 64) }
             ?.let { WireText.forDisplay(it) }
@@ -237,7 +242,7 @@ object ConnectTargetParser {
     } catch (e: UnsupportedEncodingException) {
         s
     } catch (e: IllegalArgumentException) {
-        throw ConnectTargetException("地址里有无法解析的转义：$s")
+        throw ConnectTargetException("bad-escape", args = listOf(s), message = "地址里有无法解析的转义：$s")
     }
 
     /** 百分号编码（空格写成 %20 而不是表单的 `+`，任何服务端都能正确解码）。 */

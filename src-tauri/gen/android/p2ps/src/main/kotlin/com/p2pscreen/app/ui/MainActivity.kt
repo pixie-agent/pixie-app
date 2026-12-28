@@ -56,7 +56,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) startScan() else showError("没有相机权限，无法扫码。可以手动输入电脑端显示的配对地址和配对码。")
+        if (granted) startScan() else showError(getString(R.string.main_error_no_camera))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -142,7 +142,7 @@ class MainActivity : AppCompatActivity() {
         scanLauncher.launch(
             ScanOptions()
                 .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                .setPrompt("对准电脑屏幕上的二维码")
+                .setPrompt(getString(R.string.main_scan_prompt))
                 .setBeepEnabled(false)
                 .setOrientationLocked(false),
         )
@@ -153,7 +153,7 @@ class MainActivity : AppCompatActivity() {
         if (target == null) {
             // 扫到的不是配对地址（或者不完整）：填进输入框让用户检查、补全。
             binding.addressInput.setText(text)
-            showError("扫到的内容不是配对地址。请手动输入，或扫描电脑端显示的二维码。")
+            showError(getString(R.string.main_error_not_pair_url))
             return
         }
         openSession(target, null)
@@ -162,7 +162,7 @@ class MainActivity : AppCompatActivity() {
     private fun onPasteClicked() {
         val clip = getSystemService(ClipboardManager::class.java).primaryClip
         val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()?.trim().orEmpty()
-        if (text.isEmpty()) return showError("剪贴板里没有文字。")
+        if (text.isEmpty()) return showError(getString(R.string.main_error_clip_empty))
         binding.addressInput.setText(text)
         val target = parse(text, showError = true) ?: return
         openSession(target, null)
@@ -185,20 +185,20 @@ class MainActivity : AppCompatActivity() {
                 guest = guest.ifEmpty { null },
             )
         } catch (e: ConnectTargetException) {
-            if (showError) showError(e.message ?: "地址格式不对。")
+            if (showError) showError(SessionTexts.connectTargetError(this, e))
             null
         }
     }
 
     private fun onConnectClicked() {
         val address = binding.addressInput.text?.toString()?.trim().orEmpty()
-        if (address.isEmpty()) return showError("请扫描二维码，或输入电脑端显示的信令地址。")
+        if (address.isEmpty()) return showError(getString(R.string.main_error_address_empty))
         val target = parse(address, showError = true) ?: return
         val codeText = binding.codeInput.text?.toString()?.trim().orEmpty()
         val code = if (codeText.isEmpty()) {
             null
         } else {
-            PairingCode.normalize(codeText) ?: return showError("配对码是 6 位数字。")
+            PairingCode.normalize(codeText) ?: return showError(getString(R.string.main_error_pair_code))
         }
         openSession(target, code)
     }
@@ -211,13 +211,13 @@ class MainActivity : AppCompatActivity() {
         when (ConnectTargetParser.cleartextUse(target)) {
             CleartextUse.ALLOWED -> startSession(target, pairingCode)
             CleartextUse.REFUSED_PUBLIC_ADDRESS ->
-                showError("明文连接只能用于局域网地址。跨网络请使用 https:// 开头的配对地址。")
+                showError(getString(R.string.main_error_cleartext_wan))
             CleartextUse.CONFIRM_HOSTNAME ->
                 MaterialAlertDialogBuilder(this)
-                    .setTitle(SessionTexts.CLEARTEXT_HOSTNAME_TITLE)
-                    .setMessage(SessionTexts.cleartextHostnameWarning(target.hostPort))
-                    .setPositiveButton("仍然连接") { _, _ -> startSession(target, pairingCode) }
-                    .setNegativeButton("取消", null)
+                    .setTitle(SessionTexts.cleartextHostnameTitle(this))
+                    .setMessage(SessionTexts.cleartextHostnameWarning(this, target.hostPort))
+                    .setPositiveButton(getString(R.string.main_cleartext_proceed)) { _, _ -> startSession(target, pairingCode) }
+                    .setNegativeButton(getString(R.string.common_cancel), null)
                     .show()
         }
     }
@@ -225,7 +225,7 @@ class MainActivity : AppCompatActivity() {
     private fun startSession(target: ConnectTarget, pairingCode: String?) {
         val refused = SessionManager.connect(this, target, pairingCode)
         if (refused != null) {
-            showError(refusalText(refused) { SessionTexts.cooldown(it, target) })
+            showError(refusalText(refused) { SessionTexts.cooldown(this, it, target) })
             return
         }
         // 不把配对码留在输入框里。
@@ -236,7 +236,7 @@ class MainActivity : AppCompatActivity() {
     private fun openLoopback(withToken: Boolean) {
         val refused = LoopbackHost.connect(this, withToken)
         if (refused != null) {
-            showError(refusalText(refused) { SessionTexts.cooldownWithBypass(it, LOOPBACK_BYPASS_HINT) })
+            showError(refusalText(refused) { SessionTexts.cooldownWithBypass(this, it, getString(R.string.main_loopback_bypass_hint)) })
             return
         }
         openRemoteScreen()
@@ -250,7 +250,7 @@ class MainActivity : AppCompatActivity() {
 
     /** 连接没有发起的原因。[cooldownText] 写冷却的说明：冷却是哪一种、还要等多久，由调用方按连接的方式来写。 */
     private fun refusalText(refused: SessionManager.Refused, cooldownText: (PairCooldown) -> String): String = when (refused) {
-        SessionManager.Refused.Busy -> "已经有一个连接在进行，请先断开它。"
+        SessionManager.Refused.Busy -> getString(R.string.main_refused_busy)
         is SessionManager.Refused.CoolingDown -> cooldownText(refused.cooldown)
     }
 
@@ -269,15 +269,15 @@ class MainActivity : AppCompatActivity() {
         val name = row.findViewById<TextView>(R.id.recent_name)
         val detail = row.findViewById<TextView>(R.id.recent_detail)
         val address = row.findViewById<TextView>(R.id.recent_address)
-        name.text = target.name.ifEmpty { "未命名的电脑" }
-        detail.text = "房间 ${target.room}"
+        name.text = target.name.ifEmpty { getString(R.string.main_device_unnamed) }
+        detail.text = getString(R.string.main_recent_room, target.room)
         address.text = target.address
 
         fun reconnect() {
             val parsed = try {
                 ConnectTargetParser.parse(target.address, room = target.room, deviceName = settings.deviceName, guest = target.guest)
             } catch (e: ConnectTargetException) {
-                showError(e.message ?: "地址格式不对。")
+                showError(SessionTexts.connectTargetError(this, e))
                 return
             }
             // 历史记录里不保存配对码和令牌：连上之后会要求输入电脑屏幕上显示的配对码。
@@ -289,13 +289,13 @@ class MainActivity : AppCompatActivity() {
         // 长按删除这条记录。
         row.setOnLongClickListener {
             MaterialAlertDialogBuilder(this)
-                .setTitle("删除这条记录？")
+                .setTitle(getString(R.string.main_recent_delete_confirm))
                 .setMessage(target.address)
-                .setPositiveButton("删除") { _, _ ->
+                .setPositiveButton(getString(R.string.main_delete)) { _, _ ->
                     settings.removeRecentTarget(target)
                     renderRecent()
                 }
-                .setNegativeButton("取消", null)
+                .setNegativeButton(getString(R.string.common_cancel), null)
                 .show()
             true
         }
@@ -319,7 +319,5 @@ class MainActivity : AppCompatActivity() {
         /** PixieBridge 启动本界面时带的标记：会话结束后自动回宿主（对话页）。 */
         const val EXTRA_FROM_PIXIE = "com.pixie.app.FROM_PIXIE"
 
-        /** 本地回环宿主不是真实的电脑，没有二维码可扫：点一下按钮就是不受暂停影响的令牌方式。 */
-        private const val LOOPBACK_BYPASS_HINT = "点一下「本地回环测试」也可以：带令牌的方式不受这次暂停影响。"
     }
 }

@@ -45,7 +45,7 @@ class SettingsActivity : AppCompatActivity() {
     /** 只在用户主动点「开启通知权限」时申请（Android 13+）。 */
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         rebuild()
-        if (!granted) toast("没有通知权限，通知栏里不会显示连接状态和「断开」按钮。")
+        if (!granted) toast(getString(R.string.settings_error_no_notification))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -228,7 +228,7 @@ class SettingsActivity : AppCompatActivity() {
                     if (picked != current) onPick(picked)
                     dialog.dismiss()
                 }
-                .setNegativeButton("取消", null)
+                .setNegativeButton(getString(R.string.common_cancel), null)
                 .show()
         }
         list.addView(row)
@@ -314,24 +314,24 @@ class SettingsActivity : AppCompatActivity() {
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.pref_device_name)
             .setView(container)
-            .setPositiveButton("保存") { _, _ ->
+            .setPositiveButton(getString(R.string.settings_save)) { _, _ ->
                 settings.deviceName = input.text?.toString()?.trim().orEmpty()
                 rebuild()
                 changed()
             }
-            .setNegativeButton("取消", null)
+            .setNegativeButton(getString(R.string.common_cancel), null)
             .show()
         input.requestFocus()
     }
 
     private fun confirmClearRecent() {
         MaterialAlertDialogBuilder(this)
-            .setMessage("清除最近连接的记录？")
-            .setPositiveButton("清除") { _, _ ->
+            .setMessage(R.string.settings_clear_confirm)
+            .setPositiveButton(getString(R.string.settings_clear_ok)) { _, _ ->
                 for (target in settings.recentTargets) settings.removeRecentTarget(target)
                 toast(getString(R.string.pref_cleared))
             }
-            .setNegativeButton("取消", null)
+            .setNegativeButton(getString(R.string.common_cancel), null)
             .show()
     }
 

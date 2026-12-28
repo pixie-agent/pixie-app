@@ -148,6 +148,7 @@ class RemoteActivity : AppCompatActivity() {
         now = SystemClock::uptimeMillis,
         refresh = { updateChip() },
         schedule = { delayMs, run -> binding.root.postDelayed(run, delayMs) },
+        label = { SessionTexts.videoLevelLabel(this, it) },
     )
 
     private var frameScheduled = false
@@ -782,20 +783,20 @@ class RemoteActivity : AppCompatActivity() {
     private fun updateChip() {
         val s = state
         val c = controller ?: return
-        var text = SessionTexts.progress(s)
+        var text = SessionTexts.progress(this, s)
         if (s.phase == SessionPhase.PAIRED) {
             // 电脑端的权限/采集提示是常驻的：只要活着就顶掉「已连接」和它的消失逻辑，
             // 电脑端发 *-restored 清掉之后自然回到原来的样子（见 SessionController.hostNotices）。
             val hostNotice = SessionTexts.hostNotice(this, c.hostNotices.value)
             text = when {
                 hostNotice.isNotEmpty() -> hostNotice
-                chipShownAt >= 0 && SystemClock.uptimeMillis() - chipShownAt < CHIP_LINGER_MS -> "已连接"
+                chipShownAt >= 0 && SystemClock.uptimeMillis() - chipShownAt < CHIP_LINGER_MS -> getString(R.string.remote_chip_connected)
                 else -> ""
             }
         } else if (s.phase == SessionPhase.PAUSED) {
             text = pausedText()
         } else if (s.phase == SessionPhase.AWAITING_PAIR && c.needsPairingCode) {
-            text = SessionTexts.NEED_PAIR_CODE
+            text = SessionTexts.needPairCode(this)
         }
         // 自动画质刚换过档：提示条先说这件事，两三秒后再显示原来的（见 VideoLevelUi）。
         // 必须在这里问：notice() 先看这一次的状态再回答，换档之后这一次画的就是提示。
@@ -828,7 +829,7 @@ class RemoteActivity : AppCompatActivity() {
         val video = controller?.mapper?.video
         val size = if (video != null && video.isKnown) "${video.displayWidth}×${video.displayHeight}" else "—"
         val rtt = state.roundTripMs?.let { "$it ms" } ?: "—"
-        return "延迟 $rtt · $size"
+        return getString(R.string.remote_chip_latency, rtt, size)
     }
 
     private fun onChipClicked() {
@@ -890,13 +891,13 @@ class RemoteActivity : AppCompatActivity() {
                 keyboard()?.tapModifier(mod)
             }.also { modifierButtons[mod] = it }
         }
-        lockLeftButton = key("锁定左键") {
+        lockLeftButton = key(getString(R.string.remote_lock_left)) {
             val pipeline = controller?.pipeline ?: return@key
             lockLeftButton.checked = pipeline.setLeftButtonLock(!pipeline.isLeftButtonLocked)
         }
         // 「键盘」不在 panelKeys 里：它不看此刻能不能给电脑发输入（toggleIme 自己看）。
         keyboardButton = KeyButton(this).apply {
-            text = "键盘"
+            text = getString(R.string.remote_keyboard)
             contentDescription = getString(R.string.remote_keyboard)
             minHeight = dpInt(PANEL_KEY_DP)
             setOnClickListener {
@@ -911,8 +912,8 @@ class RemoteActivity : AppCompatActivity() {
             panelRowsKeys,
             listOf(
                 lockLeftButton,
-                key("右键") { controller?.pipeline?.click(MouseButton.RIGHT) },
-                key("中键") { controller?.pipeline?.click(MouseButton.MIDDLE) },
+                key(getString(R.string.remote_right_click)) { controller?.pipeline?.click(MouseButton.RIGHT) },
+                key(getString(R.string.remote_middle_click)) { controller?.pipeline?.click(MouseButton.MIDDLE) },
                 keyboardButton,
             ),
         )
@@ -1086,9 +1087,17 @@ class RemoteActivity : AppCompatActivity() {
         val menu = popup.menu
         popup.setForceShowIcon(false)
 
-        menu.add(0, MENU_TOUCH_MODE, 0, if (settings.touchMode == TouchMode.TRACKPAD) "触控模式：触控板" else "触控模式：绝对定位")
-        val fit = menu.addSubMenu(0, MENU_FIT_GROUP, 1, "画面比例")
-        for ((mode, title) in listOf(FitMode.FIT to "保持比例，完整显示", FitMode.STRETCH to "拉伸填满", FitMode.CROP to "保持比例，裁剪填满")) {
+        menu.add(
+            0, MENU_TOUCH_MODE, 0,
+            if (settings.touchMode == TouchMode.TRACKPAD) getString(R.string.remote_menu_touch_trackpad)
+            else getString(R.string.remote_menu_touch_absolute),
+        )
+        val fit = menu.addSubMenu(0, MENU_FIT_GROUP, 1, getString(R.string.pref_fit_mode))
+        for ((mode, title) in listOf(
+                FitMode.FIT to getString(R.string.pref_fit_fit),
+                FitMode.STRETCH to getString(R.string.remote_menu_fit_stretch),
+                FitMode.CROP to getString(R.string.pref_fit_crop),
+            )) {
             fit.add(MENU_FIT_GROUP, MENU_FIT_FIRST + mode.ordinal, 0, title).apply {
                 isCheckable = true
                 isChecked = settings.fitMode == mode
@@ -1099,7 +1108,7 @@ class RemoteActivity : AppCompatActivity() {
         if (s.supportsQuality) {
             // 勾选和标题显示宿主当前实际使用的档位（电脑那边也能改），宿主还没报告过时才显示本机的偏好。
             val current = s.quality ?: settings.quality
-            val quality = menu.addSubMenu(0, MENU_QUALITY_GROUP, 2, videoLevel.menuTitle("画质：${qualityLabel(current)}", s, current))
+            val quality = menu.addSubMenu(0, MENU_QUALITY_GROUP, 2, videoLevel.menuTitle(getString(R.string.remote_menu_quality_prefix, qualityLabel(current)), s, current))
             for (level in QualityLevel.entries) {
                 quality.add(MENU_QUALITY_GROUP, MENU_QUALITY_FIRST + level.ordinal, 0, qualityLabel(level)).apply {
                     isCheckable = true
@@ -1111,7 +1120,7 @@ class RemoteActivity : AppCompatActivity() {
         var order = 3
         if (s.supportsDisplaySwitch) {
             val displays = s.host?.displays.orEmpty()
-            val display = menu.addSubMenu(0, MENU_DISPLAY_GROUP, order++, "显示器")
+            val display = menu.addSubMenu(0, MENU_DISPLAY_GROUP, order++, getString(R.string.remote_menu_display))
             for (d in displays) {
                 display.add(MENU_DISPLAY_GROUP, MENU_DISPLAY_FIRST + d.index, 0, displayLabel(d.name, d.index, d.width, d.height)).apply {
                     isCheckable = true
@@ -1121,14 +1130,14 @@ class RemoteActivity : AppCompatActivity() {
             display.setGroupCheckable(MENU_DISPLAY_GROUP, true, true)
         }
         if (s.supportsClipboard) {
-            menu.add(0, MENU_SEND_CLIPBOARD, order++, "把手机剪贴板发到电脑")
+            menu.add(0, MENU_SEND_CLIPBOARD, order++, getString(R.string.remote_menu_send_clipboard))
         }
-        menu.add(0, MENU_LOCK_LANDSCAPE, order++, "锁定横屏").apply {
+        menu.add(0, MENU_LOCK_LANDSCAPE, order++, getString(R.string.remote_menu_lock_landscape)).apply {
             isCheckable = true
             isChecked = settings.orientation == OrientationMode.LANDSCAPE
         }
         menu.add(0, MENU_SETTINGS, order++, getString(R.string.settings_title))
-        menu.add(0, MENU_DISCONNECT, order++, "断开连接")
+        menu.add(0, MENU_DISCONNECT, order++, getString(R.string.remote_menu_disconnect))
 
         popup.setOnMenuItemClickListener { item ->
             val id = item.itemId
@@ -1184,13 +1193,14 @@ class RemoteActivity : AppCompatActivity() {
     )
 
     private fun displayLabel(name: String?, index: Int, width: Int, height: Int): String =
-        "${name?.takeIf { it.isNotBlank() } ?: "显示器"} · ${width}×${height}".let { if (index > 0) "[$index] $it" else it }
+        getString(R.string.remote_display_entry, name?.takeIf { it.isNotBlank() } ?: getString(R.string.remote_display_unnamed), width, height)
+            .let { if (index > 0) "[$index] $it" else it }
 
     private fun confirmDisconnect() {
         MaterialAlertDialogBuilder(this)
-            .setMessage("断开与电脑的连接？")
-            .setPositiveButton("断开") { _, _ -> SessionManager.disconnect() }
-            .setNegativeButton("取消", null)
+            .setMessage(R.string.remote_disconnect_confirm)
+            .setPositiveButton(R.string.remote_disconnect_ok) { _, _ -> SessionManager.disconnect() }
+            .setNegativeButton(R.string.common_cancel, null)
             .show()
     }
 
@@ -1786,7 +1796,7 @@ class RemoteActivity : AppCompatActivity() {
             )
         }
         val layout = TextInputLayout(context).apply {
-            hint = "配对码"
+            hint = context.getString(R.string.remote_pair_code_hint)
             setPadding(0, dpInt(12f), 0, 0)
         }
         val input = TextInputEditText(context).apply {
@@ -1853,7 +1863,7 @@ class RemoteActivity : AppCompatActivity() {
         val raw = pairingInput?.text?.toString()?.trim().orEmpty()
         val code = PairingCode.normalize(raw)
         if (code == null) {
-            pairingLayout?.error = "请输入电脑屏幕上显示的 6 位数字"
+            pairingLayout?.error = getString(R.string.remote_pair_code_empty)
             return
         }
         // 宿主暂停接受配对码期间（协议第 6 节）不把配对码发出去：先告诉用户还要等多久。
@@ -1873,7 +1883,7 @@ class RemoteActivity : AppCompatActivity() {
     private fun refreshPairError() {
         val layout = pairingLayout ?: return
         val reason = controller?.pairError?.value
-        layout.error = if (state.pairError != null) SessionTexts.pairError(reason, state.attemptsLeft) else null
+        layout.error = if (state.pairError != null) SessionTexts.pairError(this, reason, state.attemptsLeft) else null
     }
 
     /** [busy] 为 true：已经发出配对请求，等宿主回应，期间不允许重复提交。 */
@@ -1900,7 +1910,7 @@ class RemoteActivity : AppCompatActivity() {
     private fun showEndDialog(s: SessionState) {
         val dialog = MaterialAlertDialogBuilder(this)
             .setTitle(R.string.remote_disconnected_title)
-            .setMessage(SessionTexts.endReason(s))
+            .setMessage(SessionTexts.endReason(this, s))
             .setPositiveButton(R.string.remote_reconnect) { _, _ -> reconnect() }
             .setNegativeButton(R.string.remote_close) { _, _ -> closeAfterEnd() }
             .setOnCancelListener { closeAfterEnd() }
@@ -1936,7 +1946,7 @@ class RemoteActivity : AppCompatActivity() {
                     return
                 }
                 button.isEnabled = false
-                button.text = getString(R.string.remote_reconnect_cooldown, SessionTexts.waitText(cooldown.remainingMs))
+                button.text = getString(R.string.remote_reconnect_cooldown, SessionTexts.waitText(this, cooldown.remainingMs))
                 // 剩余不到一分钟时按秒显示，要勤刷新；按分钟显示时不用。
                 view.postDelayed(this, if (cooldown.remainingMs < 60_000L) 250L else 5_000L)
             }
@@ -1962,8 +1972,8 @@ class RemoteActivity : AppCompatActivity() {
         // 用户可能刚在电脑上重置了配对码：连接页输入框里没有，所以只沿用这次运行里验证过的。
         when (val refused = SessionManager.connect(this, c.target, code, c.linkFactory)) {
             null -> Unit
-            SessionManager.Refused.Busy -> toast("已经有一个连接在进行。")
-            is SessionManager.Refused.CoolingDown -> toast(SessionTexts.cooldown(refused.cooldown, c.target))
+            SessionManager.Refused.Busy -> toast(getString(R.string.remote_refused_busy))
+            is SessionManager.Refused.CoolingDown -> toast(SessionTexts.cooldown(this, refused.cooldown, c.target))
         }
     }
 
@@ -1979,10 +1989,10 @@ class RemoteActivity : AppCompatActivity() {
         val clip = getSystemService(ClipboardManager::class.java).primaryClip
         val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)
             ?.coerceToText(this)?.toString().orEmpty()
-        if (text.isEmpty()) return toast("手机剪贴板里没有文字。")
-        if (text == lastReceivedClipboard) return toast("这段文字就是从电脑同步过来的，不用再发。")
+        if (text.isEmpty()) return toast(getString(R.string.remote_clipboard_empty))
+        if (text == lastReceivedClipboard) return toast(getString(R.string.remote_clipboard_echo))
         c.sendClipboard(text)
-        toast("已发送到电脑（${text.length} 字）。")
+        toast(getString(R.string.remote_clipboard_sent, text.length))
     }
 
     private fun onClipboardFromHost(text: String) {

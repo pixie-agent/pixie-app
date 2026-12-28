@@ -162,6 +162,9 @@ class SessionDriver(
         /** 宿主发来的、按 code 认识的说明性 error（不断开会话）：界面层把 code 翻译成本地语言，不解析 message 字段。 */
         fun onHostErrorNotice(code: String) {}
 
+        /** 本端自己发的、按 code 翻译的提示（i18n：文字在界面层取资源）。code 认不出时界面层忽略。 */
+        fun onCodedNotice(code: String, args: List<String>) {}
+
         /** 宿主同步过来的剪贴板文字。 */
         fun onClipboard(text: String)
 
@@ -430,7 +433,7 @@ class SessionDriver(
         }
         when (message) {
             is SignalMessage.Welcome -> {
-                checkProtoVersion(message.proto, "信令服务")
+                checkProtoVersion(message.proto, "signal")
                 val host = message.peers.any { it.id == Proto.HOST_PEER_ID }
                 env.log("welcome: id=${message.id} proto=${message.proto} server=${message.server} hostPresent=$host")
                 cancel(welcomeTimer)
@@ -505,8 +508,9 @@ class SessionDriver(
 
     private fun checkProtoVersion(proto: Int?, who: String) {
         // 协议 14 第 3 点：对端版本更新时提示升级，并按 v2 尽力工作。
+        // [who] 是机器码（"signal"/"host"），界面层翻成本地语言（i18n）。
         if (proto != null && proto > Proto.VERSION) {
-            listener.onNotice("$who 使用的协议版本较新（v$proto），请更新本应用。目前按 v${Proto.VERSION} 尽力连接。")
+            listener.onCodedNotice("proto-newer", listOf(who, proto.toString(), Proto.VERSION.toString()))
         }
     }
 
@@ -855,7 +859,7 @@ class SessionDriver(
             abort(EndCause.UNSUPPORTED_VERSION, "paired-proto-$proto")
             return
         }
-        checkProtoVersion(proto, "电脑端")
+        checkProtoVersion(proto, "host")
         env.log("host proof verified; paired: session=${message.session} control=${message.control} features=${message.features}")
         cancel(pairTimer)
         pairTimer = null

@@ -7,6 +7,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import com.p2pscreen.app.BuildConfig
+import com.p2pscreen.app.R
 import com.p2pscreen.app.debug.DebugHooks
 import com.p2pscreen.app.settings.AppSettings
 import com.p2pscreen.core.geometry.CoordinateMapper
@@ -132,6 +133,15 @@ class SessionController(
 
         override fun onNotice(text: String) {
             noticeEmitter.tryEmit(Notice(text))
+        }
+
+        override fun onCodedNotice(code: String, args: List<String>) {
+            // 本端自己发的提示，按 code 取本地语言（i18n）；认不出的 code 忽略。
+            if (code != "proto-newer") return
+            val who = appContext.getString(if (args.getOrNull(0) == "signal") R.string.who_signal else R.string.who_host)
+            val proto = args.getOrNull(1)?.toIntOrNull() ?: return
+            val mine = args.getOrNull(2)?.toIntOrNull() ?: Proto.VERSION
+            noticeEmitter.tryEmit(Notice(appContext.getString(R.string.notice_proto_newer, who, proto, mine)))
         }
 
         override fun onHostErrorNotice(code: String) {

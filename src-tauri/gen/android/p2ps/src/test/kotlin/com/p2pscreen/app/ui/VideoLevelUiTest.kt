@@ -23,6 +23,10 @@ class VideoLevelUiTest {
         now = { now },
         refresh = { refreshed += now },
         schedule = { delayMs, run -> scheduled += delayMs to run },
+        // i18n 后档位标签从外面给（生产环境是 SessionTexts.videoLevelLabel）；测试里按同样的规则拼。
+        label = { v ->
+            if (v.width * 9 == v.height * 16) "${v.height}p ${v.fps} 帧" else "${v.width}×${v.height} ${v.fps} 帧"
+        },
     )
 
     private val top = VideoInfo(1920, 1080, 30)
