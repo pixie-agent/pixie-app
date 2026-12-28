@@ -33,3 +33,7 @@ src-tauri/target/
 *.njsproj
 *.sln
 *.sw?
+
+# workspace-local cargo target-dir override for the shared cargo-target
+# switch; ignore only this file so other .cargo configs can still be committed
+/.cargo/config.toml
