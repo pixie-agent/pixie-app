@@ -578,8 +578,17 @@ async fn set_active_workspace(
 async fn set_engine_model_config(
     engine: String,
     config: HashMap<String, String>,
+    app: AppHandle,
 ) -> Result<(), String> {
     engine::set_engine_model_config(&engine, config);
+    if engine == "builtin" {
+        // Story E: the model picker follows the catalog, so a saved model
+        // configuration refreshes it at once — the cached catalog is dropped
+        // and the picker is told to ask again — without restarting the engine
+        // or the app.
+        engine::builtin::invalidate_model_catalog();
+        let _ = app.emit("pixie-model-config-changed", engine);
+    }
     Ok(())
 }
 
@@ -925,9 +934,12 @@ async fn probe_engine(engine: String) -> Result<EngineStatusResponse, String> {
 }
 
 #[tauri::command]
-async fn list_models(engine: String) -> Result<Vec<serde_json::Value>, String> {
-    log::info!("[list_models] called for engine={engine}");
-    let models = engine::list_models(&engine).await;
+async fn list_models(
+    engine: String,
+    refresh: Option<bool>,
+) -> Result<Vec<serde_json::Value>, String> {
+    log::info!("[list_models] called for engine={engine} refresh={refresh:?}");
+    let models = engine::list_models(&engine, refresh.unwrap_or(false)).await;
     log::info!(
         "[list_models] engine={engine} returned {} models",
         models.len()

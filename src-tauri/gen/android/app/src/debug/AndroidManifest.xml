@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug 变体专用覆盖层（合并进 debug APK 的 manifest，release 不含此文件）：
+     放行明文 http，QA 在模拟器里用 http://10.0.2.2:<port> 连宿主机的 mock.py。
+     注意：本项目 release 包同样按 build.gradle.kts 的 manifestPlaceholders 显式
+     允许明文（远程办公局域网配对 http://<ip>:<端口>/pair 与 ws:// 信令、用户自填的
+     http:// 模型网关都依赖它，scripts/check-android-cleartext.sh 在发布 CI 守住），
+     本覆盖层不改变 release 行为，只是让 debug 对 mock 场景的明文需求有独立依据。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:usesCleartextTraffic="true" />
+</manifest>

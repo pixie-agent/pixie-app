@@ -807,21 +807,185 @@ pub async fn check_available() -> EngineStatus {
     )
 }
 
-/// List available models. For the builtin engine, we expose a single
-/// "default" model option. The actual model ID comes from the configuration
-/// (see [`model_source`]) or is the built-in default.
-pub async fn list_models() -> Vec<(String, String)> {
-    vec![("builtin".to_string(), default_model_label())]
+// ---------------------------------------------------------------------------
+// Model catalog
+// ---------------------------------------------------------------------------
+
+/// How long a fetched user catalog stays cached (story E: 60 s, keyed by the
+/// configuration it was fetched for; a Settings save drops it).
+#[cfg(not(test))]
+const CATALOG_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(test)]
+const CATALOG_TTL: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Network budget for one catalog request; past it the catalog counts as
+/// failed — the picker stays hidden, nothing surfaces as an error.
+#[cfg(not(test))]
+const CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+#[cfg(test)]
+const CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The `anthropic-version` the catalog request carries — the same value the
+/// chat requests send (pixie-pi's private `ANTHROPIC_VERSION`).
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// The configuration a cached catalog was fetched against. Serving one
+/// configuration's catalog for another would show models the current
+/// endpoint never listed, so a cache lookup requires an exact match.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct CatalogKey {
+    source: ModelSource,
+    base_url: Option<String>,
+    api_key: String,
 }
 
-/// Label of the single "default" option, naming where the model comes from.
-fn default_model_label() -> String {
+impl CatalogKey {
+    fn of(config: &ResolvedModel) -> Self {
+        Self {
+            source: config.source,
+            base_url: config.base_url.clone(),
+            api_key: config.api_key.clone(),
+        }
+    }
+}
+
+/// The last successfully fetched catalog of the user's own endpoint.
+struct CachedCatalog {
+    key: CatalogKey,
+    fetched_at: std::time::Instant,
+    models: Vec<(String, String)>,
+}
+
+fn catalog_cache() -> &'static std::sync::Mutex<Option<CachedCatalog>> {
+    static CACHE: std::sync::Mutex<Option<CachedCatalog>> = std::sync::Mutex::new(None);
+    &CACHE
+}
+
+/// The user changed their model configuration (a Settings save, which reaches
+/// [`crate::set_engine_model_config`]): drop the cached catalog so the next
+/// `list_models` fetches afresh. No engine or app restart involved.
+pub fn invalidate_model_catalog() {
+    if let Ok(mut cache) = catalog_cache().lock() {
+        *cache = None;
+    }
+}
+
+/// What the user can pick from, per source:
+///
+/// - nothing configured → none — the picker stays hidden;
+/// - a gateway key → the single alias the key was issued with (a real gateway
+///   directory would be a cross-repo contract change; ≤1 hides the picker);
+/// - the user's own endpoint → what `GET {BASE_URL}/v1/models` lists, deduped.
+///   A request that fails, times out, or answers without a model list counts
+///   as no models: the picker stays hidden and nothing surfaces as an error
+///   (fail-closed — the chat itself is untouched).
+///
+/// Successes are cached for [`CATALOG_TTL`]; `refresh` skips the cache (the
+/// app coming back to the foreground uses it to re-check once, lazily — no
+/// polling).
+pub async fn list_models(refresh: bool) -> Vec<(String, String)> {
     let config = resolve_config();
     match config.source {
-        ModelSource::User => format!("Default (custom: {})", config.model),
-        ModelSource::Gateway => format!("Default (model gateway: {})", config.model),
-        ModelSource::Missing => "Default (not configured)".to_string(),
+        ModelSource::Missing => Vec::new(),
+        ModelSource::Gateway => {
+            let alias = config.model.clone();
+            vec![(alias.clone(), alias)]
+        }
+        ModelSource::User => user_catalog(&config, refresh).await,
     }
+}
+
+/// The user's own endpoint: the cached catalog when it is fresh and was
+/// fetched for exactly this configuration, otherwise a fetch.
+async fn user_catalog(config: &ResolvedModel, refresh: bool) -> Vec<(String, String)> {
+    let key = CatalogKey::of(config);
+    if !refresh {
+        if let Ok(cache) = catalog_cache().lock() {
+            if let Some(cached) = cache.as_ref() {
+                if cached.key == key && cached.fetched_at.elapsed() < CATALOG_TTL {
+                    return cached.models.clone();
+                }
+            }
+        }
+    }
+    let models = fetch_catalog(config).await;
+    if !models.is_empty() {
+        // Only successes are cached: an empty or failed listing must not keep
+        // the picker hidden past the next refresh trigger.
+        if let Ok(mut cache) = catalog_cache().lock() {
+            *cache = Some(CachedCatalog {
+                key,
+                fetched_at: std::time::Instant::now(),
+                models: models.clone(),
+            });
+        }
+    }
+    models
+}
+
+/// `GET {BASE_URL}/v1/models`, authenticated like a chat request (`x-api-key`
+/// + `anthropic-version`). Anything but a 2xx JSON reply with a `data` array
+/// of model ids — unreachable, slow, 404/405, not JSON, no list — is an empty
+/// catalog: the upstream may simply not support listing models.
+async fn fetch_catalog(config: &ResolvedModel) -> Vec<(String, String)> {
+    let base_url = config
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|base| !base.is_empty())
+        .unwrap_or(DEFAULT_BASE_URL);
+    let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(CATALOG_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let request = client
+        .get(&url)
+        .header("x-api-key", &config.api_key)
+        .header("anthropic-version", ANTHROPIC_VERSION);
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(err) => {
+            log::warn!("[builtin] model catalog request failed: {err}");
+            return Vec::new();
+        }
+    };
+    if !response.status().is_success() {
+        log::warn!("[builtin] model catalog: HTTP {}", response.status());
+        return Vec::new();
+    }
+    let body: serde_json::Value = match response.json().await {
+        Ok(body) => body,
+        Err(err) => {
+            log::warn!("[builtin] model catalog reply is not JSON: {err}");
+            return Vec::new();
+        }
+    };
+    let Some(entries) = body.get("data").and_then(|data| data.as_array()) else {
+        log::warn!("[builtin] model catalog reply carries no data array");
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut models = Vec::new();
+    for entry in entries {
+        let Some(id) = entry
+            .get("id")
+            .and_then(|id| id.as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        models.push((id.to_string(), id.to_string()));
+    }
+    log::info!(
+        "[builtin] model catalog: {} model(s) listed by {base_url}",
+        models.len()
+    );
+    models
 }
 
 pub fn engine_display_name() -> &'static str {
@@ -1000,23 +1164,26 @@ mod tests {
     use serde_json::json;
     use std::path::PathBuf;
 
-    /// Puts everything back: no model config, no gateway key, real environment.
+    /// Puts everything back: no model config, no gateway key, real environment,
+    /// no cached model catalog.
     struct CleanUp;
     impl Drop for CleanUp {
         fn drop(&mut self) {
             set_test_env(&[]);
             pixie_gateway::reset_for_test(None, None, None);
             set_engine_model_config("builtin", HashMap::new());
+            invalidate_model_catalog();
         }
     }
 
     /// Take the shared model-config lock and start from "nothing configured":
-    /// no custom model, an empty environment and no gateway key.
+    /// no custom model, an empty environment, no gateway key, no cached catalog.
     fn fresh() -> (std::sync::MutexGuard<'static, ()>, CleanUp) {
         let guard = crate::engine::shared::lock_model_configs_for_tests();
         set_engine_model_config("builtin", HashMap::new());
         set_test_env(&[]);
         pixie_gateway::reset_for_test(None, None, None);
+        invalidate_model_catalog();
         (guard, CleanUp)
     }
 
@@ -1170,11 +1337,11 @@ mod tests {
                 nothing.error
             );
             assert_eq!(probe_engine("builtin").await.auth_state, AuthState::Unknown);
-            assert_eq!(
-                list_models().await[0].1,
-                "Default (not configured)",
+            // Nothing configured: no catalog, nothing to pick from.
+            assert!(
+                list_models(false).await.is_empty(),
                 "{:?}",
-                list_models().await
+                list_models(false).await
             );
 
             pixie_gateway::set_current(Some(gateway_cfg(
@@ -1186,17 +1353,19 @@ mod tests {
             let probed = probe_engine("builtin").await;
             assert!(probed.available);
             assert_eq!(probed.auth_state, AuthState::Ready);
+            // The gateway supplies exactly one alias — one model is no choice.
             assert_eq!(
-                list_models().await[0].1,
-                "Default (model gateway: standard)"
+                list_models(false).await,
+                vec![("standard".to_string(), "standard".to_string())]
             );
 
+            // The user's own configuration wins. With a base URL nothing can
+            // answer, the listing counts as failed: still no models, and the
+            // failure stays between the engine and the log.
+            set_test_env(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")]);
             custom_config(&[("ANTHROPIC_API_KEY", "sk-user")]);
             assert_eq!(probe_engine("builtin").await.auth_state, AuthState::Ready);
-            assert_eq!(
-                list_models().await[0].1,
-                format!("Default (custom: {DEFAULT_MODEL})")
-            );
+            assert!(list_models(false).await.is_empty());
         });
     }
 
@@ -2126,6 +2295,239 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // The model catalog (story E): per source, deduped, cached, fail-closed
+    // -----------------------------------------------------------------------
+
+    /// A stand-in for the user's own endpoint: answers `GET /v1/models` with
+    /// the next scripted body (a `!<status>` prefix sends that status with an
+    /// empty JSON object) and counts the requests it saw. A scripted `None`
+    /// holds the connection without answering, so the client hits its timeout.
+    async fn catalog_server(
+        script: Vec<Option<&'static str>>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hits_for_task = hits.clone();
+        tokio::spawn(async move {
+            for reply in script {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                hits_for_task.fetch_add(1, Ordering::SeqCst);
+                // Drain the request (a GET is headers only) so it can be sent.
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    if n == 0 || chunk[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let response = match reply {
+                    None => {
+                        // Keep the socket open without answering: the client
+                        // must run into its timeout, not see a closed socket.
+                        let _ = tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                        continue;
+                    }
+                    Some(status_body) => match status_body.strip_prefix('!') {
+                        Some(status) => format!(
+                            "HTTP/1.1 {status} No\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                        ),
+                        None => format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{status_body}"
+                        ),
+                    },
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+            // Script done: the listener drops, any further request is refused.
+        });
+        (base, hits)
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Nothing configured: no models at all. An empty catalog is what keeps
+    /// the picker hidden — and it is today's default view (E1).
+    #[test]
+    fn nothing_configured_lists_no_models() {
+        let (_guard, _clean) = fresh();
+        runtime().block_on(async {
+            assert!(list_models(false).await.is_empty());
+        });
+    }
+
+    /// A gateway key carries one model alias: that alias is the whole catalog
+    /// (a real gateway directory would be a cross-repo contract change). One
+    /// model still means "no choice" for the picker.
+    #[test]
+    fn a_gateway_key_lists_its_single_alias() {
+        let (_guard, _clean) = fresh();
+        runtime().block_on(async {
+            let mut cfg = gateway_cfg("https://gateway.example", "gw_test_alias_000000");
+            cfg.model = "mini-max-m4".to_string();
+            pixie_gateway::set_current(Some(cfg));
+            assert_eq!(
+                list_models(false).await,
+                vec![("mini-max-m4".to_string(), "mini-max-m4".to_string())]
+            );
+        });
+    }
+
+    /// The user's own endpoint: ids come from `data[].id`, are deduped (first
+    /// occurrence wins), and the listing is cached — the same configuration is
+    /// served from the cache within the TTL, a save (invalidate) fetches
+    /// afresh.
+    #[test]
+    fn the_user_catalog_is_deduped_cached_and_invalidated_by_a_save() {
+        let (_guard, _clean) = fresh();
+        runtime().block_on(async {
+            use std::sync::atomic::Ordering;
+            let body = r#"{"data":[{"id":"model-b"},{"id":"model-a"},{"id":"model-b"},{"id":"model-c"},{"id":"  "}]}"#;
+            let (base, hits) = catalog_server(vec![Some(body), Some(body)]).await;
+            custom_config(&[
+                ("ANTHROPIC_API_KEY", "sk-user-catalog"),
+                ("ANTHROPIC_BASE_URL", &base),
+            ]);
+            let models = list_models(false).await;
+            assert_eq!(
+                models,
+                vec![
+                    ("model-b".to_string(), "model-b".to_string()),
+                    ("model-a".to_string(), "model-a".to_string()),
+                    ("model-c".to_string(), "model-c".to_string()),
+                ],
+                "deduped, order kept, blanks dropped"
+            );
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+            // Within the TTL the cache serves the catalog: no new request.
+            assert_eq!(list_models(false).await, models);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+            // A Settings save invalidates the cache: the next ask refetches.
+            invalidate_model_catalog();
+            assert_eq!(list_models(false).await, models);
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    /// Past the TTL the cached catalog is stale: the next ask fetches afresh.
+    #[test]
+    fn the_cached_catalog_expires_after_the_ttl() {
+        let (_guard, _clean) = fresh();
+        runtime().block_on(async {
+            use std::sync::atomic::Ordering;
+            let body = r#"{"data":[{"id":"m-one"},{"id":"m-two"}]}"#;
+            let (base, hits) = catalog_server(vec![Some(body), Some(body)]).await;
+            custom_config(&[
+                ("ANTHROPIC_API_KEY", "sk-user-ttl"),
+                ("ANTHROPIC_BASE_URL", &base),
+            ]);
+            assert_eq!(list_models(false).await.len(), 2);
+            assert_eq!(list_models(false).await.len(), 2, "still cached");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+            tokio::time::sleep(CATALOG_TTL + std::time::Duration::from_millis(150)).await;
+            assert_eq!(list_models(false).await.len(), 2, "stale: refetched");
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    /// The cache is keyed by the configuration (source, base URL, key): a
+    /// catalog fetched for one endpoint must never be served for another.
+    #[test]
+    fn the_catalog_cache_is_keyed_by_the_configuration() {
+        let (_guard, _clean) = fresh();
+        runtime().block_on(async {
+            use std::sync::atomic::Ordering;
+            let body = r#"{"data":[{"id":"m-x"}]}"#;
+            let (base, hits) = catalog_server(vec![Some(body), Some(body), Some(body)]).await;
+            custom_config(&[
+                ("ANTHROPIC_API_KEY", "sk-key-one"),
+                ("ANTHROPIC_BASE_URL", &base),
+            ]);
+            assert_eq!(list_models(false).await.len(), 1);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+            // Another key, same endpoint: a different catalog key — refetch.
+            custom_config(&[
+                ("ANTHROPIC_API_KEY", "sk-key-two"),
+                ("ANTHROPIC_BASE_URL", &base),
+            ]);
+            assert_eq!(list_models(false).await.len(), 1);
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+            // Another base URL string (even one normalizing to the same
+            // address): refetch.
+            let slashed = format!("{base}/");
+            custom_config(&[
+                ("ANTHROPIC_API_KEY", "sk-key-two"),
+                ("ANTHROPIC_BASE_URL", &slashed),
+            ]);
+            assert_eq!(list_models(false).await.len(), 1);
+            assert_eq!(hits.load(Ordering::SeqCst), 3);
+        });
+    }
+
+    /// Fail-closed: 404, a non-JSON body, a JSON body without a `data` array,
+    /// and a stalled request (timeout) all count as "no models" — the picker
+    /// hides, nothing errors out, and the failure is not cached either (the
+    /// next trigger may try again).
+    #[test]
+    fn a_failed_catalog_counts_as_no_models() {
+        let (_guard, _clean) = fresh();
+        runtime().block_on(async {
+            use std::sync::atomic::Ordering;
+
+            // Upstream does not implement listing (404) — and the empty
+            // result is not cached: a later trigger asks again.
+            let (base, hits) = catalog_server(vec![Some("!404"), Some("!404")]).await;
+            custom_config(&[
+                ("ANTHROPIC_API_KEY", "sk-user-e2b"),
+                ("ANTHROPIC_BASE_URL", &base),
+            ]);
+            assert!(list_models(false).await.is_empty());
+            assert!(list_models(false).await.is_empty());
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+            // Not JSON.
+            let (base, _) = catalog_server(vec![Some("hello, not json")]).await;
+            custom_config(&[
+                ("ANTHROPIC_API_KEY", "sk-user-e2b"),
+                ("ANTHROPIC_BASE_URL", &base),
+            ]);
+            assert!(list_models(false).await.is_empty());
+
+            // JSON, but no model list in it.
+            let (base, _) = catalog_server(vec![Some(r#"{"object":"list"}"#)]).await;
+            custom_config(&[
+                ("ANTHROPIC_API_KEY", "sk-user-e2b"),
+                ("ANTHROPIC_BASE_URL", &base),
+            ]);
+            assert!(list_models(false).await.is_empty());
+
+            // The endpoint accepts the connection but never answers: the
+            // request gives up after CATALOG_TIMEOUT, still without an error.
+            let (base, _) = catalog_server(vec![None]).await;
+            custom_config(&[
+                ("ANTHROPIC_API_KEY", "sk-user-e2b"),
+                ("ANTHROPIC_BASE_URL", &base),
+            ]);
+            let started = std::time::Instant::now();
+            assert!(list_models(false).await.is_empty());
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(3),
+                "the timeout, not the 10 s stall, ended the request"
+            );
+        });
     // Stop must really stop (defect 2): cancellation mid-stream
     // -----------------------------------------------------------------------
 

@@ -7,6 +7,8 @@ import { ENGINE_MODEL_ENV_KEY } from "../types";
 import { getExtension, IMAGE_EXTENSIONS } from "../preview";
 import { subscribeGateway, gatewayStatus } from "../lib/gateway";
 import { isImeEnter, noteCompositionEnd } from "../lib/imeEnterGuard";
+import { dedupeModels, showModelPicker } from "../lib/modelCatalog";
+import { listen } from "@tauri-apps/api/event";
 
 interface InputBarProps {
   onSend: (msg: string, images?: string[]) => void;
@@ -264,21 +266,22 @@ export default function InputBar({
     });
   }, [modelDropdownOpen]);
 
-  const fetchModelsForEngine = useCallback((engineId: AgentEngineId) => {
-    invoke<ModelEntry[]>("list_models", { engine: engineId })
+  const fetchModelsForEngine = useCallback((engineId: AgentEngineId, refresh = false) => {
+    invoke<ModelEntry[]>("list_models", { engine: engineId, refresh })
       .then((models) => {
-        const seen = new Set<string>();
-        const deduped: ModelEntry[] = [];
-        for (const m of models) {
-          const id = (m.id ?? "").trim();
-          if (!id || seen.has(id)) continue;
-          seen.add(id);
-          deduped.push({ ...m, id });
-        }
+        const deduped = dedupeModels(models);
         setAvailableModels(deduped);
+        // With the catalog gone (≤1), the model entry is gone with it — its
+        // dropdown must not linger open or pop back on a later recovery.
+        if (!showModelPicker(deduped)) {
+          setModelDropdownOpen(false);
+          setCustomModelInput("");
+        }
       })
       .catch(() => {
         setAvailableModels([]);
+        setModelDropdownOpen(false);
+        setCustomModelInput("");
       });
   }, []);
 
@@ -295,6 +298,43 @@ export default function InputBar({
       fetchModelsForEngine(engine);
     }
   }, [modelDropdownOpen, engine, fetchModelsForEngine]);
+
+  // A saved model configuration (Settings → AI service, any of the three
+  // fields) makes the backend refresh its catalog and report it; ask again at
+  // once, without restarting anything. Debounced: the fields sync per
+  // keystroke, and only the settled configuration is worth a request.
+  useEffect(() => {
+    if (!engine) return;
+    let alive = true;
+    let unlisten: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    listen("pixie-model-config-changed", () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => fetchModelsForEngine(engine, true), 600);
+    })
+      .then((fn) => {
+        if (alive) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      unlisten?.();
+      if (timer) clearTimeout(timer);
+    };
+  }, [engine, fetchModelsForEngine]);
+
+  // Back from the background: the upstream may have changed while nobody was
+  // looking. One lazy re-check per foreground — `refresh` skips the backend's
+  // cache; no polling, nothing happens while backgrounded.
+  useEffect(() => {
+    if (!engine) return;
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") fetchModelsForEngine(engine, true);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [engine, fetchModelsForEngine]);
 
   const handleSelectModel = useCallback((modelId: string | undefined) => {
     onModelChange(modelId);
@@ -374,7 +414,10 @@ export default function InputBar({
               <path d="M12 5v14M5 12h14" />
             </svg>
           </button>
-          {engine && (
+          {/* Story E: with 0 or 1 selectable model there is nothing to pick —
+              the whole model entry (chip, dropdown, custom input) stays out of
+              the DOM, leaving the chips row with just the attach button. */}
+          {engine && showModelPicker(availableModels) && (
             <div ref={modelWrapperRef} style={{ position: "relative", flexShrink: 0 }}>
               <button
                 type="button"
