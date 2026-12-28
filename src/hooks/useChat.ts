@@ -34,6 +34,7 @@ import {
   generationTracker,
   interruptedStatusFor,
   requestNotificationPermissionOnce,
+  terminalEventPatchable,
 } from "../lib/generationTracking";
 import { settleInterruptedConversations } from "../lib/recovery";
 import i18n from "../i18n";
@@ -817,7 +818,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
           patchConversation(prev, done.conversation_id, (conv) => {
             const msgs = [...conv.messages];
             const last = msgs[msgs.length - 1];
-            if (last && last.role === "assistant") {
+            // 缺陷③终态守卫：已归位（interrupted）/已定终（done/error）的消息
+            // 不被晚到的 agent-done 冲写——zombie turn 正常跑完也不得把
+            // 「已中断」标成完成。只在途（sending/streaming）才结算。
+            if (last && last.role === "assistant" && terminalEventPatchable(last.status)) {
               // Use full_text when available; fall back to the streaming-accumulated
               // content when the backend sends an empty full_text (e.g. Android
               // where the builtin engine may not capture the transcript).
@@ -847,25 +851,32 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
           const wsId = findWorkspaceForConversation(allConversationsRef.current, convId, convIndexRef);
           const conv = wsId ? allConversationsRef.current[wsId]?.find((c) => c.id === convId) : undefined;
           if (conv) {
+            // 缺陷③守卫：只有该 turn 真正完成（消息仍在途被本次 done 结算）才写
+            // KB；归位后晚到的 done 不把用户没见过的 zombie 全文写进笔记。
+            const kbLast = conv.messages[conv.messages.length - 1];
+            const kbPatchable =
+              kbLast && kbLast.role === "assistant" && terminalEventPatchable(kbLast.status);
             // Patch the last assistant message with full_text before building
             // the transcript, so the KB note has the complete response.
             const patchedMsgs = [...conv.messages];
             const last = patchedMsgs[patchedMsgs.length - 1];
-            if (last && last.role === "assistant") {
+            if (kbPatchable && last && last.role === "assistant") {
               const finalContent = done.full_text || last.content;
               patchedMsgs[patchedMsgs.length - 1] = { ...last, content: finalContent };
             }
-            const vault = getConfig().vaultPath ?? null;
-            // Always invoke — backend falls back to <data_dir>/kb/ if vaultPath is null.
-            const transcript = buildTranscript(patchedMsgs);
-            invoke("summarize_conversation", {
-              conversationId: convId,
-              workspacePath: wsId ?? null,
-              title: conv.title ?? null,
-              vaultPath: vault,
-              engine: conv.engine ?? null,
-              transcript,
-            }).catch((e) => console.error("[kb] invoke failed:", e));
+            if (kbPatchable) {
+              const vault = getConfig().vaultPath ?? null;
+              // Always invoke — backend falls back to <data_dir>/kb/ if vaultPath is null.
+              const transcript = buildTranscript(patchedMsgs);
+              invoke("summarize_conversation", {
+                conversationId: convId,
+                workspacePath: wsId ?? null,
+                title: conv.title ?? null,
+                vaultPath: vault,
+                engine: conv.engine ?? null,
+                transcript,
+              }).catch((e) => console.error("[kb] invoke failed:", e));
+            }
           }
         }
       });
@@ -885,7 +896,9 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
           patchConversation(prev, err.conversation_id, (conv) => {
             const msgs = [...conv.messages];
             const last = msgs[msgs.length - 1];
-            if (last && last.role === "assistant") {
+            // 缺陷③终态守卫：归位（interrupted）后的晚到 agent-error（如断流）
+            // 不把「已中断+内容保留」冲成错误块；在途消息照常结算为失败。
+            if (last && last.role === "assistant" && terminalEventPatchable(last.status)) {
               msgs[msgs.length - 1] = { ...last, status: "error" };
             }
             return { ...conv, messages: msgs };
@@ -1222,7 +1235,9 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
           patchConversation(prev, convId!, (conv) => {
             const msgs = [...conv.messages];
             const last = msgs[msgs.length - 1];
-            if (last && last.role === "assistant") {
+            // 缺陷③终态守卫：归位（interrupted）后 invoke 才失败的情况不再把
+            // 消息翻成错误块；在途消息（发起失败的 sending）照常结算。
+            if (last && last.role === "assistant" && terminalEventPatchable(last.status)) {
               msgs[msgs.length - 1] = { ...last, status: "error" };
             }
             return { ...conv, messages: msgs };
@@ -1265,7 +1280,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
               patchConversation(prev, convId!, (conv) => {
                 const msgs = [...conv.messages];
                 const last = msgs[msgs.length - 1];
-                if (last && last.role === "assistant") {
+                // 缺陷③终态守卫：归位（interrupted）后晚到的 invoke 返回
+                // （zombie turn 正常跑完）不得把消息冲成 done——这与 agent-done
+                // 路径同口径，双通道都要守。
+                if (last && last.role === "assistant" && terminalEventPatchable(last.status)) {
                   // Use the direct result; fall back to streaming-accumulated
                   // content if result is empty (edge case).
                   const finalContent = result || last.content;

@@ -160,6 +160,29 @@ export function interruptedStatusFor(content: string): "interrupted" | "error" {
   return content.trim().length > 0 ? "interrupted" : "error";
 }
 
+/**
+ * 缺陷③ 终态守卫：晚到的终态事件（agent-done / agent-error / invoke 返回 /
+ * invoke 失败）只允许覆盖仍在途的消息（"sending"/"streaming"）。
+ *
+ * 已归位的消息不再被改写——看门狗/预算/划掉任务归位与冷启动 settle
+ * （recovery.ts，同为 interruptedStatusFor 口径）写下的 "interrupted" 及空正文
+ * 结算的 "error"，被后到的 done/error 冲掉就是缺陷③：S3 实测 interrupted 被
+ * 断流后到的 agent-error 冲成错误块；真机形态是 zombie turn 正常跑完后被
+ * agent-done/invoke 结算冲成 done（违反「不标完成」）。终态互不覆盖：
+ * done 不被晚到 error 翻案，error 不被晚到 done 美化。
+ *
+ * 新 turn 不受影响：新占位消息的 status 是 "sending"/"streaming"，守卫放行，
+ * 该 turn 自己的终态事件照常结算。
+ *
+ * 参数放宽为 string：本模块保持零导入（node --test 直测），调用方传入的是
+ * types.ts 的 MessageStatus，字面量联合天然收窄。无 status 的遗留消息视为
+ * 在途放行（undefined 不可能是归位态——settle 路径都写显式状态），保持改动
+ * 前行为，守卫只收窄显式终态。
+ */
+export function terminalEventPatchable(status: string | undefined): boolean {
+  return status === undefined || status === "streaming" || status === "sending";
+}
+
 // ---- 服务 → 前端事件（window 回调，Kotlin evaluateJavascript 调用） ----
 
 declare global {
