@@ -1869,7 +1869,7 @@ class RemoteActivity : AppCompatActivity() {
         // 宿主暂停接受配对码期间（协议第 6 节）不把配对码发出去：先告诉用户还要等多久。
         // 重新扫描带令牌的二维码不受影响，所以这里也提一句。
         c.pairingCooldown(PairMethod.CODE)?.let {
-            pairingLayout?.error = SessionTexts.cooldown(it, c.target)
+            pairingLayout?.error = SessionTexts.cooldown(this, it, c.target)
             return
         }
         pairingLayout?.error = null
@@ -1946,7 +1946,7 @@ class RemoteActivity : AppCompatActivity() {
                     return
                 }
                 button.isEnabled = false
-                button.text = getString(R.string.remote_reconnect_cooldown, SessionTexts.waitText(this, cooldown.remainingMs))
+                button.text = getString(R.string.remote_reconnect_cooldown, SessionTexts.waitText(this@RemoteActivity, cooldown.remainingMs))
                 // 剩余不到一分钟时按秒显示，要勤刷新；按分钟显示时不用。
                 view.postDelayed(this, if (cooldown.remainingMs < 60_000L) 250L else 5_000L)
             }
