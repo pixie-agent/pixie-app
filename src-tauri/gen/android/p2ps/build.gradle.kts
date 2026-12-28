@@ -35,6 +35,9 @@ android {
     defaultConfig {
         minSdk = 24
         buildConfigField("String", "VERSION_NAME", "\"$pixieVersion\"")
+        // keep 规则真正随库走：没有这一行 consumer-rules.pro 就是死文件（首版移植时只写了
+        // 文件没接线，release 实测 R8 照删 org.jni_zero → 连接必崩，见 4952464）。
+        consumerProguardFiles("consumer-rules.pro")
     }
 
     buildTypes {
