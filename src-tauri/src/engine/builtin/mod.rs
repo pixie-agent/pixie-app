@@ -3596,7 +3596,8 @@ mod tests {
         ];
         let (messages, skipped) = assemble_history(&report);
         assert_eq!(skipped, 3);
-        assert_eq!(messages.len(), 3);
+        // q1 → tool pair (call + result) → a1 text.
+        assert_eq!(messages.len(), 4);
         assert!(matches!(&messages[0], Message::User(u) if u.text_content() == "q1"));
         let Message::Assistant(a) = &messages[1] else {
             panic!("assistant expected");
@@ -3605,7 +3606,8 @@ mod tests {
             &a.content[0],
             ContentBlock::ToolCall { arguments, .. } if *arguments == serde_json::json!({})
         ));
-        assert!(matches!(&messages[2], Message::Assistant(a) if a.text_content() == "a1"));
+        assert!(matches!(&messages[2], Message::ToolResult(t) if t.tool_call_id == "t1"));
+        assert!(matches!(&messages[3], Message::Assistant(a) if a.text_content() == "a1"));
     }
 
     /// An empty report maps to nothing.
@@ -3783,7 +3785,8 @@ mod tests {
                 rig.transcript().len()
             );
 
-            let (final_text, had_error) = rig.continue_turn("q", "partial", &[], &history).await;
+            let (final_text, had_error, _events, _streamed) =
+                rig.continue_turn("q", "partial", &[], &history).await;
             assert_eq!(final_text, " resumed");
             assert!(!had_error);
 
