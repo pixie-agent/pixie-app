@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Conversation } from "../types";
+import { isImeEnter, noteCompositionEnd } from "../lib/imeEnterGuard";
 
 /** Props for HistorySheet */
 interface HistorySheetProps {
@@ -151,9 +152,17 @@ export default function HistorySheet({
                             onClick={(e) => e.stopPropagation()}
                             onKeyDown={(e) => {
                               e.stopPropagation();
-                              if (e.key === "Enter") commitRename();
+                              if (e.key === "Enter") {
+                                // IME 组字回车不算确认改名（含 compositionend 后紧随的确认回车，见 imeEnterGuard）。
+                                if (isImeEnter(e.currentTarget, e.nativeEvent, performance.now())) {
+                                  e.preventDefault();
+                                  return;
+                                }
+                                commitRename();
+                              }
                               if (e.key === "Escape") setRenamingId(null);
                             }}
+                            onCompositionEnd={(e) => noteCompositionEnd(e.currentTarget, performance.now())}
                             onBlur={commitRename}
                             style={{
                               background: "var(--surface-2)",

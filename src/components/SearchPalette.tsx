@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useTranslation } from "react-i18next";
 import type { KbSearchResult } from "../types";
 import { getConfig } from "../lib/storage";
+import { isImeEnter, noteCompositionEnd } from "../lib/imeEnterGuard";
 
 const DEBOUNCE_MS = 350;
 
@@ -87,6 +88,11 @@ function SearchPaletteInner({ onClose, onOpenPreview }: SearchPaletteProps) {
         return;
       }
       if (e.key === "Enter" && results.length > 0) {
+        // IME 组字回车不算打开结果（含 compositionend 后紧随的确认回车，见 imeEnterGuard）。
+        if (isImeEnter(e.currentTarget, e.nativeEvent, performance.now())) {
+          e.preventDefault();
+          return;
+        }
         e.preventDefault();
         onOpenPreview(results[selected].path);
         return;
@@ -134,6 +140,7 @@ function SearchPaletteInner({ onClose, onOpenPreview }: SearchPaletteProps) {
               }
             }}
             onKeyDown={handleKeyDown}
+            onCompositionEnd={(e) => noteCompositionEnd(e.currentTarget, performance.now())}
             placeholder={t("search.placeholder")}
             autoFocus
           />
