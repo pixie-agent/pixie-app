@@ -37,9 +37,15 @@ use pixie_pi::{AgentTool, ToolResult};
 use crate::pixie_gateway;
 
 /// `websearch` total budget: the gateway itself allows 10 s per search; 15 s
-/// leaves connect/TLS margin for the app's single attempt.
+/// (15000 ms) leaves connect/TLS margin for the app's single attempt. When the
+/// deadline fires here, the tool aborts locally and reports the frozen code
+/// `search_timeout` — the same code and sentence a gateway-side 504
+/// (`search_timeout`) gets; only the origin differs (app timer vs gateway
+/// reply). QA drills this with the fake gateway's `hang` scenario, which
+/// stalls 30 s so this timer is guaranteed to fire first.
 const SEARCH_TIMEOUT_SECS: u64 = 15;
-/// `webfetch` budget for the whole request (connect + response body read).
+/// `webfetch` budget for the whole request (connect + response body read):
+/// 20000 ms, then a local abort reporting `fetch_timeout`.
 const FETCH_TIMEOUT_SECS: u64 = 20;
 /// Hard cap on bytes read from a fetched page (~1 MB; larger pages are
 /// truncated, which is a success with a note, not a failure).
@@ -381,7 +387,10 @@ struct WebSearchInput {
 }
 
 /// The gateway caps queries at 400 characters (its provider rejects longer);
-/// cap here so an over-long query never turns into a gateway 400.
+/// cap here so an over-long query never turns into a gateway 400. If the
+/// gateway still answers 400 (`SEARCH_INVALID_PARAMS`), that falls through to
+/// the generic `search_upstream_error` failure (see
+/// [`classify_search_failure`]).
 fn cap_query(query: String) -> String {
     query.chars().take(SEARCH_MAX_QUERY_CHARS).collect()
 }
@@ -454,7 +463,9 @@ fn classify_search_failure(status: u16, body: &str) -> anyhow::Error {
         503 => bail_failure(SEARCH_UNAVAILABLE, &S_SEARCH_UNAVAILABLE),
         504 => bail_failure(SEARCH_TIMEOUT, &S_SEARCH_RETRY_LATER),
         502 => bail_failure(SEARCH_UPSTREAM_ERROR, &S_SEARCH_RETRY_LATER),
-        // 400 (bad query) and anything else: generic search failure.
+        // 400 (bad query, e.g. a `SEARCH_INVALID_PARAMS` that slips past the
+        // client-side 400-character cap) and anything else: generic search
+        // failure.
         _ => bail_failure(SEARCH_UPSTREAM_ERROR, &S_SEARCH_RETRY_LATER),
     }
 }
@@ -818,6 +829,19 @@ mod tests {
     }
 
     #[test]
+    fn local_search_timeout_and_gateway_504_share_code_and_sentence() {
+        // The app-side 15 s abort and a gateway-side 504 land on the same
+        // frozen code and sentence; only the origin differs (local timer vs
+        // gateway reply). QA drills the local side with the fake gateway's
+        // `hang` scenario.
+        let local = bail_failure(SEARCH_TIMEOUT, &S_SEARCH_RETRY_LATER).to_string();
+        let remote = classify_search_failure(504, "").to_string();
+        assert_eq!(local, remote);
+        assert!(local.contains("\"code\":\"search_timeout\""));
+        assert!(local.contains(S_SEARCH_RETRY_LATER.zh));
+    }
+
+    #[test]
     fn search_429_wire_codes_split_the_quota_shapes() {
         assert_code(
             classify_search_failure(
@@ -998,8 +1022,24 @@ mod tests {
 
     #[test]
     fn query_is_capped_at_the_gateway_limit() {
+        // The cap counts characters, not bytes: a CJK query must not be cut
+        // mid-character and 450 CJK chars cap to 400 chars (1200 bytes).
         assert_eq!(cap_query("x".repeat(500)).chars().count(), 400);
+        // Exactly at the cap: unchanged.
+        assert_eq!(cap_query("x".repeat(400)).chars().count(), 400);
+        // One over the cap: cut back to exactly 400, prefix intact.
+        let capped = cap_query(format!("{}tail", "x".repeat(400)));
+        assert_eq!(capped.chars().count(), 400);
+        assert!(capped.starts_with(&"x".repeat(400)));
+        assert!(!capped.contains("tail"));
+        // CJK: 450 multibyte characters → 400 characters, none of them torn.
+        let cjk = "検".repeat(450);
+        let capped = cap_query(cjk);
+        assert_eq!(capped.chars().count(), 400);
+        assert!(capped.chars().all(|c| c == '検'));
+        // Short queries pass through untouched.
         assert_eq!(cap_query("short".to_string()), "short");
+        assert_eq!(cap_query("天气 怎么样".to_string()), "天气 怎么样");
     }
 
     #[test]
