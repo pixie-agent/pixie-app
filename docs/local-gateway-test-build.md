@@ -32,7 +32,7 @@ corepack pnpm tauri android build --apk --target aarch64
 ```
 
 试用包的其余临时改动（applicationId 后缀、`Pixie 试` label、debug 签名）照现行流程走，
-与本开关无关。验证用（模拟器首启）的完整步骤见下面「下一轮构建窗口交接」。
+与本开关无关。模拟器首启的验证步骤见下面「模拟器验证清单」。
 
 ## 编出来怎么验
 
@@ -44,10 +44,16 @@ corepack pnpm tauri android build --apk --target aarch64
    unzip -p "$APK" 'lib/*/*.so' | grep -ac "gateway.1forgen.site" # = 0
    ```
 
-2. **模拟器首启**：安装后第一次启动，`adb logcat | grep "\[gateway\]"` 应看到
-   `[gateway] unreachable https://127.0.0.1:9/: …`（两个地址各一条），**不得**出现
-   `[gateway] loaded saved key`；欢迎页应显示「还没领到钥匙：…」，**不得**出现
-   「AI 服务已自动配置好」。
+2. **模拟器首启**：只证一件事——**没领到 key**。正式类型的包 Rust 日志不进 logcat
+   （2026-12-29 实测），运行层证据不靠日志，分两层看：
+   - **地址编对了**：靠第 1 步的静态 grep（产物层证据）。
+   - **运行层只证没领到 key**：模拟器用 `emulator -dns-server 127.0.0.1` 启动并**全程保持**
+     （两个网关域名都解析不了，但 10.0.2.2 等数字地址不受影响）；**装包前先取证**域名确实
+     解析不了，例：`adb shell ping -c1 gateway.1forgen.site` 与
+     `adb shell ping -c1 model-gateway.needle.workers.dev` 都应秒回 `Unknown host`；
+     装完第一次启动，设置页的「AI 服务」行应显示**「未就绪」**（2026-12-29 10:51 在带
+     开关的包上量到），不得出现「已自动配置」类文案。欢迎页不作为判据（其表现
+     2026-12-29 未量到，不写成预期）。
 3. **正式包反向核对**：`bash scripts/check-gateway-addresses.sh`（接在
    `.github/workflows/android-release.yml` 的构建步骤之后，上传/发布产物之前跑；
    本地出正式包后也手动跑一次）。它验证每个非 debug 包（APK 的 `lib/*/*.so`、
@@ -68,14 +74,33 @@ corepack pnpm tauri android build --apk --target aarch64
     覆盖「设了变量」的端到端情形**；该分支的解析逻辑由 `gateway_url` 单测覆盖，
     真实设变量的端到端验证靠上面第 1、2 步在产物上做。
 
-## 下一轮构建窗口交接（模拟器验证清单）
+## 模拟器验证清单
 
-1. 数据盘 ≥ 12 GB（与另一队的约定）后才能构建；窗口与管家 001 约。
-2. `corepack pnpm tauri android build --apk --target aarch64`（带上面两个变量 = 测试包；
-   不带 = 正式地址，两条都编更稳）。
-3. `cargo test --manifest-path src-tauri/Cargo.toml`：`gateway_urls_*` 两条新测试 +
-   既有测试全绿（**不带变量跑**）。
-4. 编带开关的 arm64 测试包 → 第 1 步静态 grep 过 → 装模拟器 → 首启看 logcat：
-   `unreachable … 127.0.0.1:9` 两行 + 欢迎页「还没领到钥匙」，绝无「AI 服务已自动配置好」。
-5. 若同窗口出正式包：不带变量重编 → `bash scripts/check-gateway-addresses.sh` 过关
-   再上传。
+构建窗口与资源（数据盘、模拟器、与管家 001 的约定）按当时的团队规则另行安排，不在本文档；
+这里只列技术步骤：
+
+1. `cargo test --manifest-path src-tauri/Cargo.toml` 全绿（**不带变量跑**，含
+   `gateway_urls_*` 两条——设了变量它们会红，这正是绊线设计）。
+2. 编带开关的 arm64 测试包 → 上面「编出来怎么验」第 1 步静态 grep 过 → 按第 2 步在
+   模拟器上验证。
+3. 若同一窗口也要出正式包：不带变量重编 → `bash scripts/check-gateway-addresses.sh`
+   过关再上传/发布。
+
+## 出包纪律与已踩的坑（2026-12-29）
+
+- **出包只走 Tauri CLI 的标准流程**（`pnpm tauri android build …`）。
+- **为跑单测打的桩文件，出包前必须撤掉**：出包前 `git status` 必须干净。
+- **新 worktree 的 `gen/android` 里缺 Tauri CLI 生成、不入库的文件，出包前要按标准流程
+  让 CLI 生成/补齐**：`gen/android` 只提交 CLI 生成的骨架，`app/src/main/java/…/generated/`
+  下的 Kotlin 文件不入库——构建时 wry 会补写其中 9 个，但 `TauriActivity.kt` 没有谁会补
+  （实测 `tauri android init`（CLI 2.11.2）不写 generated/ 下任何文件；现有 worktree 里的
+  这一个文件是老工具链留下的）。干净 worktree 直接出包会在
+  `:app:compileUniversalReleaseKotlin` 死于 `Unresolved reference 'TauriActivity'`
+  （2026-12-29 实测，1m24s 即败）。修法：从任一有该文件的 worktree `cp` 这一个文件过来。
+- **release 包一启动就崩，R8 删了 `getPluginManager`（2026-12-29 实测）**：特征链——装上
+  启动秒退无 UI；logcat `PluginInitialization(…, "jni error: Java exception was thrown")`
+  panic + `NoSuchMethodError: … getPluginManager` + SIGABRT "crashed quickly"。该方法
+  只被 Rust 侧 JNI 按名调用、Kotlin/Java 零引用，release 的 R8（minify 开）视作死代码删——
+  铁证在 `app/build/outputs/mapping/universalRelease/usage.txt` 里 grep 方法名。为什么同
+  模板 CI 出的 v0.1.7 没删：**原因待查**（标准构建是否同样删除在用 GitHub 诊断构建实证；
+  实证前不要给 `gen/android/app/proguard-rules.pro` 加 `-keep` 兜底并往上游并）。
