@@ -18,6 +18,7 @@ import "../lib/refractor";
 import { useTranslation } from "react-i18next";
 import type { Message, PreviewRequest, ToolStep } from "../types";
 import { basename, isPreviewableFile } from "../preview";
+import { processHeadInterrupted } from "../lib/recovery";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { open as shellOpen } from "@tauri-apps/plugin-shell";
 
@@ -28,6 +29,12 @@ interface MessageBubbleProps {
   onOpenPreview: (t: PreviewRequest) => void;
   onRetry?: () => void;
   onDelete?: () => void;
+  /** B3 重新回答 (design spec §2.1): regenerate the whole round from the
+   *  original user message, discarding this reply — the old retry semantics,
+   *  no confirmation dialog. ChatView provides it only on the most recent
+   *  failed assistant bubble; the entry is degraded action-row styling and
+   *  must not compete with the primary「继续」. */
+  onRegenerate?: () => void;
   /** Interrupted messages only: show the「内容已保留…」hint line. ChatView
    *  passes true for the first interrupted message on screen (design spec §2:
    *  later ones show the title only, to reduce noise). */
@@ -295,10 +302,11 @@ function ProcessCard({
   // neutral-interrupted with the completed count; the open steps themselves
   // freeze as「已中断」rows (no spinner, no red), and stay that way unless the
   // model re-issues the work on resume — re-issued steps arrive as fresh
-  // running rows below and follow the normal flow.
-  const hasInterrupted = tools.some((s) => s.status === "interrupted");
+  // running rows below and follow the normal flow. B3 (designer observation
+  // ①): an error-final turn with frozen steps renders the same interrupted
+  // head, so the header never contradicts the「已中断」row markers.
   const doneCount = tools.filter((s) => s.status === "done" || s.status === "error").length;
-  const interruptedHead = !running && hasInterrupted && message.status === "interrupted";
+  const interruptedHead = processHeadInterrupted(running, message.status, tools);
   const files = useMemo(() => filesTouched(tools), [tools]);
 
   // Steps start expanded so the user can follow along; collapse automatically
@@ -512,7 +520,7 @@ function InterruptedIcon() {
   );
 }
 
-function MessageBubbleImpl({ message, basePath, onOpenPreview, onRetry, onDelete, showHint, onContinue, resumePrefix }: MessageBubbleProps) {
+function MessageBubbleImpl({ message, basePath, onOpenPreview, onRetry, onDelete, onRegenerate, showHint, onContinue, resumePrefix }: MessageBubbleProps) {
   const { t } = useTranslation();
   const isUser = message.role === "user";
   const isStreaming = !isUser && message.status === "streaming";
@@ -619,13 +627,17 @@ function MessageBubbleImpl({ message, basePath, onOpenPreview, onRetry, onDelete
       <button className="msg-action-btn" onClick={() => copyText(message.content)}>
         {t("common.copy")}
       </button>
-      {onRetry && (
-        <button
-          className="msg-action-btn"
-          style={isError ? { color: "var(--accent)", fontWeight: 600 } : undefined}
-          onClick={onRetry}
-        >
+      {/* User bubble「重试」stays as-is (PO decision 5). On assistant bubbles
+          the old highlighted retry is REPLACED by the degraded action-row
+          「重新回答」(spec §2.1 / §5) — plain sibling styling, no accent. */}
+      {isUser && onRetry && (
+        <button className="msg-action-btn" onClick={onRetry}>
           {t("common.retry")}
+        </button>
+      )}
+      {!isUser && onRegenerate && (
+        <button className="msg-action-btn" onClick={onRegenerate}>
+          {t("recovery.restart")}
         </button>
       )}
       {onDelete && (

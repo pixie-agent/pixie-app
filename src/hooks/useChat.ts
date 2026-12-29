@@ -892,8 +892,18 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
             const last = msgs[msgs.length - 1];
             // 缺陷③终态守卫：归位（interrupted）后的晚到 agent-error（如断流）
             // 不把「已中断+内容保留」冲成错误块；在途消息照常结算为失败。
+            // B3（spec §5 第 1 行）：普通发送的失败按正文分流——有部分正文
+            // 按「已中断」呈现（中断条+「继续」），没正文才落错误块；在跑的
+            // 工具步骤一并冻结，失败原因写进 failureText（与 B2 续写失败路
+            // 同口径）。
             if (last && last.role === "assistant" && terminalEventPatchable(last.status)) {
-              msgs[msgs.length - 1] = { ...last, status: "error" };
+              const tools = settleRunningTools(last.tools);
+              msgs[msgs.length - 1] = {
+                ...last,
+                status: interruptedStatusFor(last.content),
+                failureText: describeModelFailure(err).text,
+                ...(tools !== last.tools ? { tools } : {}),
+              };
             }
             return { ...conv, messages: msgs };
           }, convIndexRef),
@@ -1265,8 +1275,17 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
             const last = msgs[msgs.length - 1];
             // 缺陷③终态守卫：归位（interrupted）后 invoke 才失败的情况不再把
             // 消息翻成错误块；在途消息（发起失败的 sending）照常结算。
+            // B3（spec §5 第 1/2 行）：按正文分流——有部分正文按「已中断」
+            // 呈现，没正文落错误块且块内写明具体原因（此前只上顶部横幅）；
+            // 在跑的工具步骤一并冻结（与 agent-error 路同口径）。
             if (last && last.role === "assistant" && terminalEventPatchable(last.status)) {
-              msgs[msgs.length - 1] = { ...last, status: "error" };
+              const tools = settleRunningTools(last.tools);
+              msgs[msgs.length - 1] = {
+                ...last,
+                status: interruptedStatusFor(last.content),
+                failureText: failure.text,
+                ...(tools !== last.tools ? { tools } : {}),
+              };
             }
             return { ...conv, messages: msgs };
           }, convIndexRef),
@@ -1350,6 +1369,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
 
   const retryUserMessage = useCallback(
     async (convId: string, userMessageId: string) => {
+      // 一会话同时只允许一路生成（与 continueMessage 同口径）：后端按会话表
+      // 锁把同会话回合串行排队，生成中重试会让新回合无限期排队（前端看不
+      // 见、收不了口）；入口虽在生成中隐藏，这里兜底挡住竞态窗口。
+      if (generatingIdsRef.current.has(convId)) return;
       const wsId = findWorkspaceForConversation(allConversationsRef.current, convId, convIndexRef);
       const conv = wsId ? allConversationsRef.current[wsId]?.find((c) => c.id === convId) : undefined;
       if (!wsId || !conv) return;
@@ -1537,9 +1560,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     // （P0 排查 2026-12-28），而 applyStreamBatch 只往 streaming 消息里追加，
     // 不先刷的话缓冲会在这条 done 翻转后整体丢失（5b80aba S1「一个空格」）。
     flushStreamBatches(targetId);
-    try {
-      await invoke("stop_generation", { conversationId: targetId });
-    } catch { /* ignore */ }
+    // 缺陷①（B3 验收 2026-12-29 实测）：本地结算先行。停止必须是 UI 的本地
+    // 逃生口——后端 ack 永不到来（IPC 往返死亡/命令挂死）时，先 await 再结算
+    // 会让光标永远转下去、停止键看起来完全失灵。本地账本清完后再向后端发
+    // cancel；ack 迟到或丢失不影响恢复（保活归还幂等）。
     setGeneratingIds((prev) => {
       const next = new Set(prev);
       next.delete(targetId);
@@ -1573,19 +1597,21 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
           return { ...conv, messages: msgs, updatedAt: Date.now() };
         }, convIndexRef),
       );
-      return;
+    } else {
+      setAllConversations((prev) =>
+        patchConversation(prev, targetId, (conv) => {
+          const msgs = [...conv.messages];
+          const last = msgs[msgs.length - 1];
+          if (last && last.role === "assistant" && last.status === "streaming") {
+            msgs[msgs.length - 1] = { ...last, status: "done", timestamp: Date.now() };
+          }
+          return { ...conv, messages: msgs };
+        }, convIndexRef),
+      );
     }
-
-    setAllConversations((prev) =>
-      patchConversation(prev, targetId, (conv) => {
-        const msgs = [...conv.messages];
-        const last = msgs[msgs.length - 1];
-        if (last && last.role === "assistant" && last.status === "streaming") {
-          msgs[msgs.length - 1] = { ...last, status: "done", timestamp: Date.now() };
-        }
-        return { ...conv, messages: msgs };
-      }, convIndexRef),
-    );
+    try {
+      await invoke("stop_generation", { conversationId: targetId });
+    } catch { /* ignore */ }
   }, [activeId, flushStreamBatches]);
 
   useEffect(() => {

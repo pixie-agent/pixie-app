@@ -21,6 +21,7 @@ import type {
   WorkspaceState,
 } from "../types";
 import { DEFAULT_ENGINE_MODEL_CONFIGS } from "../types";
+import { makeWriter } from "./coalescedWriter";
 
 export type ThemeSetting = "system" | "dark" | "light";
 
@@ -70,47 +71,10 @@ const LEGACY_KEYS = [
 ] as const;
 
 // ---------------------------------------------------------------------------
-// Coalesced, serialized writer (one in flight; newest wins)
+// Coalesced, serialized writer (one in flight; newest wins) — pure logic lives
+// in coalescedWriter.ts (zero-dep, unit-tested). The timeout there exists so a
+// never-settling save invoke cannot wedge persistence for the whole session.
 // ---------------------------------------------------------------------------
-
-function makeWriter(save: () => Promise<void>, delayMs: number): () => void {
-  let dirty = false;
-  let running = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-
-  async function flush(): Promise<void> {
-    running = true;
-    try {
-      // Re-reads live module state inside `save()`. Drains until no new writes
-      // arrive during the await, so the last snapshot written is the latest.
-      while (dirty) {
-        dirty = false;
-        await save();
-      }
-    } catch (e) {
-      console.error("[storage] save failed", e);
-    } finally {
-      running = false;
-      if (dirty) {
-        // A write arrived during the final await — re-arm instead of dropping it.
-        timer = setTimeout(() => {
-          timer = null;
-          void flush();
-        }, delayMs);
-      }
-    }
-  }
-
-  return function markDirty(): void {
-    dirty = true;
-    if (running) return; // the drain loop will pick this up
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(() => {
-      timer = null;
-      void flush();
-    }, delayMs);
-  };
-}
 
 const markConfigDirty = makeWriter(
   () => invoke("save_app_config", { config: configToWire(config) }),

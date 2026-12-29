@@ -468,7 +468,14 @@ impl BuiltinSession {
             resolved,
             thinking.level,
             tools,
-            reqwest::Client::new(),
+            // 主模型请求不许无界等待：黑洞连接（网络切换后的 NAT 残留、静默
+            // 断开的 TCP）会挂死整条 SSE 读循环，而会话表锁跨回合持有，同
+            // 会话的一切后续回合随之无限期排队。600s 总超时覆盖整条流，与
+            // pixie-pi CLI 的先例一致（app.rs 同值）。
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(600))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
         );
         session.api_key = (!config.api_key.is_empty()).then(|| config.api_key.clone());
 

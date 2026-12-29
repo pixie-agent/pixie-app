@@ -226,6 +226,7 @@
     "interruptedTitle": "回答中断了",
     "interruptedHint": "内容已保留，点继续接着写",
     "continue": "继续",
+    "restart": "重新回答",
     "resuming": "正在接着写…"
   }
 }

@@ -226,6 +226,7 @@
     "interruptedTitle": "Reply interrupted",
     "interruptedHint": "Your text is saved — tap Continue to pick up",
     "continue": "Continue",
+    "restart": "Regenerate",
     "resuming": "Continuing…"
   }
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Conversation, Message, PreviewRequest } from "../types";
+import { nearestUserBefore, restartTargetMessage } from "../lib/recovery";
 import MessageBubble from "./MessageBubble";
 
 interface ChatViewProps {
@@ -70,6 +71,16 @@ export default function ChatView({
     m.role === "assistant" &&
     (m.status === "interrupted" || (m.status === "error" && !m.content.trim()));
 
+  // B3 重新回答 (design spec §2.1, PO decision e448): the degraded regenerate
+  // entry hangs only on the most recent failed reply, and only while it is
+  // still the last message of the conversation (regenerating an older one
+  // would discard the newer turns after it). Hidden while generating, same
+  // rule as「继续」.
+  const restartId = useMemo(
+    () => (isGenerating ? null : restartTargetMessage(messages)),
+    [messages, isGenerating],
+  );
+
   const scrollToBottom = useCallback((smooth = false) => {
     const el = scrollRef.current;
     if (!el) return;
@@ -133,11 +144,10 @@ export default function ChatView({
         ) : (
           <div style={{ maxWidth: 760, margin: "0 auto", width: "100%" }}>
             {messages.map((m, idx) => {
-              const isErrorAssistant =
-                m.role === "assistant" && m.status === "error";
-              const prevUser = isErrorAssistant
-                ? messages[messages.indexOf(m) - 1]
-                : undefined;
+              // B3: the regenerate target gets the entry; its round's original
+              // prompt is the nearest user message before it.
+              const isRestartTarget = restartId != null && m.id === restartId;
+              const restartUser = isRestartTarget ? nearestUserBefore(messages, idx) : null;
               return (
                 <div
                   key={m.id}
@@ -153,9 +163,12 @@ export default function ChatView({
                     onRetry={
                       m.role === "user"
                         ? () => onRetryMessage(conversation?.id ?? "", m.id)
-                        : prevUser && prevUser.role === "user"
-                          ? () => onRetryMessage(conversation?.id ?? "", prevUser.id)
-                          : undefined
+                        : undefined
+                    }
+                    onRegenerate={
+                      isRestartTarget && restartUser
+                        ? () => onRetryMessage(conversation?.id ?? "", restartUser.id)
+                        : undefined
                     }
                     onDelete={() => onDeleteMessage(conversation?.id ?? "", m.id)}
                     onContinue={

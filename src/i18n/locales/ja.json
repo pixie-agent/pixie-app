@@ -226,6 +226,7 @@
     "interruptedTitle": "回答が途切れました",
     "interruptedHint": "内容は保存済み。「続き」で再開できます",
     "continue": "続き",
+    "restart": "再生成",
     "resuming": "続きを書いています…"
   }
 }
