@@ -772,7 +772,7 @@ select {
    it takes its own line, right-aligned. */
 .msg-err .btn-continue {
   display: block;
-  margin: 10px 0 0 auto;
+  margin: 8px 0 0 auto;
 }
 .btn-continue:active {
   background: var(--accent-strong);
