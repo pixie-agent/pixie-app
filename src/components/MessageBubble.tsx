@@ -18,6 +18,7 @@ import "../lib/refractor";
 import { useTranslation } from "react-i18next";
 import type { Message, PreviewRequest, ToolStep } from "../types";
 import { basename, isPreviewableFile } from "../preview";
+import { processHeadInterrupted } from "../lib/recovery";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { open as shellOpen } from "@tauri-apps/plugin-shell";
 
@@ -301,10 +302,11 @@ function ProcessCard({
   // neutral-interrupted with the completed count; the open steps themselves
   // freeze as「已中断」rows (no spinner, no red), and stay that way unless the
   // model re-issues the work on resume — re-issued steps arrive as fresh
-  // running rows below and follow the normal flow.
-  const hasInterrupted = tools.some((s) => s.status === "interrupted");
+  // running rows below and follow the normal flow. B3 (designer observation
+  // ①): an error-final turn with frozen steps renders the same interrupted
+  // head, so the header never contradicts the「已中断」row markers.
   const doneCount = tools.filter((s) => s.status === "done" || s.status === "error").length;
-  const interruptedHead = !running && hasInterrupted && message.status === "interrupted";
+  const interruptedHead = processHeadInterrupted(running, message.status, tools);
   const files = useMemo(() => filesTouched(tools), [tools]);
 
   // Steps start expanded so the user can follow along; collapse automatically

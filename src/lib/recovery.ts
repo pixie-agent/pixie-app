@@ -91,3 +91,21 @@ export function nearestUserBefore(messages: Message[], from: number): Message | 
   }
   return null;
 }
+
+/**
+ * 过程卡头部的「处理中断了」判定（spec v1.2 §3.1）：回合没有正常收尾——
+ * 仍是 interrupted，或以 error 收尾——但留有冻结的中断步骤时，头部按中断态
+ * 渲染（「处理中断了 · 已完成 N 步」），与行内「已中断」标记同口径。
+ * 设计师观察①（并入 B3）：此前头部只认 status=interrupted，error 收尾又
+ * 留着中断步骤的回合头部还是完成态、行里却有「已中断」。续写跑完的 done
+ * 气泡即使残留旧中断行，头部仍是完成态（回合已完成）。
+ */
+export function processHeadInterrupted(
+  running: boolean,
+  status: Message["status"] | undefined,
+  tools: ToolStep[] | undefined,
+): boolean {
+  if (running) return false;
+  if (status !== "interrupted" && status !== "error") return false;
+  return !!tools?.some((t) => t.status === "interrupted");
+}

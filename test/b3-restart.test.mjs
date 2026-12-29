@@ -20,6 +20,7 @@ import { dirname, join } from "node:path";
 
 import {
   nearestUserBefore,
+  processHeadInterrupted,
   restartTargetMessage,
 } from "../src/lib/recovery.ts";
 
@@ -122,4 +123,39 @@ test("i18n: recovery.restart 三语齐全", () => {
     const d = JSON.parse(readFileSync(p, "utf-8"));
     assert.equal(d.recovery?.restart, val, `${code}.json recovery.restart`);
   }
+});
+
+// ---------------------------------------------------------------------------
+// 过程卡头部中断态判定（设计师观察①,spec v1.2 §3.1）:error 收尾但留有
+// 中断步骤的回合,头部也要按「处理中断了」渲染,与行内「已中断」一致。
+// ---------------------------------------------------------------------------
+
+function toolsOf(...statuses) {
+  return statuses.map((s, i) => ({ id: `t${i}`, name: "bash", status: s }));
+}
+
+test("头部:interrupted 收尾 + 中断步骤 → 中断态（B2 既有口径）", () => {
+  assert.equal(processHeadInterrupted(false, "interrupted", toolsOf("done", "interrupted")), true);
+});
+
+test("头部:error 收尾 + 中断步骤 → 中断态（观察①修的口径不一致）", () => {
+  assert.equal(processHeadInterrupted(false, "error", toolsOf("done", "interrupted")), true);
+});
+
+test("头部:done 收尾但残留旧中断行（续写跑完）→ 完成态", () => {
+  assert.equal(processHeadInterrupted(false, "done", toolsOf("done", "interrupted")), false);
+});
+
+test("头部:还有在跑步骤 → 运行中优先", () => {
+  assert.equal(processHeadInterrupted(true, "interrupted", toolsOf("running")), false);
+  assert.equal(processHeadInterrupted(true, "error", toolsOf("running", "interrupted")), false);
+});
+
+test("头部:失败但没有中断步骤 → 不按中断态", () => {
+  assert.equal(processHeadInterrupted(false, "error", toolsOf("done")), false);
+  assert.equal(processHeadInterrupted(false, "interrupted", undefined), false);
+});
+
+test("头部:遗留消息无 status → 完成态（旧行为不变）", () => {
+  assert.equal(processHeadInterrupted(false, undefined, toolsOf("interrupted")), false);
 });
