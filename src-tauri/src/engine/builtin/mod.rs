@@ -998,6 +998,20 @@ mod tests {
         );
     }
 
+    /// Explicit user configuration so the debug-build gateway guard (which
+    /// refuses renewals without one) lets the swap through — same wiring as
+    /// pixie_gateway's `debug_allows_explicit_base_url_test_config`: BASE_URL
+    /// points at the stand-in model endpoint, and key/model mirror the gateway
+    /// state, so the post-swap `apply(resolve_config())` keeps the session on
+    /// exactly the endpoint and key the assertions expect.
+    fn explicit_test_config(base_url: &str, api_key: &str) {
+        custom_config(&[
+            ("ANTHROPIC_API_KEY", api_key),
+            ("ANTHROPIC_BASE_URL", base_url),
+            ("ANTHROPIC_MODEL", DEFAULT_MODEL),
+        ]);
+    }
+
     #[test]
     fn default_model_is_a_real_model_id_not_ui_placeholder() {
         assert_ne!(DEFAULT_MODEL, "builtin");
@@ -1414,6 +1428,9 @@ mod tests {
     struct Rig {
         session: BuiltinSession,
         model_requests: tokio::sync::mpsc::UnboundedReceiver<Seen>,
+        /// The stand-in model endpoint's base URL — where the session sends its
+        /// requests (an explicit test config's BASE_URL must name it).
+        model_url: String,
         dir: PathBuf,
         gateway: Option<(
             tokio::task::JoinHandle<()>,
@@ -1446,6 +1463,7 @@ mod tests {
         Rig {
             session,
             model_requests,
+            model_url: model,
             dir,
             gateway,
         }
@@ -1558,6 +1576,7 @@ mod tests {
                 Some("gw_test_fresh_key_111111"),
             )
             .await;
+            explicit_test_config(&rig.model_url, "gw_test_fresh_key_111111");
             let (final_text, had_error, events, streamed) = rig.turn().await;
             assert_eq!(final_text, "all good");
             assert!(!had_error);
@@ -1648,6 +1667,7 @@ mod tests {
                 Some("gw_test_fresh_key_222222"),
             )
             .await;
+            explicit_test_config(&rig.model_url, "gw_test_fresh_key_222222");
             let (final_text, had_error, events, _) = rig.turn().await;
             assert_eq!(final_text, "fresh quota");
             assert!(!had_error);
@@ -1677,6 +1697,8 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let mut rig = on_gateway_key(vec![REJECTED, Reply::Text("never reached")], None).await;
+            // The swap will fail, but the guard must still let it try.
+            explicit_test_config(&rig.model_url, "gw_test_old_key_000000");
             let (final_text, had_error, events, _) = rig.turn().await;
 
             assert!(had_error);
@@ -1786,6 +1808,7 @@ mod tests {
                 Some("gw_test_fresh_key_333333"),
             )
             .await;
+            explicit_test_config(&rig.model_url, "gw_test_fresh_key_333333");
             let (final_text, had_error, events, streamed) = rig.turn().await;
 
             assert!(!had_error);
