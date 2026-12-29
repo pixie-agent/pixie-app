@@ -1,0 +1,137 @@
+name: Story G Test Build (gateway-off)
+
+# 诊断用：故事 G 窗口的模拟器实测包。走正式出包同一条路（照 android-release.yml 的
+# arm64 部分），但两个网关地址在编译期都设成本机死地址（PIXIE_GATEWAY_* 开关，
+# docs/local-gateway-test-build.md），产物只进 artifact，不建 Release、不打标签。
+# 只存在于这条出包分支，不进 story-g-ime-guard，不进主线。
+
+on:
+  push:
+    branches:
+      - "story-g-gh-testbuild"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: story-g-testbuild-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Test APK (gateway off) + p2ps unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android NDK
+        run: |
+          sdkmanager "ndk;27.0.12077973"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - name: Set up Rust Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate Android signing secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          test -n "$ANDROID_KEYSTORE_BASE64" || { echo "Missing ANDROID_KEYSTORE_BASE64 (falls back to default debug signing)"; exit 1; }
+          test -n "$ANDROID_KEYSTORE_PASSWORD" || { echo "Missing ANDROID_KEYSTORE_PASSWORD"; exit 1; }
+          test -n "$ANDROID_KEY_ALIAS" || { echo "Missing ANDROID_KEY_ALIAS"; exit 1; }
+          test -n "$ANDROID_KEY_PASSWORD" || { echo "Missing ANDROID_KEY_PASSWORD"; exit 1; }
+
+      # 拿得到正式密钥就用正式密钥（与 v0.1.7 同一把）；拿不到时本步骤会把 run 打红——
+      # 那就改走默认签名再发一次，报告里写明用的哪种。
+      - name: Configure Android signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > src-tauri/gen/android/app/release.keystore
+          cat > src-tauri/gen/android/keystore.properties <<EOF
+          storeFile=release.keystore
+          storePassword=$ANDROID_KEYSTORE_PASSWORD
+          keyAlias=$ANDROID_KEY_ALIAS
+          keyPassword=$ANDROID_KEY_PASSWORD
+          EOF
+
+      - name: Build release APK (gateway compiled to 127.0.0.1:9)
+        env:
+          PIXIE_GATEWAY_PRIMARY_URL: https://127.0.0.1:9/
+          PIXIE_GATEWAY_FALLBACK_URL: https://127.0.0.1:9/
+        run: pnpm tauri android build --apk --target aarch64
+
+      - name: Check APK allows cleartext traffic (LAN pairing uses http/ws)
+        run: bash scripts/check-android-cleartext.sh
+
+      # 测试包断言：原生库里有死地址、没有任何生产网关主机名。
+      # 坑（实测）：grep -q 撞 set -o pipefail 的 SIGPIPE 会假失败，必须全量计数 + || true。
+      - name: Assert test-package gateway addresses in native libs
+        run: |
+          set -euo pipefail
+          APK=src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
+          SO=$(unzip -p "$APK" 'lib/arm64-v8a/*.so' | { grep -ac '127\.0\.0\.1:9' || true; })
+          P1=$(unzip -p "$APK" 'lib/arm64-v8a/*.so' | { grep -ac 'gateway\.1forgen\.site' || true; })
+          P2=$(unzip -p "$APK" 'lib/arm64-v8a/*.so' | { grep -ac 'model-gateway\.needle\.workers\.dev' || true; })
+          echo "127.0.0.1:9 x$SO; gateway.1forgen.site x$P1; model-gateway.needle.workers.dev x$P2"
+          [ "$SO" -ge 1 ] || { echo "::error::测试死地址没编进 so"; exit 1; }
+          [ "$P1" -eq 0 ] || { echo "::error::生产网关串在包里"; exit 1; }
+          [ "$P2" -eq 0 ] || { echo "::error::生产网关串在包里"; exit 1; }
+
+      - name: Run p2ps unit tests
+        run: |
+          cd src-tauri/gen/android
+          ./gradlew :p2ps:testDebugUnitTest --no-daemon
+
+      - name: List artifacts
+        run: find src-tauri/gen/android/app/build/outputs -type f -name '*.apk' -print -exec du -h {} \;
+
+      - name: Record APK sha256
+        run: sha256sum src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
+
+      - name: Upload workflow artifact (test build only — no release, no tag)
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixie-test-gateway-off-${{ github.sha }}
+          path: src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
+          if-no-files-found: error
