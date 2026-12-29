@@ -1070,11 +1070,9 @@ select {
   align-items: center;
   gap: 8px;
   padding: 8px 2px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.dockchips::-webkit-scrollbar {
-  display: none;
+  /* No overflow here: any non-visible overflow value forces the other axis to
+     auto too, turning this row into a scroll container that clips the model
+     dropdown opening upward from inside it (E 验收缺陷②). */
 }
 .dchip {
   display: inline-flex;

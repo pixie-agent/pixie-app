@@ -30,6 +30,7 @@ import type {
   TaskRunRecord,
 } from "./types";
 import { bootstrap, getConfig, updateConfig } from "./lib/storage";
+import { planModelChange, resolveComposerEngine } from "./lib/composerEngine";
 import { LANGUAGE_NAMES, SUPPORTED_LANGUAGES } from "./i18n";
 
 // Brand mark — same art as the app/README icon.
@@ -254,8 +255,15 @@ function AppShell() {
   const handleSystemPromptChange = useCallback((prompt: string) => setSystemPrompt(prompt), []);
 
   const handleModelChange = useCallback((model: string | undefined) => {
-    if (activeConversation) setConversationModel(activeConversation.id, model);
-  }, [activeConversation, setConversationModel]);
+    const plan = planModelChange(activeConversation?.id, model);
+    if (plan.kind === "setConversation") {
+      setConversationModel(plan.conversationId, plan.model);
+    } else if (plan.kind === "createConversation") {
+      // 空会话冷启：chip 挂在默认引擎上，但会话对象不存在，选择没有落点——
+      // 按默认引擎建会话并带上所选模型（E 验收缺陷①）。
+      createConversation(undefined, defaultEngine, plan.model);
+    }
+  }, [activeConversation, setConversationModel, createConversation, defaultEngine]);
 
   // Open a URL from a chat message in the system browser; open a file in the
   // preview sheet.
@@ -496,7 +504,7 @@ function AppShell() {
             value={draft}
             onChange={handleDraftChange}
             textareaRef={composerRef}
-            engine={activeConversation?.engine}
+            engine={resolveComposerEngine(activeConversation?.engine, defaultEngine)}
             model={activeConversation?.model}
             onModelChange={handleModelChange}
             engineModelConfigs={engineModelConfigs}
