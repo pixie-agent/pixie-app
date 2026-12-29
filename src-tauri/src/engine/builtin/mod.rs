@@ -2529,6 +2529,8 @@ mod tests {
                 "the timeout, not the 10 s stall, ended the request"
             );
         });
+    }
+    // -----------------------------------------------------------------------
     // Stop must really stop (defect 2): cancellation mid-stream
     // -----------------------------------------------------------------------
 
