@@ -424,11 +424,10 @@ action search
 
 ## g6
 # group: g
-# name: 组字中按完成动作键：先发文字再按回车
+# name: 组字中按完成动作键：守卫拦下，只定稿不回车（故事 G）
 compose : 今天天气
 action done
-# expect: 今天天气\n
-# expect-ref: 今天天气
+# expect: 今天天气
 
 ## g7
 # group: g

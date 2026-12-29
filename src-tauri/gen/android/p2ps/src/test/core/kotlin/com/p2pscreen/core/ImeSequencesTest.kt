@@ -60,6 +60,9 @@ class ImeSequencesTest {
             rig.ime.trace = { println("        $it") }
         }
         var refused = false
+        // 故事 G：组字中/刚结束时输入法转发的回车，守卫有意拦下——产品的电脑上少一个换行，和参考编辑框（系统规则）不同。
+        // 出现这种步之后（像被拒之后一样）不再对着参考框比这一段。
+        var diverged = false
         var previous: Pair<Step, Before>? = null
         val played = ArrayList<Step>()
         fun check() {
@@ -103,7 +106,8 @@ class ImeSequencesTest {
                 return
             }
             // 组字进行中，还没发出去的组字文字电脑上看不到（有意的）：等这一段组字结束（提交、结束组字）再比。
-            if (!compare || refused || after.composing != null) return
+            // 守卫拦过回车之后（diverged）产品有意和系统规则不同，也不再比。
+            if (!compare || refused || diverged || after.composing != null) return
             val host = after.host
             if (host != ref.string) {
                 mismatches += "${s.id} after '${step.line}': computer=${escape(host)} reference=${escape(ref.string)}"
@@ -113,6 +117,9 @@ class ImeSequencesTest {
             rig.play(s) { step ->
                 check()
                 if (step != null) {
+                    // 守卫判定要在这一步执行前看（onStep 在执行前调用；此时钟还没走这一步的 delay——
+                    // 带 delay 的两段都没有回车步，不受影响）。
+                    if (isGuardedEnter(step) && rig.ime.wouldBlockImeEnter()) diverged = true
                     previous = step to Before(rig.snapshot(), rig.keys.size, rig.sent.size, rig.notices.size, rig.messages.size, played.toList())
                     ref.apply(step)
                     played += step
@@ -129,7 +136,7 @@ class ImeSequencesTest {
         rig.ime.finishComposingText()
         val last = rig.host.toString()
         if (trace) println("    (finish composing)  host -> $last")
-        if (compare && !refused && last != ref.string) {
+        if (compare && !refused && !diverged && last != ref.string) {
             mismatches += "${s.id} at the end: computer=${escape(last)} reference=${escape(ref.string)}"
         }
         val kind = when {
@@ -143,6 +150,11 @@ class ImeSequencesTest {
 
     /** 有 debug 步（点了画面、焦点变了、断线）或者写了 expect-ref 的段：产品行为和系统编辑框有意不同，不逐步比。 */
     private fun stepByStep(s: Sequence) = s.expectRef == null && s.steps.none { Step.parse(it).op == "debug" }
+
+    /** 这一步是不是「输入法转发的回车/动作键」——守卫（故事 G）可能有意拦下的那两种。 */
+    private fun isGuardedEnter(step: Step) =
+        step.op == "action" ||
+            (step.op == "key" && (step.words.firstOrNull() == "ENTER" || step.words.firstOrNull() == "NUMPAD_ENTER"))
 
     private fun escape(text: String) = Step.escape(text).ifEmpty { "(empty)" }
 

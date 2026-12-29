@@ -993,25 +993,107 @@ class ImeEditTranslatorTest {
     // ------------------------------------------------------------------ 回车、动作键、收起输入法
 
     @Test
-    fun `the enter key sends the composing text first then presses enter`() {
+    fun `the enter key during composition only flushes the text and is blocked`() {
         ime.setComposingText("你好")
         ime.pressEnter()
+        // 故事 G 守卫：组字中的回车是组字确认——文字照常发出，回车本身不转发（电脑上不换行、不提交）。
         assertEquals(listOf("你好"), sent)
-        assertEquals(listOf(Key.ENTER), keys)
+        assertTrue(keys.isEmpty())
+        assertTrue(rig.messages.none { it.startsWith("k:") })
+        assertEquals(-1, ime.composingStart)
+        assertEquals("你好", rig.host.toString())
         ime.commitText("世界")
-        assertEquals("你好\n世界", rig.host.toString())
+        assertEquals("你好世界", rig.host.toString())
     }
 
     @Test
-    fun `an editor action sends the composing text first then presses enter`() {
+    fun `an editor action during composition only flushes the text and is blocked`() {
         ime.setComposingText("今天天气")
         ime.performEditorAction()
+        // 动作键与回车同判（故事 G）：组字中只定稿、不转发。
         assertEquals(listOf("今天天气"), sent)
-        assertEquals(listOf(Key.ENTER), keys)
-        assertEquals("今天天气\n", rig.host.toString())
-        // 动作键不往编辑框里放换行：之后的文字接在后面。
+        assertTrue(keys.isEmpty())
+        assertTrue(rig.messages.none { it.startsWith("k:") })
+        assertEquals("今天天气", rig.host.toString())
         ime.commitText("再见")
-        assertEquals("今天天气\n再见", rig.host.toString())
+        assertEquals("今天天气再见", rig.host.toString())
+    }
+
+    // ------------------------------------------------------------------ 回车守卫的窗口（故事 G：组字刚结束 150 毫秒内也拦）
+
+    @Test
+    fun `enter committed then pressed immediately is blocked (0ms)`() {
+        ime.setComposingText("你")
+        ime.commitText("好")
+        ime.pressEnter()
+        assertEquals(listOf("好"), sent)
+        assertTrue(keys.isEmpty())
+        assertEquals("好", rig.host.toString())
+    }
+
+    @Test
+    fun `enter 50ms after composition ends is still blocked`() {
+        ime.setComposingText("你")
+        ime.commitText("好")
+        rig.clock += 50
+        ime.pressEnter()
+        assertEquals(listOf("好"), sent)
+        assertTrue(keys.isEmpty())
+        assertEquals("好", rig.host.toString())
+    }
+
+    @Test
+    fun `editor action 149ms after composition ends is still blocked`() {
+        ime.setComposingText("你")
+        ime.commitText("好")
+        rig.clock += 149
+        ime.performEditorAction()
+        assertEquals(listOf("好"), sent)
+        assertTrue(keys.isEmpty())
+        assertEquals("好", rig.host.toString())
+    }
+
+    @Test
+    fun `enter 150ms after composition ends forwards like before the guard`() {
+        ime.setComposingText("你")
+        ime.commitText("好")
+        rig.clock += 150
+        ime.pressEnter()
+        assertEquals(listOf("好"), sent)
+        assertEquals(listOf(Key.ENTER), keys)
+        assertEquals("好\n", rig.host.toString())
+    }
+
+    @Test
+    fun `editor action 300ms after composition ends forwards like before the guard`() {
+        ime.setComposingText("你")
+        ime.commitText("好")
+        rig.clock += 300
+        ime.performEditorAction()
+        assertEquals(listOf("好"), sent)
+        assertEquals(listOf(Key.ENTER), keys)
+        assertEquals("好\n", rig.host.toString())
+    }
+
+    @Test
+    fun `enter with no composition ever forwards like before the guard`() {
+        ime.commitText("字")
+        ime.pressEnter()
+        assertEquals(listOf("字"), sent)
+        assertEquals(listOf(Key.ENTER), keys)
+        assertEquals("字\n", rig.host.toString())
+    }
+
+    @Test
+    fun `a physical keyboard enter is never blocked`() {
+        ime.setComposingText("e")
+        ime.commitText("e")
+        rig.external(InputEvent.KeyDown(Key.ENTER, emptySet()))
+        // 物理键盘不走输入法通道（接入层只把输入法的调用接进翻译器），守卫不管它：回车照常转发。
+        assertEquals(listOf("e"), sent)
+        assertTrue(keys.isEmpty())
+        assertEquals("e\n", rig.host.toString())
+        assertTrue(rig.messages.contains("k:ENTER"))
     }
 
     @Test
