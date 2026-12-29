@@ -825,24 +825,35 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         // 后的晚到 agent-error 是归位的必然回声，不是真失败——不再弹「回答中途
         // 断了，请重试。」红横幅（QA R6b/R6c/A-10a 实测：它与消息框「内容已保留，
         // 点继续接着写」语义相反，横幅重试还会引导用户丢掉已生成内容）。判据与
-        // 下面缺陷③的消息状态守卫同源：最后一条消息已被终态收口（非在途）即为
-        // 回声；在途仍是真失败，照常弹横幅（R3：不吞真错误）。
+        // 下面缺陷③的消息状态守卫同源：这一路生成的目标消息（无续写目标时即
+        // 最后一条）已被终态收口（非在途）即为回声；在途仍是真失败，照常弹
+        // 横幅（R3：不吞真错误）。
         const echoWsId = findWorkspaceForConversation(
           allConversationsRef.current, err.conversation_id, convIndexRef,
         );
         const echoConv = echoWsId
           ? allConversationsRef.current[echoWsId]?.find((c) => c.id === err.conversation_id)
           : undefined;
-        const echoLast = echoConv?.messages[echoConv.messages.length - 1];
+        // B2 续写目标先读出：回声判据按目标走（PO 口径）。
+        const resumeTarget = continueTargetsRef.current.get(err.conversation_id);
+        // 有续写目标（一键继续，含 B2-8 续写较早中断消息）→ 按目标那条消息的
+        // 状态判：在途=真失败弹横幅，已收口=归位回声不弹；没有续写目标（普通
+        // 发送/重试，目标必是最后一条）维持看末条（R1 原口径原样保留）。B2-8
+        // 场景里末条早已收口，按末条判会把真失败误判成回声吞掉横幅。目标消息
+        // 找不到（会话已重载等）→ undefined 按真失败弹（不吞错，与末条缺失同
+        // 保守方向）。横幅与下面 B2 气泡回填同时给、不互斥（气泡分支不碰
+        // setError）。
+        const echoSubject = resumeTarget
+          ? echoConv?.messages.find((m) => m.id === resumeTarget.messageId)
+          : echoConv?.messages[echoConv.messages.length - 1];
         // Worded here rather than by the backend, so it is in the user's
         // language and says what they can do about it.
-        if (!lateErrorIsSettleEcho(echoLast?.role, echoLast?.status)) {
+        if (!lateErrorIsSettleEcho(echoSubject?.role, echoSubject?.status)) {
           setError(describeModelFailure(err));
         }
 
         // B2 续写:失败落回它自己的气泡 —— 有正文保持「已中断」,没正文落
         // 错误块;失败原因一行存进 failureText,「继续」按钮原样挂回。
-        const resumeTarget = continueTargetsRef.current.get(err.conversation_id);
         if (resumeTarget) {
           setAllConversations((prev) =>
             patchConversation(prev, err.conversation_id, (conv) => {
