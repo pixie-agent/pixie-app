@@ -58,3 +58,36 @@ export function settleInterruptedConversations(
   }
   return next;
 }
+
+/**
+ * B3 重新回答 (design spec §2.1, PO decision e448): the degraded regenerate
+ * entry hangs ONLY on the most recent failed reply — and only while it is
+ * still the last message of the conversation. The action regenerates the
+ * whole round (old retry semantics: everything after the original user
+ * message is discarded), so an older failure with newer turns after it must
+ * not offer the entry — that would delete the later conversation, the hidden
+ * destruction the spec refuses to expose. Earlier failures keep only
+ * copy/delete (plus B2's「继续」).
+ *
+ * Returns the assistant message id to hang the entry on, or null when there
+ * is no eligible target. The caller additionally gates on "the conversation
+ * is not generating right now".
+ */
+export function restartTargetMessage(messages: Message[]): string | null {
+  const last = messages[messages.length - 1];
+  if (!last || last.role !== "assistant") return null;
+  if (last.status !== "interrupted" && last.status !== "error") return null;
+  return last.id;
+}
+
+/**
+ * Nearest user message strictly before index `from` — the original prompt of
+ * the round a failed assistant reply belongs to (used by the 重新回答
+ * handler; same lookup the「继续」seed build does). Null when none exists.
+ */
+export function nearestUserBefore(messages: Message[], from: number): Message | null {
+  for (let i = from - 1; i >= 0; i--) {
+    if (messages[i].role === "user") return messages[i];
+  }
+  return null;
+}

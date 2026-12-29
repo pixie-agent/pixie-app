@@ -28,6 +28,12 @@ interface MessageBubbleProps {
   onOpenPreview: (t: PreviewRequest) => void;
   onRetry?: () => void;
   onDelete?: () => void;
+  /** B3 重新回答 (design spec §2.1): regenerate the whole round from the
+   *  original user message, discarding this reply — the old retry semantics,
+   *  no confirmation dialog. ChatView provides it only on the most recent
+   *  failed assistant bubble; the entry is degraded action-row styling and
+   *  must not compete with the primary「继续」. */
+  onRegenerate?: () => void;
   /** Interrupted messages only: show the「内容已保留…」hint line. ChatView
    *  passes true for the first interrupted message on screen (design spec §2:
    *  later ones show the title only, to reduce noise). */
@@ -512,7 +518,7 @@ function InterruptedIcon() {
   );
 }
 
-function MessageBubbleImpl({ message, basePath, onOpenPreview, onRetry, onDelete, showHint, onContinue, resumePrefix }: MessageBubbleProps) {
+function MessageBubbleImpl({ message, basePath, onOpenPreview, onRetry, onDelete, onRegenerate, showHint, onContinue, resumePrefix }: MessageBubbleProps) {
   const { t } = useTranslation();
   const isUser = message.role === "user";
   const isStreaming = !isUser && message.status === "streaming";
@@ -619,13 +625,17 @@ function MessageBubbleImpl({ message, basePath, onOpenPreview, onRetry, onDelete
       <button className="msg-action-btn" onClick={() => copyText(message.content)}>
         {t("common.copy")}
       </button>
-      {onRetry && (
-        <button
-          className="msg-action-btn"
-          style={isError ? { color: "var(--accent)", fontWeight: 600 } : undefined}
-          onClick={onRetry}
-        >
+      {/* User bubble「重试」stays as-is (PO decision 5). On assistant bubbles
+          the old highlighted retry is REPLACED by the degraded action-row
+          「重新回答」(spec §2.1 / §5) — plain sibling styling, no accent. */}
+      {isUser && onRetry && (
+        <button className="msg-action-btn" onClick={onRetry}>
           {t("common.retry")}
+        </button>
+      )}
+      {!isUser && onRegenerate && (
+        <button className="msg-action-btn" onClick={onRegenerate}>
+          {t("recovery.restart")}
         </button>
       )}
       {onDelete && (
