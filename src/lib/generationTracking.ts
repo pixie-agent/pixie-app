@@ -201,6 +201,33 @@ export function terminalContentBackfillable(status: string | undefined, content:
   return status === "done" && content.trim().length === 0;
 }
 
+/**
+ * 归位来源 vs 真断流分类（settle-banner-fix，R1/R3 口径，QA run-log R6b/R6c/A-10a）。
+ *
+ * 看门狗/预算/划任务归位都会切断引擎流，后端随后必然报
+ * 「stream ended before message_stop」→ 晚到 agent-error。这条错误是归位的
+ * *必然回声*，不是新的失败：若照常弹「回答中途断了，请重试。」红横幅，就与
+ * 消息框「回答中断了/内容已保留，点继续接着写」语义相反，且横幅区的重试
+ * 入口会引导用户重发、丢掉已生成内容。
+ *
+ * 判据与缺陷③的消息状态守卫（terminalEventPatchable）同源：agent-error 到达
+ * 时看该会话最后一条消息——
+ *  - 已是显式终态（interrupted/error/done，不可结算）：在途流早已被归位/停止
+ *    收口 → 这条错误按归位回声处理（不弹失败横幅；消息自身的终态块照旧展示）。
+ *  - 仍在途（sending/streaming/无状态遗留）：流活着死了就是真死 → 真失败，
+ *    照常弹横幅（R3：不吞真错误）。
+ *  - 没有 assistant 消息（异常形状）：无从判定为回声，保守按真失败展示。
+ *
+ * 纯函数、零依赖（node --test 直测）；调用方从 allConversationsRef 读最后一条
+ * 消息的 role/status 传入。
+ */
+export function lateErrorIsSettleEcho(
+  lastRole: string | undefined,
+  lastStatus: string | undefined,
+): boolean {
+  return lastRole === "assistant" && !terminalEventPatchable(lastStatus);
+}
+
 // ---- 服务 → 前端事件（window 回调，Kotlin evaluateJavascript 调用） ----
 
 declare global {
