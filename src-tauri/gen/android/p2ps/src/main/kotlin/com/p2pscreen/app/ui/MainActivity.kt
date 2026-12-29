@@ -4,6 +4,7 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
@@ -86,9 +87,12 @@ class MainActivity : AppCompatActivity() {
         binding.addressInput.setOnEditorActionListener { _, actionId, event ->
             if (actionId == EditorInfo.IME_ACTION_GO) {
                 // 输入法转发来的「前往」先过组字守卫（故事 G）：组字还在、或刚结束 150 毫秒内的不连接。
-                // event==null 是输入法动作键（performEditorAction）；带软键盘标记的是输入法用按键事件转发的回车（要拦的窄缝）。
-                // 物理键盘的回车（event 非空，两样标记都没有）不算输入法动作，照旧连接。
-                val fromIme = event == null || (event.flags and (KeyEvent.FLAG_EDITOR_ACTION or KeyEvent.FLAG_SOFT_KEYBOARD)) != 0
+                // event==null 是输入法动作键（performEditorAction）；「是不是输入法来的」认一样就行：
+                // 带 FLAG_EDITOR_ACTION / FLAG_SOFT_KEYBOARD，或者设备号是虚拟键盘——有的输入法自己 new 事件
+                // 再 sendKeyEvent，不带标记但设备号仍是虚拟键盘。物理键盘设备号不是它，照旧连接。
+                val fromIme = event == null ||
+                    (event.flags and (KeyEvent.FLAG_EDITOR_ACTION or KeyEvent.FLAG_SOFT_KEYBOARD)) != 0 ||
+                    event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD
                 if (fromIme && addressImeTracker.shouldBlockImeEnter()) return@setOnEditorActionListener true
                 onConnectClicked()
                 true
