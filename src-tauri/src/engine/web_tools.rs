@@ -954,8 +954,14 @@ mod tests {
         assert!(matches!(classify_host("10.1.2.3"), TargetCheck::Denied));
         assert!(matches!(classify_host("192.168.1.10"), TargetCheck::Denied));
         assert!(matches!(classify_host("172.16.0.1"), TargetCheck::Denied));
-        assert!(matches!(classify_host("172.31.255.255"), TargetCheck::Denied));
-        assert!(matches!(classify_host("169.254.169.254"), TargetCheck::Denied));
+        assert!(matches!(
+            classify_host("172.31.255.255"),
+            TargetCheck::Denied
+        ));
+        assert!(matches!(
+            classify_host("169.254.169.254"),
+            TargetCheck::Denied
+        ));
         assert!(matches!(classify_host("::1"), TargetCheck::Denied));
         assert!(matches!(
             classify_host("::ffff:127.0.0.1"),
