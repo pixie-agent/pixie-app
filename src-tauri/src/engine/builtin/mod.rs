@@ -293,6 +293,25 @@ pub struct ContinuedTool {
     pub is_error: bool,
 }
 
+/// One message of the conversation history the UI reports on send/continue
+/// (story S「重启后上下文续上」), so a transcript rebuilt from scratch after a
+/// process restart can carry the conversation's past. Mirrors the frontend
+/// `Message` minus everything a request never carried: images never reach the
+/// engine, thinking is never re-sent (B2 precedent), statuses and usage are
+/// UI-only. The frontend sends only completed tool steps — the same filter the
+/// B2 continue applies (dangling calls are deliberately left out).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryMessage {
+    /// "user" | "assistant"; anything else is skipped when assembling.
+    pub role: String,
+    /// The message text, exactly as the UI holds it (a KB context wrapper in
+    /// old conversations stays — it is part of what the live transcript had).
+    pub content: String,
+    /// Completed tool steps of an assistant bubble (same shape as the
+    /// continue report — see [`ContinuedTool`]).
+    pub tools: Vec<ContinuedTool>,
+}
+
 impl ApiFailure {
     /// Read `pixie-pi`'s terminal error message. `secret` (the key the request
     /// was sent with) is scrubbed from everything kept.
@@ -613,19 +632,51 @@ impl BuiltinSession {
     /// - thinking is never re-sent: the seeded prefix is plain text, and the
     ///   model decides afresh whether to think or call tools again.
     ///
+    /// `history` is the conversation history the UI reports (story S). A
+    /// transcript that holds nothing of its own — a cold session after a
+    /// process restart, or one whose previous continue failed and rolled all
+    /// the way back — is seeded from it first, so the resumed request carries
+    /// the conversation's past. A transcript that already holds anything is
+    /// the authority (its turns are the session's own; live resume, B2
+    /// semantics) and the report is ignored there.
+    ///
     /// Returns only the continuation's text (the prefix is not repeated).
     pub async fn run_turn_continue(
         &mut self,
         prompt: &str,
         prefix: &str,
         tools: &[ContinuedTool],
+        history: &[HistoryMessage],
         cancel_token: CancellationToken,
         mut emit: impl FnMut(NormalizedEvent),
     ) -> Result<(String, bool)> {
         self.cancel_token = cancel_token;
         self.last_error = None;
 
-        let history_len = self.seed_continue_turn(prompt, prefix, tools);
+        let pre_len = self.session.messages.len();
+        // Where the seeded history ends: the prompt search must not reach into
+        // it (an older turn may repeat the exact same prompt text).
+        let mut search_from = 0usize;
+        if pre_len == 0 && !history.is_empty() {
+            let (seeded, skipped) = assemble_history(history);
+            if skipped > 0 {
+                log::warn!(
+                    "[builtin] continue history seed: skipped {} unusable entries",
+                    skipped
+                );
+            }
+            if !seeded.is_empty() {
+                log::info!(
+                    "[builtin] continue history seed: {} entries -> {} transcript messages",
+                    history.len(),
+                    seeded.len()
+                );
+                self.session.messages.extend(seeded);
+                search_from = self.session.messages.len();
+            }
+        }
+
+        let _history_len = self.seed_continue_turn(prompt, prefix, tools, search_from);
 
         // The turn's context is already in the transcript, so the pass loop is
         // started without a new prompt — an empty prompt list makes the agent
@@ -635,8 +686,10 @@ impl BuiltinSession {
         if let Some((failure, renew_error)) = failure {
             had_error = true;
             // The resume request failed before producing anything: roll the
-            // whole seeded context back so the next turn starts clean.
-            self.session.messages.truncate(history_len);
+            // whole seeded context back so the next attempt starts clean —
+            // including a history seeded this call, so a retry re-seeds it
+            // from the fresh report instead of stacking onto a half state.
+            self.session.messages.truncate(pre_len);
             self.last_error = Some(failure.summary());
             log::error!("[builtin] continue request failed: {}", failure.summary());
             emit(NormalizedEvent::ApiError {
@@ -863,6 +916,38 @@ impl BuiltinSession {
         }
     }
 
+    /// Story S: seed an EMPTY transcript from the UI-reported conversation
+    /// history, so a request built after a process restart (or after a turn
+    /// rolled all the way back) carries the conversation's past. A transcript
+    /// that already holds anything is the authority — it is left untouched,
+    /// and the report is ignored (the warm path is unchanged; the frontend
+    /// always reports its history, and the backend decides when it matters).
+    ///
+    /// Returns the number of transcript messages added (0 = nothing seeded:
+    /// the transcript was not empty, or the report mapped to nothing).
+    pub fn seed_history_if_empty(&mut self, history: &[HistoryMessage]) -> usize {
+        if !self.session.messages.is_empty() {
+            return 0;
+        }
+        let (seeded, skipped) = assemble_history(history);
+        if skipped > 0 {
+            log::warn!(
+                "[builtin] history seed: skipped {} unusable entries",
+                skipped
+            );
+        }
+        if seeded.is_empty() {
+            return 0;
+        }
+        log::info!(
+            "[builtin] history seed: {} entries -> {} transcript messages",
+            history.len(),
+            seeded.len()
+        );
+        self.session.messages.extend(seeded);
+        self.session.messages.len()
+    }
+
     /// Rebuild the transcript so it ends where the interrupted turn broke off,
     /// ready for a continuation request. Returns the transcript length BEFORE
     /// seeding, so a failed resume can roll everything back.
@@ -879,15 +964,26 @@ impl BuiltinSession {
     ///   what the frontend reports — the prompt, one assistant message with
     ///   all completed tool calls, their answers, then the prefix.
     ///
+    /// `search_from` is the length of any history seeded from the UI's report
+    /// before this call (story S): the prompt search starts there, so an older
+    /// turn in the seeded history that repeats the exact same text cannot be
+    /// mistaken for this turn's own context — with a seeded history the turn
+    /// is not in the transcript at all, and the cold shape is forced.
+    ///
     /// Thinking is never seeded in either shape.
-    fn seed_continue_turn(&mut self, prompt: &str, prefix: &str, tools: &[ContinuedTool]) -> usize {
+    fn seed_continue_turn(
+        &mut self,
+        prompt: &str,
+        prefix: &str,
+        tools: &[ContinuedTool],
+        search_from: usize,
+    ) -> usize {
         let history_len = self.session.messages.len();
 
-        let base = self
-            .session
-            .messages
+        let base = self.session.messages[search_from..]
             .iter()
-            .rposition(|m| matches!(m, Message::User(u) if u.text_content() == prompt));
+            .rposition(|m| matches!(m, Message::User(u) if u.text_content() == prompt))
+            .map(|i| i + search_from);
 
         if let Some(base) = base {
             // Live session: walk forward from the prompt and keep only the
@@ -921,50 +1017,111 @@ impl BuiltinSession {
             // Cold session: reconstruct the turn from the frontend's report.
             let messages = &mut self.session.messages;
             messages.push(Message::User(UserMessage::text(prompt)));
-            if !tools.is_empty() {
-                let calls = tools
-                    .iter()
-                    .map(|t| ContentBlock::ToolCall {
-                        id: t.id.clone(),
-                        name: t.name.clone(),
-                        arguments: t
-                            .input
-                            .as_deref()
-                            .and_then(|raw| serde_json::from_str(raw).ok())
-                            .unwrap_or_else(|| serde_json::Value::Object(Default::default())),
-                    })
-                    .collect();
-                messages.push(Message::Assistant(AssistantMessage {
-                    content: calls,
-                    ..AssistantMessage::empty()
-                }));
-                for t in tools {
-                    messages.push(Message::ToolResult(ToolResultMessage {
-                        tool_call_id: t.id.clone(),
-                        tool_name: t.name.clone(),
-                        content: vec![ToolResultContent::text(
-                            t.result.clone().unwrap_or_default(),
-                        )],
-                        is_error: t.is_error,
-                        timestamp: now_ms(),
-                    }));
-                }
-            }
+            push_tool_steps(messages, tools);
         }
 
         if !prefix.is_empty() {
-            self.session
-                .messages
-                .push(Message::Assistant(AssistantMessage {
-                    content: vec![ContentBlock::Text {
-                        text: prefix.to_string(),
-                    }],
-                    ..AssistantMessage::empty()
-                }));
+            push_assistant_text(&mut self.session.messages, prefix);
         }
 
         history_len
     }
+}
+
+/// Append the transcript pair completed tool steps map to: one assistant
+/// message carrying every `tool_use` block, then each step's `tool_result`
+/// answer — the shape a live turn produces. B2's continue seed and story S's
+/// history assembly share this mapping (同形,提取公用).
+fn push_tool_steps(messages: &mut Vec<Message>, tools: &[ContinuedTool]) {
+    if tools.is_empty() {
+        return;
+    }
+    messages.push(Message::Assistant(AssistantMessage {
+        content: tools
+            .iter()
+            .map(|t| ContentBlock::ToolCall {
+                id: t.id.clone(),
+                name: t.name.clone(),
+                arguments: t
+                    .input
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .unwrap_or_else(|| serde_json::Value::Object(Default::default())),
+            })
+            .collect(),
+        ..AssistantMessage::empty()
+    }));
+    for t in tools {
+        messages.push(Message::ToolResult(ToolResultMessage {
+            tool_call_id: t.id.clone(),
+            tool_name: t.name.clone(),
+            content: vec![ToolResultContent::text(
+                t.result.clone().unwrap_or_default(),
+            )],
+            is_error: t.is_error,
+            timestamp: now_ms(),
+        }));
+    }
+}
+
+/// Append an assistant text block: a re-seeded reply prefix (B2) or a history
+/// entry's text (story S).
+fn push_assistant_text(messages: &mut Vec<Message>, text: &str) {
+    messages.push(Message::Assistant(AssistantMessage {
+        content: vec![ContentBlock::Text {
+            text: text.to_string(),
+        }],
+        ..AssistantMessage::empty()
+    }));
+}
+
+/// Story S: map the UI-reported conversation history to transcript messages,
+/// in the UI's order. Skipped, with a count the caller logs:
+/// - "system" entries (and any unknown role) — a request never carried them;
+/// - user turns with no text;
+/// - assistant bubbles with neither text nor completed tools — a pure failure
+///   bubble is a UI affordance, not conversation content.
+///
+/// A user turn the model never answered is dropped, mirroring how a live
+/// session rolls a failed turn back ([`BuiltinSession::forget_failed_tail`]):
+/// it is exactly the entry left behind when nothing answered it, and two
+/// adjacent user turns are a shape live turns never produce (the turn being
+/// sent, or the reconstructed turn of a continue, always follows the report).
+/// Thinking is never assembled (B2 precedent).
+/// Returns the messages and the number of skipped entries.
+fn assemble_history(history: &[HistoryMessage]) -> (Vec<Message>, usize) {
+    let mut messages = Vec::new();
+    let mut skipped = 0usize;
+    // The most recent user turn not yet answered; dropped when another user
+    // turn arrives or the report ends.
+    let mut pending_user: Option<String> = None;
+    for msg in history {
+        match msg.role.as_str() {
+            "user" => {
+                if msg.content.trim().is_empty() {
+                    skipped += 1;
+                    continue;
+                }
+                pending_user = Some(msg.content.clone());
+            }
+            "assistant" => {
+                let has_tools = !msg.tools.is_empty();
+                if msg.content.trim().is_empty() && !has_tools {
+                    skipped += 1;
+                    continue;
+                }
+                if let Some(text) = pending_user.take() {
+                    messages.push(Message::User(UserMessage::text(&text)));
+                }
+                push_tool_steps(&mut messages, &msg.tools);
+                if !msg.content.trim().is_empty() {
+                    push_assistant_text(&mut messages, &msg.content);
+                }
+            }
+            _ => skipped += 1,
+        }
+    }
+    (messages, skipped)
 }
 
 /// Drop every `tool_use` block that never received a `tool_result`: a request
@@ -3046,30 +3203,39 @@ mod tests {
 
     impl Rig {
         /// Run the resume; returns what `run_turn_continue` returns, the events
-        /// it emitted and the text that streamed to the UI.
+        /// it emitted and the text that streamed to the UI. `history` is the
+        /// UI-reported conversation history (story S) — empty by default.
         async fn continue_turn(
             &mut self,
             prompt: &str,
             prefix: &str,
             tools: &[ContinuedTool],
+            history: &[HistoryMessage],
         ) -> (String, bool, Vec<NormalizedEvent>, String) {
             let mut events = Vec::new();
             let streamed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
             let sink = streamed.clone();
             let (final_text, had_error) = self
                 .session
-                .run_turn_continue(prompt, prefix, tools, CancellationToken::new(), |evt| {
-                    if let NormalizedEvent::TextDelta {
-                        text: delta,
-                        event_type,
-                    } = &evt
-                    {
-                        if *event_type == "delta" {
-                            sink.lock().unwrap().push_str(delta);
+                .run_turn_continue(
+                    prompt,
+                    prefix,
+                    tools,
+                    history,
+                    CancellationToken::new(),
+                    |evt| {
+                        if let NormalizedEvent::TextDelta {
+                            text: delta,
+                            event_type,
+                        } = &evt
+                        {
+                            if *event_type == "delta" {
+                                sink.lock().unwrap().push_str(delta);
+                            }
                         }
-                    }
-                    events.push(evt);
-                })
+                        events.push(evt);
+                    },
+                )
                 .await
                 .unwrap();
             let streamed = streamed.lock().unwrap().clone();
@@ -3098,6 +3264,7 @@ mod tests {
                     "hello",
                     "partial re",
                     &[continued("toolu_1", "{}", "a.txt", false)],
+                    &[],
                 )
                 .await;
 
@@ -3160,7 +3327,12 @@ mod tests {
             rig.session.session.messages = messages;
 
             let (final_text, had_error, _events, _streamed) = rig
-                .continue_turn("hello", "partial", &[continued("t1", "{}", "a.txt", false)])
+                .continue_turn(
+                    "hello",
+                    "partial",
+                    &[continued("t1", "{}", "a.txt", false)],
+                    &[],
+                )
                 .await;
 
             assert_eq!(final_text, " again");
@@ -3218,6 +3390,7 @@ mod tests {
                     "hello",
                     "partial",
                     &[continued("t1", r#"{"path":"a.txt"}"#, "listing", false)],
+                    &[],
                 )
                 .await;
 
@@ -3261,7 +3434,12 @@ mod tests {
             rig.session.session.messages = before.clone();
 
             let (final_text, had_error, events, streamed) = rig
-                .continue_turn("hello", "partial", &[continued("t1", "{}", "a.txt", false)])
+                .continue_turn(
+                    "hello",
+                    "partial",
+                    &[continued("t1", "{}", "a.txt", false)],
+                    &[],
+                )
                 .await;
 
             assert!(had_error);
@@ -3293,6 +3471,383 @@ mod tests {
                 }
                 assert_eq!(got, want);
             }
+
+            rig.cleanup();
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Story S「重启后上下文续上」: the UI-reported conversation history
+    // -----------------------------------------------------------------------
+
+    /// One history entry as the UI reports it.
+    fn hist_user(content: &str) -> HistoryMessage {
+        HistoryMessage {
+            role: "user".to_string(),
+            content: content.to_string(),
+            tools: vec![],
+        }
+    }
+
+    fn hist_assistant(content: &str, tools: Vec<ContinuedTool>) -> HistoryMessage {
+        HistoryMessage {
+            role: "assistant".to_string(),
+            content: content.to_string(),
+            tools,
+        }
+    }
+
+    /// The report maps 1:1 onto the transcript in the UI's order: user text as
+    /// a user turn, an assistant bubble's completed tool steps as the
+    /// tool_use/tool_result pair and its text as a text block after them.
+    #[test]
+    fn history_assembles_in_the_ui_order_with_tool_pairs() {
+        let report = vec![
+            hist_user("first question"),
+            hist_assistant(
+                "first answer",
+                vec![continued("t1", r#"{"path":"a.txt"}"#, "listing", false)],
+            ),
+            hist_user("second question"),
+            hist_assistant("second answer", vec![]),
+        ];
+        let (messages, skipped) = assemble_history(&report);
+        assert_eq!(skipped, 0);
+        assert_eq!(messages.len(), 6);
+        assert!(matches!(&messages[0], Message::User(u) if u.text_content() == "first question"));
+        assert!(matches!(
+            &messages[1],
+            Message::Assistant(a)
+                if matches!(
+                    &a.content[0],
+                    ContentBlock::ToolCall { id, name, .. } if id == "t1" && name == "ls"
+                )
+        ));
+        assert!(matches!(
+            &messages[2],
+            Message::ToolResult(t) if t.tool_call_id == "t1" && !t.is_error
+        ));
+        assert!(matches!(
+            &messages[3],
+            Message::Assistant(a) if a.text_content() == "first answer"
+        ));
+        assert!(matches!(
+            &messages[4],
+            Message::User(u) if u.text_content() == "second question"
+        ));
+        assert!(matches!(
+            &messages[5],
+            Message::Assistant(a) if a.text_content() == "second answer"
+        ));
+    }
+
+    /// A user turn the model never answered is dropped — the same rollback a
+    /// live session applies to a failed turn that produced nothing
+    /// (`forget_failed_tail`) — both when a later turn follows and at the end
+    /// of the report (the turn being sent always contributes the next user
+    /// message). An answered turn stays.
+    #[test]
+    fn history_drops_unanswered_user_turns() {
+        let report = vec![
+            hist_user("q1"),
+            hist_assistant("a1", vec![]),
+            hist_user("failed round, nothing streamed"),
+            hist_user("q2"),
+            hist_assistant("a2", vec![]),
+            hist_user("trailing unanswered"),
+        ];
+        let (messages, _skipped) = assemble_history(&report);
+        let texts: Vec<String> = messages
+            .iter()
+            .map(|m| match m {
+                Message::User(u) => u.text_content(),
+                Message::Assistant(a) => a.text_content(),
+                Message::ToolResult(_) => String::new(),
+            })
+            .collect();
+        assert_eq!(texts, vec!["q1", "a1", "q2", "a2"]);
+    }
+
+    /// Unusable entries are skipped, the rest still seeds (S4 degradation):
+    /// system entries, empty user text, a pure failure bubble (no text, no
+    /// completed tools), a tool step whose raw input is not JSON (mapped to
+    /// empty arguments, B2 precedent).
+    #[test]
+    fn history_skips_unusable_entries_and_keeps_the_rest() {
+        let report = vec![
+            HistoryMessage {
+                role: "system".to_string(),
+                content: "noise".to_string(),
+                tools: vec![],
+            },
+            hist_user("   "),
+            hist_assistant("", vec![]),
+            hist_user("q1"),
+            hist_assistant(
+                "a1",
+                vec![ContinuedTool {
+                    id: "t1".to_string(),
+                    name: "ls".to_string(),
+                    input: Some("not json".to_string()),
+                    result: Some("out".to_string()),
+                    is_error: false,
+                }],
+            ),
+        ];
+        let (messages, skipped) = assemble_history(&report);
+        assert_eq!(skipped, 3);
+        // q1 → tool pair (call + result) → a1 text.
+        assert_eq!(messages.len(), 4);
+        assert!(matches!(&messages[0], Message::User(u) if u.text_content() == "q1"));
+        let Message::Assistant(a) = &messages[1] else {
+            panic!("assistant expected");
+        };
+        assert!(matches!(
+            &a.content[0],
+            ContentBlock::ToolCall { arguments, .. } if *arguments == serde_json::json!({})
+        ));
+        assert!(matches!(&messages[2], Message::ToolResult(t) if t.tool_call_id == "t1"));
+        assert!(matches!(&messages[3], Message::Assistant(a) if a.text_content() == "a1"));
+    }
+
+    /// An empty report maps to nothing.
+    #[test]
+    fn an_empty_history_report_maps_to_nothing() {
+        let (messages, skipped) = assemble_history(&[]);
+        assert!(messages.is_empty());
+        assert_eq!(skipped, 0);
+    }
+
+    /// Seeding only touches an empty transcript: a warm session (its own turns
+    /// are the authority) is left byte-for-byte alone, a cold session takes
+    /// the report.
+    #[test]
+    fn history_seed_only_touches_an_empty_transcript() {
+        let (_guard, _clean) = fresh();
+        let mut session = BuiltinSession::new(None, None, ".", &resolve_config());
+
+        let report = vec![hist_user("q1"), hist_assistant("a1", vec![])];
+        assert_eq!(session.seed_history_if_empty(&report), 2);
+        assert_eq!(session.session.messages.len(), 2);
+
+        // Warm: ignored, untouched — and a second seed does not stack.
+        assert_eq!(session.seed_history_if_empty(&report), 0);
+        assert_eq!(session.session.messages.len(), 2);
+
+        session.session.messages.clear();
+        assert_eq!(session.seed_history_if_empty(&report), 2);
+        assert_eq!(session.session.messages.len(), 2);
+    }
+
+    /// S1/S3: after a restart (cold transcript) the first send's request
+    /// carries the reported history ahead of the new prompt — same messages,
+    /// same order as the UI.
+    #[test]
+    fn send_after_a_restart_carries_the_reported_history() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![Reply::Text(" fresh answer")], None).await;
+            let report = vec![
+                hist_user("first question"),
+                hist_assistant("first answer", vec![continued("t1", "{}", "a.txt", false)]),
+            ];
+            // q1 → tool pair → a1.
+            assert_eq!(rig.session.seed_history_if_empty(&report), 4);
+
+            let (final_text, had_error) = rig
+                .session
+                .run_turn("second question", &[], |_| {})
+                .await
+                .unwrap();
+            assert_eq!(final_text, " fresh answer");
+            assert!(!had_error);
+
+            let seen = rig.next_request();
+            // q1 → tool_use t1 → tool_result → a1 → the new prompt, in order.
+            assert_eq!(
+                seen.roles(),
+                vec!["user", "assistant", "user", "assistant", "user"]
+            );
+            assert_eq!(request_text(&seen.messages[0]), "first question");
+            assert_eq!(seen.messages[1]["content"][0]["type"], "tool_use");
+            assert_eq!(seen.messages[1]["content"][0]["id"], "t1");
+            assert_eq!(seen.messages[2]["content"][0]["type"], "tool_result");
+            assert_eq!(seen.messages[2]["content"][0]["tool_use_id"], "t1");
+            assert_eq!(request_text(&seen.messages[3]), "first answer");
+            assert_eq!(request_text(&seen.messages[4]), "second question");
+
+            rig.cleanup();
+        });
+    }
+
+    /// S5: no report — the cold-send request stays exactly what it was before
+    /// story S: the bare prompt (one user message).
+    #[test]
+    fn send_without_a_report_stays_the_bare_prompt() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![Reply::Text(" ok")], None).await;
+            rig.session
+                .run_turn("only question", &[], |_| {})
+                .await
+                .unwrap();
+            let seen = rig.next_request();
+            assert_eq!(seen.roles(), vec!["user"]);
+            assert_eq!(request_text(&seen.messages[0]), "only question");
+            rig.cleanup();
+        });
+    }
+
+    /// S2: after a restart, continuing the interrupted round seeds the
+    /// reported history first and reconstructs the turn behind it — the
+    /// request is history + prompt + tool work + prefix.
+    #[test]
+    fn continue_after_a_restart_seeds_history_then_the_turn() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![Reply::Text(" resumed")], None).await;
+            assert!(rig.transcript().is_empty(), "cold session starts empty");
+
+            let history = vec![
+                hist_user("earlier question"),
+                hist_assistant("earlier answer", vec![]),
+            ];
+            let (final_text, had_error, _events, _streamed) = rig
+                .continue_turn(
+                    "the interrupted question",
+                    "partial",
+                    &[continued("t1", "{}", "a.txt", false)],
+                    &history,
+                )
+                .await;
+            assert_eq!(final_text, " resumed");
+            assert!(!had_error);
+
+            let seen = rig.next_request();
+            assert_eq!(
+                seen.roles(),
+                vec![
+                    "user",
+                    "assistant",
+                    "user",
+                    "assistant",
+                    "user",
+                    "assistant"
+                ]
+            );
+            assert_eq!(request_text(&seen.messages[0]), "earlier question");
+            assert_eq!(request_text(&seen.messages[1]), "earlier answer");
+            assert_eq!(request_text(&seen.messages[2]), "the interrupted question");
+            assert_eq!(seen.messages[3]["content"][0]["type"], "tool_use");
+            assert_eq!(request_text(&seen.messages[5]), "partial");
+
+            rig.cleanup();
+        });
+    }
+
+    /// S4: a continue whose request fails rolls the seeded history back too,
+    /// so a retry re-seeds it from the fresh report instead of stacking onto
+    /// the remains.
+    #[test]
+    fn continue_history_failure_rolls_back_and_a_retry_reseeds() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![REJECTED, Reply::Text(" resumed")], None).await;
+            let history = vec![
+                hist_user("earlier question"),
+                hist_assistant("earlier answer", vec![]),
+            ];
+
+            let (final_text, had_error, events, _streamed) =
+                rig.continue_turn("q", "partial", &[], &history).await;
+            assert!(had_error);
+            assert_eq!(final_text, "");
+            assert!(api_error_of(&events).is_some());
+            assert!(
+                rig.transcript().is_empty(),
+                "the failed attempt must roll all the way back, got {} messages",
+                rig.transcript().len()
+            );
+
+            let (final_text, had_error, _events, _streamed) =
+                rig.continue_turn("q", "partial", &[], &history).await;
+            assert_eq!(final_text, " resumed");
+            assert!(!had_error);
+
+            let seen = rig.next_request();
+            assert_eq!(seen.roles(), vec!["user", "assistant", "user", "assistant"]);
+            assert_eq!(request_text(&seen.messages[0]), "earlier question");
+            assert_eq!(request_text(&seen.messages[1]), "earlier answer");
+            assert_eq!(request_text(&seen.messages[2]), "q");
+            assert_eq!(request_text(&seen.messages[3]), "partial");
+
+            rig.cleanup();
+        });
+    }
+
+    /// A live session is the authority: its transcript already holds the
+    /// interrupted turn, so the report is ignored — even when it repeats the
+    /// exact same prompt text (the seeded history must not be mistaken for
+    /// the turn's own context; the request stays the live shape).
+    #[test]
+    fn continue_on_a_live_session_ignores_the_history_report() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![Reply::Text(" again")], None).await;
+            rig.session.session.messages = interrupted_transcript(&["t1"], &["t1"], "partial");
+            let before = rig.transcript().len();
+
+            let history = vec![
+                hist_user("hello"),
+                hist_assistant("an older answer", vec![]),
+            ];
+            let (final_text, had_error, _events, _streamed) = rig
+                .continue_turn(
+                    "hello",
+                    "partial",
+                    &[continued("t1", "{}", "a.txt", false)],
+                    &history,
+                )
+                .await;
+            assert_eq!(final_text, " again");
+            assert!(!had_error);
+
+            // The live shape: prompt, tool pair, prefix — nothing appended.
+            let seen = rig.next_request();
+            assert_eq!(seen.roles(), vec!["user", "assistant", "user", "assistant"]);
+            let all_text = seen
+                .messages
+                .iter()
+                .map(request_text)
+                .collect::<Vec<_>>()
+                .join("|");
+            assert!(
+                !all_text.contains("an older answer"),
+                "the history report leaked into a live resume: {all_text}"
+            );
+            // The turn's remains were re-seeded and the continuation merged
+            // into the prefix slot: the transcript length is unchanged.
+            assert_eq!(rig.transcript().len(), before);
 
             rig.cleanup();
         });
