@@ -1094,6 +1094,22 @@ mod tests {
         );
     }
 
+    /// 分档位无关的绊线（dup 原文）：ci.yml 的 Rust 检查跑调试档，带
+    /// #[cfg(not(debug_assertions))] 的生产常量断言在 CI 里一次不跑——本测试
+    /// 在任何档位都跑：测试构建里 PIXIE_GATEWAY_* 一旦被设就红，测试构建
+    /// 永远不会带着网关覆盖开关被误当生产构建。
+    #[test]
+    fn gateway_override_env_is_unset_in_test_builds() {
+        assert!(
+            option_env!("PIXIE_GATEWAY_PRIMARY_URL").is_none(),
+            "PIXIE_GATEWAY_PRIMARY_URL is set: test builds must not carry a gateway override"
+        );
+        assert!(
+            option_env!("PIXIE_GATEWAY_FALLBACK_URL").is_none(),
+            "PIXIE_GATEWAY_FALLBACK_URL is set: test builds must not carry a gateway override"
+        );
+    }
+
     #[test]
     fn mask_debug_and_status_never_leak_the_key() {
         let (_guard, _clear) = fresh_state();
