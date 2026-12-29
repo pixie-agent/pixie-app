@@ -27,6 +27,20 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      # 仓库的 repositories 把 aliyun 镜像排在最前（国内开发机用）；美国 runner 上 aliyun 偶发 502
+      # 且 Gradle 不回退到后面的 google()/mavenCentral()。CI 里用 init 脚本摘掉 aliyun，直连官方源。
+      - name: Skip aliyun mirrors (flaky from US runners)
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/skip-aliyun.gradle" <<'EOF'
+          projectsLoaded {
+            rootProject.allprojects {
+              repositories.removeAll { it instanceof MavenArtifactRepository && it.url.toString().contains('maven.aliyun.com') }
+              buildscript.repositories.removeAll { it instanceof MavenArtifactRepository && it.url.toString().contains('maven.aliyun.com') }
+            }
+          }
+          EOF
+
       # 正常这仨文件由 tauri CLI 生成、不入库；这里打桩让 Gradle 配置阶段能过。
       # 只为配置通过，内容无关紧要；:app 不执行任何构建任务。
       - name: Stub generated files (normally written by the tauri CLI)
