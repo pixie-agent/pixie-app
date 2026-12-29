@@ -1155,13 +1155,15 @@ impl AgentTool for WebFetchTool {
                 }
 
                 // 6) Content-type whitelist, before reading the body (the
-                // raw value is kept: it names the charset and picks
-                // extraction).
+                // raw value is kept as an owned copy — it names the charset
+                // and picks extraction — since the response itself is moved
+                // into the body reader below).
                 let raw_content_type = response
                     .headers()
                     .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok());
-                let mime = raw_content_type.and_then(content_type_mime);
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let mime = raw_content_type.as_deref().and_then(content_type_mime);
                 if !mime.as_deref().is_some_and(content_type_allowed) {
                     return Err(bail_failure(FETCH_CONTENT_REJECTED, &S_FETCH_CONTENT));
                 }
@@ -1181,7 +1183,7 @@ impl AgentTool for WebFetchTool {
                 let (bytes, byte_truncated) = read_body_capped(response, FETCH_MAX_BYTES)
                     .await
                     .map_err(|_| bail_failure(FETCH_NETWORK, &S_FETCH_NETWORK))?;
-                Ok((raw_content_type.map(str::to_string), bytes, byte_truncated))
+                Ok((raw_content_type, bytes, byte_truncated))
             },
             || bail_failure(FETCH_TIMEOUT, &S_FETCH_TIMEOUT),
         )
