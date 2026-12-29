@@ -1697,11 +1697,12 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       ],
     };
     const wsId = run.workspace;
-    // 故事 T：替换判定提纯到 lib/scheduledRunMerge——同 id 会话只有「未动
-    // 过的占位卡」（≤2 条、assistant 停在 streaming/interrupted、标题没改）
-    // 才整体替换或前插；用户续聊过或改过标题的一律原样保留（不替换、不
-    // 置顶、不改标题）。启动重浮每次都会对每条历史 run 走到这里（投影
-    // effect 首轮在空数组上 prime seenRunIds），保留路径是 T2 的主体。
+    // 故事 T：替换判定提纯到 lib/scheduledRunMerge——同 id 会话按形状认
+    // 占位卡（≤2 条、assistant 停在 streaming/interrupted，不看标题），
+    // 认出就升级成投影结果且标题保留现有会话的（运行中改名不丢名，PO
+    // 裁定 2026-12-30）；续聊过的一律原样保留（不替换、不置顶、不改
+    // 标题）。启动重浮每次都会对每条历史 run 走到这里（投影 effect 首轮
+    // 在空数组上 prime seenRunIds），保留路径是 T2 的主体。
     const snapshot = mergeScheduledRun(allConversationsRef.current[wsId] ?? [], conv);
     if (!snapshot.merged) {
       // 保留路径：一个 state 写都不发（含生成游标——此刻该会话若真有在途

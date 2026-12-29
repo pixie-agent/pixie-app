@@ -9,32 +9,30 @@ import type { Conversation } from "../types";
  * prime（refresh 异步必晚于首帧），确定性地在每次启动把 task_runs 里每条
  * run 重投影；useChat.addScheduledRun 原来无条件整体替换同 id 会话——构造
  * 恰好两条 [prompt, run.result] 整个换掉，用户续聊的内容每次重启被裁回
- * 两条。修法只动替换判定（产品负责人口径，2026-12-30）：未动过的占位卡
- * 才可升级出正式结果，其余一律原样保留。
+ * 两条。修法只动替换判定（产品负责人口径，2026-12-30）：按形状认占位卡，
+ * 认出就升级出正式结果且标题保留现有会话的（运行中改名不丢名——PO 裁定
+ * 同日并入），其余一律原样保留。
  */
 
 /**
- * 占位卡判定：同 id 会话确实是「未被动过」的 run 占位卡。四条同时成立：
- * 不超过两条消息；第二条存在且 role 是 assistant；其 status 停在 streaming
- * 或 interrupted；标题仍等于投影会产出的标题（用户没改过标题）。
+ * 占位卡判定（只看形状，不看标题——PO 裁定 2026-12-30：标题由替换路径
+ * 保留，不参与判定）：三条同时成立——不超过两条消息；第二条存在且 role
+ * 是 assistant；其 status 停在 streaming 或 interrupted。
  *
  * 两种要能升级的来源：
- * - streaming：runNow 的活占位卡（addRunningTask 建卡即 streaming）；
+ * - streaming：runNow 的活占位卡（addRunningTask 建卡即 streaming），含
+ *   用户在任务运行期间给它改过名的；
  * - interrupted：重启后错失完成事件的占位卡（占位文案非空，冷启动
  *   settleInterruptedConversations 把它落成 interrupted 而非 error）。
  *
- * 其余一切（用户续聊过的——消息超过 2 条或已 done/error、改过标题、
- * 第二条不是 assistant）一律不算占位卡 → 保留原样。
+ * 其余一切（用户续聊过的——消息超过 2 条或第二条已 done/error）一律不算
+ * 占位卡 → 保留原样。
  */
-export function isUntouchedRunPlaceholder(
-  conv: Conversation,
-  projectedTitle: string,
-): boolean {
+export function isUntouchedRunPlaceholder(conv: Conversation): boolean {
   if (conv.messages.length > 2) return false;
   const reply = conv.messages[1];
   if (!reply || reply.role !== "assistant") return false;
   if (reply.status !== "streaming" && reply.status !== "interrupted") return false;
-  if (conv.title !== projectedTitle) return false;
   return true;
 }
 
@@ -48,8 +46,9 @@ export interface ScheduledRunMergeResult {
 /**
  * 把一条投影出的 run 会话合并进工作区会话列表：
  * - 列表里没有同 id 会话 → 前插（run 完成新浮，照旧）；
- * - 同 id 会话是未动过的占位卡 → 整体替换成投影结果（活升级 / 错失完成
- *   事件升级），照旧 filter 加前插；
+ * - 同 id 会话是占位卡（按形状认）→ 升级：消息换成投影结果，标题保留
+ *   现有会话的 title——没改过时它本来等于任务名，运行中改过名时保住用户
+ *   改的名字（PO 裁定 2026-12-30），照旧 filter 加前插；
  * - 其余一切 → 原列表原样返回：不替换、不置顶、不改标题（同一引用，
  *   调用方据此让 React state 直接 bail out）。
  */
@@ -58,9 +57,14 @@ export function mergeScheduledRun(
   projected: Conversation,
 ): ScheduledRunMergeResult {
   const existing = list.find((c) => c.id === projected.id);
-  if (existing && !isUntouchedRunPlaceholder(existing, projected.title)) {
+  if (!existing) {
+    const without = list.filter((c) => c.id !== projected.id);
+    return { list: [projected, ...without], merged: true };
+  }
+  if (!isUntouchedRunPlaceholder(existing)) {
     return { list, merged: false };
   }
+  const upgraded = { ...projected, title: existing.title };
   const without = list.filter((c) => c.id !== projected.id);
-  return { list: [projected, ...without], merged: true };
+  return { list: [upgraded, ...without], merged: true };
 }
