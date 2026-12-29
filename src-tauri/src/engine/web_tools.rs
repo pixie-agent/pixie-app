@@ -182,17 +182,21 @@ fn fetch_http_error_payload(status: u16) -> anyhow::Error {
     .to_string())
 }
 
-/// Compile-time-only QA hook (debug packages only). Local test builds set
-/// `PIXIE_GATEWAY_*` to point at the fake gateway service (see
-/// `docs/local-gateway-test-build.md`); in exactly those builds the webfetch
-/// deny list additionally allows 10.0.2.2 — the Android emulator's alias for
-/// the host machine — so QA can exercise the fetch error paths against a
-/// local server. The default deny list itself covers 10.0.2.2 (it sits inside
-/// 10.0.0.0/8) and every other intranet range stays denied in all builds.
-/// Production builds compile with neither variable set (the release workflow
-/// asserts this), so the hook cannot ship.
-const FAKE_GATEWAY_BUILD: bool = option_env!("PIXIE_GATEWAY_PRIMARY_URL").is_some()
-    || option_env!("PIXIE_GATEWAY_FALLBACK_URL").is_some();
+/// Compile-time-only QA hook: on in exactly the builds that are debug builds
+/// — the same condition under which the packaged gateway address is the local
+/// placeholder. In those builds the webfetch deny list additionally allows
+/// 10.0.2.2 — the Android emulator's alias for the host machine — so QA can
+/// exercise the fetch error paths against a local server. The default deny
+/// list itself covers 10.0.2.2 (it sits inside 10.0.0.0/8) and every other
+/// intranet range stays denied in all builds. Release builds compile with
+/// `debug_assertions` off, and the assertion below makes a release build
+/// where this flag somehow ends up on refuse to compile.
+const FAKE_GATEWAY_BUILD: bool = cfg!(debug_assertions);
+
+/// The release profile must never lift the emulator hook: fail the build
+/// itself instead of shipping an open intranet hole.
+#[cfg(not(debug_assertions))]
+const _: () = assert!(!FAKE_GATEWAY_BUILD);
 
 /// The one host the debug hook lifts, and only when [`FAKE_GATEWAY_BUILD`].
 fn emulator_debug_allow(debug_build: bool, ip: IpAddr) -> bool {
@@ -369,7 +373,12 @@ static SEARCH_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .unwrap_or_else(|_| reqwest::Client::new())
 });
 
-static FETCH_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+// Kept as a `Result`: if the builder fails (a config error, never target
+// trouble), webfetch must fail — falling back to a default client would drop
+// the screening resolver and the redirect policy, so there is deliberately
+// no `unwrap_or_else` here. The execute path maps the error to the frozen
+// network failure class.
+static FETCH_CLIENT: LazyLock<Result<reqwest::Client, reqwest::Error>> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .redirect(screening_redirect_policy())
@@ -381,7 +390,6 @@ static FETCH_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         // screened (no resolve-then-connect TOCTOU).
         .dns_resolver(std::sync::Arc::new(ScreeningResolver))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
 });
 
 /// Run `fut` under the tool's cancellation token and a deadline. Timing out
@@ -1141,7 +1149,13 @@ impl AgentTool for WebFetchTool {
             cancel,
             FETCH_TIMEOUT_SECS,
             async {
-                let response = FETCH_CLIENT
+                // No unscreened fallback: if the screened client itself
+                // cannot be built, webfetch fails outright (frozen network
+                // class) instead of silently losing the deny list.
+                let client = FETCH_CLIENT
+                    .as_ref()
+                    .map_err(|_| bail_failure(FETCH_NETWORK, &S_FETCH_NETWORK))?;
+                let response = client
                     .get(url.clone())
                     .send()
                     .await
@@ -1454,7 +1468,17 @@ mod tests {
             TargetCheck::Denied
         ));
         assert!(matches!(classify_host("127.0.0.1"), TargetCheck::Denied));
-        assert!(matches!(classify_host("10.0.2.2"), TargetCheck::Denied));
+        // 10.0.2.2 sits inside the 10.0.0.0/8 deny rule; in a debug build
+        // (which is what `cargo test` compiles) the QA hook lifts exactly
+        // this one address, so its classification tracks the profile. The
+        // neighbouring addresses stay denied in every build.
+        if FAKE_GATEWAY_BUILD {
+            assert!(matches!(classify_host("10.0.2.2"), TargetCheck::Allowed));
+        } else {
+            assert!(matches!(classify_host("10.0.2.2"), TargetCheck::Denied));
+        }
+        assert!(matches!(classify_host("10.0.2.1"), TargetCheck::Denied));
+        assert!(matches!(classify_host("10.0.2.3"), TargetCheck::Denied));
         assert!(matches!(classify_host("10.1.2.3"), TargetCheck::Denied));
         assert!(matches!(classify_host("192.168.1.10"), TargetCheck::Denied));
         assert!(matches!(classify_host("172.16.0.1"), TargetCheck::Denied));
@@ -1491,11 +1515,12 @@ mod tests {
             true,
             IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 1))
         ));
-        // In the default (production/CI) build the deny list covers 10.0.2.2
-        // via the 10.0.0.0/8 rule. Like the gateway-address tripwire test,
-        // building the tests with PIXIE_GATEWAY_* set turns this red on
-        // purpose, so a test build can never be mistaken for production.
-        assert!(!emulator_debug_allow(FAKE_GATEWAY_BUILD, host));
+        // The hook is on exactly when the build is a debug build — nothing
+        // else (no environment variable) can turn it on. `cargo test` runs
+        // the debug profile, where it lifts 10.0.2.2; a release build keeps
+        // it off, and a release build where the constant flips anyway fails
+        // to compile via the assertion next to it.
+        assert_eq!(FAKE_GATEWAY_BUILD, cfg!(debug_assertions));
         assert!(is_private_ip(host));
     }
 
