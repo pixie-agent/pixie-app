@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 事项 117（故事 F）：Android 11 及以下（fullBackupContent）的密钥排除，
+     与 data_extraction_rules.xml（Android 12+）内容对齐。
+     App targetSdk 36 时，Android 12+ 设备走 dataExtractionRules；
+     Android 11 及以下设备走本文件。 -->
+<full-backup-content>
+    <exclude domain="root" path="pixie_gateway.json" />
+    <exclude domain="root" path="config.json" />
+    <exclude domain="sharedpref" path="settings.xml" />
+</full-backup-content>

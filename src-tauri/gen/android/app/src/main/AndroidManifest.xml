@@ -10,8 +10,15 @@
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
 
+    <!-- 事项 117（故事 F）：备份排除规则。allowBackup 保持默认的 true（显式声明），
+         密钥文件按 res/xml/data_extraction_rules.xml（Android 12+，云备份与设备迁移
+         两个 section 都排除）与 res/xml/backup_rules.xml（Android 11 及以下）排除；
+         会话数据仍随备份迁移。debug 变体无独立清单时经 manifest merger 继承这些属性。 -->
     <application
         android:name=".PixieApplication"
+        android:allowBackup="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:theme="@style/Theme.pixie"

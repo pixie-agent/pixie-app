@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 事项 117（故事 F）：密钥文件不进云备份，也不进设备间迁移（D2D transfer）。
+     密钥载体的实际落盘位置：
+     - pixie_gateway.json：网关密钥，app 数据目录根（src-tauri/src/pixie_gateway.rs FILE_NAME）
+     - config.json：自建模型配置，engine_model_configs 内含用户自填的 API key，
+       数据目录根（src-tauri/src/lib.rs AppConfig / load_app_config）
+     - shared_prefs/settings.xml：p2ps 库的设置（最近目标列表里的访客凭据 guest，
+       AppSettings.kt getSharedPreferences("settings")）
+     Auto Backup 默认会备份数据目录根与 shared_prefs（AOSP BackupAgent.onFullBackup
+     先遍历 root 域，再遍历 file/database/sharedpref/external 域），必须显式排除。
+     history.jsonl 等会话数据是用户数据、非密钥，保持可备份可恢复，不在排除之列。
+     副作用说明：settings.xml 整文件排除后，恢复后 p2ps 的最近目标、配对冷却等
+     偏好会回到默认（该文件里没有按 key 拆分排除的机制）。 -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="pixie_gateway.json" />
+        <exclude domain="root" path="config.json" />
+        <exclude domain="sharedpref" path="settings.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="pixie_gateway.json" />
+        <exclude domain="root" path="config.json" />
+        <exclude domain="sharedpref" path="settings.xml" />
+    </device-transfer>
+</data-extraction-rules>
