@@ -170,18 +170,16 @@ fn bail_failure(code: &str, s: &Sentence) -> anyhow::Error {
 
 /// `fetch_http_error` interpolates the status into all three sentences.
 fn fetch_http_error_payload(status: u16) -> anyhow::Error {
-    anyhow::anyhow!(
-        json!({
-            "ok": false,
-            "code": FETCH_HTTP_ERROR,
-            "message": {
-                "zh": format!("目标网页返回了 HTTP {status}，无法抓取"),
-                "en": format!("The target page returned HTTP {status} and cannot be fetched."),
-                "ja": format!("対象のページが HTTP {status} を返したため、取得できません。"),
-            },
-        })
-        .to_string()
-    )
+    anyhow::anyhow!(json!({
+        "ok": false,
+        "code": FETCH_HTTP_ERROR,
+        "message": {
+            "zh": format!("目标网页返回了 HTTP {status}，无法抓取"),
+            "en": format!("The target page returned HTTP {status} and cannot be fetched."),
+            "ja": format!("対象のページが HTTP {status} を返したため、取得できません。"),
+        },
+    })
+    .to_string())
 }
 
 /// Compile-time-only QA hook (debug packages only). Local test builds set
@@ -793,7 +791,10 @@ mod tests {
         assert_eq!(S_SEARCH_RETRY_LATER.zh, "本次搜索失败，稍后可重试");
         assert_eq!(S_QUOTA_MONTHLY.zh, "本月联网搜索额度已用完");
         assert_eq!(S_QUOTA_DAILY.zh, "今日联网搜索额度已用完，明天可再用");
-        assert_eq!(S_NO_GATEWAY_KEY.zh, "联网需要网关钥匙，当前不可用。可改回网关模型、续期钥匙或等额度恢复后再试");
+        assert_eq!(
+            S_NO_GATEWAY_KEY.zh,
+            "联网需要网关钥匙，当前不可用。可改回网关模型、续期钥匙或等额度恢复后再试"
+        );
         assert_eq!(S_SEARCH_NETWORK.zh, "本次搜索失败，可检查网络后重试");
         assert_eq!(S_FETCH_INVALID_URL.zh, "无法抓取该网页：链接无效");
         assert_eq!(S_FETCH_FORBIDDEN.zh, "无法抓取该网页：该地址不允许抓取");
@@ -944,7 +945,10 @@ mod tests {
     fn literal_intranet_targets_are_denied() {
         assert!(matches!(classify_host("localhost"), TargetCheck::Denied));
         assert!(matches!(classify_host("LOCALHOST."), TargetCheck::Denied));
-        assert!(matches!(classify_host("sub.localhost"), TargetCheck::Denied));
+        assert!(matches!(
+            classify_host("sub.localhost"),
+            TargetCheck::Denied
+        ));
         assert!(matches!(classify_host("127.0.0.1"), TargetCheck::Denied));
         assert!(matches!(classify_host("10.0.2.2"), TargetCheck::Denied));
         assert!(matches!(classify_host("10.1.2.3"), TargetCheck::Denied));
@@ -953,7 +957,10 @@ mod tests {
         assert!(matches!(classify_host("172.31.255.255"), TargetCheck::Denied));
         assert!(matches!(classify_host("169.254.169.254"), TargetCheck::Denied));
         assert!(matches!(classify_host("::1"), TargetCheck::Denied));
-        assert!(matches!(classify_host("::ffff:127.0.0.1"), TargetCheck::Denied));
+        assert!(matches!(
+            classify_host("::ffff:127.0.0.1"),
+            TargetCheck::Denied
+        ));
         assert!(matches!(classify_host("fd00::1"), TargetCheck::Denied));
         assert!(matches!(classify_host("fe80::1"), TargetCheck::Denied));
         assert!(matches!(classify_host("example.com"), TargetCheck::NeedDns));
@@ -966,8 +973,14 @@ mod tests {
         let host = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 2, 2));
         assert!(!emulator_debug_allow(false, host));
         assert!(emulator_debug_allow(true, host));
-        assert!(!emulator_debug_allow(true, IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 2, 3))));
-        assert!(!emulator_debug_allow(true, IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 1))));
+        assert!(!emulator_debug_allow(
+            true,
+            IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 2, 3))
+        ));
+        assert!(!emulator_debug_allow(
+            true,
+            IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 1))
+        ));
         // In the default (production/CI) build the deny list covers 10.0.2.2
         // via the 10.0.0.0/8 rule. Like the gateway-address tripwire test,
         // building the tests with PIXIE_GATEWAY_* set turns this red on
@@ -978,9 +991,18 @@ mod tests {
 
     #[test]
     fn fetch_url_validation() {
-        assert_code(validate_fetch_url("ftp://example.com/x").unwrap_err(), FETCH_INVALID_URL);
-        assert_code(validate_fetch_url("not a url").unwrap_err(), FETCH_INVALID_URL);
-        assert_code(validate_fetch_url("http://").unwrap_err(), FETCH_INVALID_URL);
+        assert_code(
+            validate_fetch_url("ftp://example.com/x").unwrap_err(),
+            FETCH_INVALID_URL,
+        );
+        assert_code(
+            validate_fetch_url("not a url").unwrap_err(),
+            FETCH_INVALID_URL,
+        );
+        assert_code(
+            validate_fetch_url("http://").unwrap_err(),
+            FETCH_INVALID_URL,
+        );
         assert!(validate_fetch_url("https://example.com/a?b=c").is_ok());
         assert!(validate_fetch_url("http://example.com:8443/x").is_ok());
     }
@@ -996,8 +1018,14 @@ mod tests {
         assert!(!content_type_allowed("application/pdf"));
         assert!(!content_type_allowed("text/css"));
         assert!(!content_type_allowed("application/octet-stream"));
-        assert_eq!(content_type_mime("text/html; charset=utf-8").as_deref(), Some("text/html"));
-        assert_eq!(content_type_mime("  Application/JSON "), Some("application/json".to_string()));
+        assert_eq!(
+            content_type_mime("text/html; charset=utf-8").as_deref(),
+            Some("text/html")
+        );
+        assert_eq!(
+            content_type_mime("  Application/JSON "),
+            Some("application/json".to_string())
+        );
         assert_eq!(content_type_mime(""), None);
         assert_eq!(content_type_mime("; charset=utf-8"), None);
     }
@@ -1008,7 +1036,10 @@ mod tests {
         let (content, truncated) = cap_content(&long, false);
         assert!(truncated);
         assert!(content.contains("truncated"));
-        assert_eq!(content.chars().take_while(|c| *c == 'a').count(), FETCH_MAX_CHARS);
+        assert_eq!(
+            content.chars().take_while(|c| *c == 'a').count(),
+            FETCH_MAX_CHARS
+        );
 
         let (content, truncated) = cap_content("你好", false);
         assert!(!truncated);
