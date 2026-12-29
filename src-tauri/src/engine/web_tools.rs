@@ -1634,7 +1634,7 @@ mod tests {
         body.extend_from_slice(&gbk_bytes);
         body.extend_from_slice(b"</body></html>");
         let text = decode_body(&body, None).unwrap();
-        assert!(text.ends_with("天气"), "{text}");
+        assert!(text.ends_with("<body>天气</body></html>"), "{text}");
 
         // A declared-but-unrecognisable charset is an error, never a guess.
         assert!(decode_body(b"hi", Some("text/html; charset=made-up-codec")).is_err());
