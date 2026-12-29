@@ -51,6 +51,7 @@ test(".dchip-menu-label 下拉项截断规则存在（170px＋省略号，E6）"
   const body = ruleBody(css, ".dchip-menu-label");
   assert.ok(body !== null, "找不到 .dchip-menu-label 规则块");
   assert.match(body, /max-width:\s*170px/, "下拉项文本宽应为 170px");
+  assert.match(body, /overflow:\s*hidden/, "截断需要 overflow:hidden（与 .dchip-label 同款）");
   assert.match(body, /text-overflow:\s*ellipsis/, "超宽应省略号截断");
   assert.match(body, /white-space:\s*nowrap/, "项文本不换行");
 });
