@@ -1070,11 +1070,9 @@ select {
   align-items: center;
   gap: 8px;
   padding: 8px 2px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.dockchips::-webkit-scrollbar {
-  display: none;
+  /* No overflow here: any non-visible overflow value forces the other axis to
+     auto too, turning this row into a scroll container that clips the model
+     dropdown opening upward from inside it (E 验收缺陷②). */
 }
 .dchip {
   display: inline-flex;
@@ -1096,6 +1094,30 @@ select {
   background: var(--accent-weak);
   border-color: transparent;
   color: var(--accent);
+}
+/* Model-chip label truncation (E5, design spec v1.3 §5.1): long model names
+   must not push the chip off-screen on narrow displays / large font sizes.
+   160px fits a 320dp screen: ≈296 usable (dock padding 24 both sides)
+   − attach chip ≈32 − gap 8. overflow:hidden also zeroes the flex item's
+   automatic min-width, so the cap actually applies. The ▾ caret sits outside
+   this span; the .dchip.on highlight lives on the button shell, so the
+   selected state stays visible past the cut. */
+.dchip-label {
+  display: inline-block;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Same treatment for labels inside the model dropdown (E6): 170px within the
+   220px sheet (padding ≈28). Selected rows are marked by accent color +
+   bolder weight on the truncated text itself — no extra column needed. */
+.dchip-menu-label {
+  display: block;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .composer {
   display: flex;

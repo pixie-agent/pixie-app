@@ -432,9 +432,11 @@ export default function InputBar({
                 }}
                 disabled={isGenerating}
               >
-                {model
-                  ? (availableModels.find((m) => m.id === model)?.label ?? model)
-                  : defaultModelLabel}
+                <span className="dchip-label">
+                  {model
+                    ? (availableModels.find((m) => m.id === model)?.label ?? model)
+                    : defaultModelLabel}
+                </span>
                 <span style={{ fontSize: 9, opacity: 0.7 }}>▾</span>
               </button>
               {modelDropdownOpen && (
@@ -493,7 +495,7 @@ export default function InputBar({
                       }}
                       title={m.id}
                     >
-                      {m.label}
+                      <span className="dchip-menu-label">{m.label}</span>
                     </button>
                   ))}
                   <div style={{ borderTop: "1px solid var(--border)", marginTop: 4, paddingTop: 6, padding: "6px 8px" }}>
