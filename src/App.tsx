@@ -137,7 +137,7 @@ function AppShell() {
     return saved === "dark" || saved === "light" ? saved : "system";
   });
   const [systemPrompt, setSystemPrompt] = useState(() => getConfig().systemPrompt);
-  const [engineModelConfigs, setEngineModelConfigs] = useState<EngineModelConfigs>(
+  const [engineModelConfigs] = useState<EngineModelConfigs>(
     () => getConfig().engineModelConfigs,
   );
 
@@ -250,34 +250,6 @@ function AppShell() {
   }, [engineModelConfigs]);
 
   const handleSystemPromptChange = useCallback((prompt: string) => setSystemPrompt(prompt), []);
-  const handleEngineModelConfigChange = useCallback(
-    (engine: keyof EngineModelConfigs, patch: Record<string, string | undefined>) => {
-      setEngineModelConfigs((prev) => ({
-        ...prev,
-        [engine]: { ...prev[engine], ...patch },
-      }));
-    },
-    [],
-  );
-
-  /** The user gave up on their own model: back to the automatically claimed
-   *  gateway key. */
-  const handleResetCustomModel = useCallback(() => {
-    setEngineModelConfigs((prev) => ({
-      ...prev,
-      builtin: {
-        ...prev.builtin,
-        ANTHROPIC_API_KEY: undefined,
-        ANTHROPIC_BASE_URL: undefined,
-        ANTHROPIC_MODEL: undefined,
-      },
-    }));
-  }, []);
-
-  const openSettings = useCallback(() => {
-    setMainView("settings");
-    setHistoryOpen(false);
-  }, []);
 
   const handleModelChange = useCallback((model: string | undefined) => {
     if (activeConversation) setConversationModel(activeConversation.id, model);
@@ -471,11 +443,6 @@ function AppShell() {
                         {t("errors.retry")}
                       </button>
                     )}
-                    {error.action === "settings" && (
-                      <button className="banner-btn" onClick={openSettings}>
-                        {t("modelError.openSettings")}
-                      </button>
-                    )}
                   </div>
                 </div>
                 <button
@@ -587,9 +554,6 @@ function AppShell() {
             onClose={() => setMainView("chat")}
             systemPrompt={systemPrompt}
             onSystemPromptChange={handleSystemPromptChange}
-            engineModelConfigs={engineModelConfigs}
-            onEngineModelConfigChange={handleEngineModelConfigChange}
-            onResetCustomModel={handleResetCustomModel}
             onOpenTasks={() => setMainView("tasks")}
           />
         </Suspense>

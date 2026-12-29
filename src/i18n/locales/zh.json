@@ -115,38 +115,7 @@
     "stop": "停止"
   },
   "ai": {
-    "service": "AI 服务",
-    "autoTitle": "自动配置",
-    "customTitle": "自定义模型",
-    "managePortal": "管理额度（门户）",
-    "copyKey": "复制钥匙",
-    "copied": "已复制，去门户粘贴即可登录。",
-    "copyFailed": "没复制成，再点一次试试。",
-    "refresh": "刷新",
-    "newKey": "换一把新钥匙",
-    "remaining": "剩余 {{count}} tokens",
-    "unlimited": "不限额度",
-    "usedOf": "已用 {{used}} / {{total}}",
-    "expiresOn": "{{date}} 到期",
-    "expiredOn": "{{date}} 已过期",
-    "noExpiry": "长期有效",
-    "checking": "查询中…",
-    "unknown": "额度不详",
-    "ready": "可用",
-    "notReady": "未就绪",
-    "expired": "已过期",
-    "disabled": "已停用",
-    "exhausted": "额度用完",
-    "claimFailed": "还没领到钥匙：{{reason}}",
-    "quotaError": "额度没查到：{{reason}}",
-    "autoHint": "第一次打开应用时自动领取，不用自己配。",
-    "customHint": "填入任意一项即改用你自己的模型（需兼容 Anthropic 接口）；清空则回到自动配置。",
-    "customActive": "使用中",
-    "customReset": "清空，恢复自动",
-    "fieldKey": "API 钥匙",
-    "fieldBaseUrl": "接口地址",
-    "fieldModel": "模型名",
-    "working": "请稍候…"
+    "fieldModel": "模型名"
   },
   "tasks": {
     "title": "定时任务",
@@ -234,7 +203,7 @@
   "modelError": {
     "notConfigured": "还没有可用的模型：没有配置自定义模型，也还没领到 AI 服务的钥匙。",
     "withReason": "（{{reason}}）",
-    "customMissingKey": "自定义模型缺少 API 钥匙，请在设置 → AI 服务里补全。",
+    "customMissingKey": "自定义模型缺少 API 钥匙：请在应用数据目录的 config.json 里补全（engine_model_configs.builtin），重启应用生效。",
     "keyStale": "钥匙已失效，自动更换新钥匙没有成功：{{reason}}",
     "keyRejected": "模型服务不接受这把 API 钥匙，请检查设置里的钥匙。",
     "quotaExhausted": "这把钥匙的额度用完了，可以换一把新钥匙。",
@@ -248,7 +217,6 @@
     "suffixStatus": "（HTTP {{status}}）",
     "suffixDetail": "（{{detail}}）",
     "retry": "重试",
-    "openSettings": "打开设置",
     "dismiss": "知道了"
   },
   "recovery": {

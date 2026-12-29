@@ -115,38 +115,7 @@
     "stop": "停止"
   },
   "ai": {
-    "service": "AIサービス",
-    "autoTitle": "自動設定",
-    "customTitle": "カスタムモデル",
-    "managePortal": "残高を管理（ポータル）",
-    "copyKey": "キーをコピー",
-    "copied": "コピーしました。ポータルに貼り付けてログインできます。",
-    "copyFailed": "コピーできませんでした。もう一度お試しください。",
-    "refresh": "更新",
-    "newKey": "新しいキーに交換",
-    "remaining": "残り {{count}} tokens",
-    "unlimited": "無制限",
-    "usedOf": "使用 {{used}} / {{total}}",
-    "expiresOn": "{{date}} まで",
-    "expiredOn": "{{date}} に期限切れ",
-    "noExpiry": "無期限",
-    "checking": "確認中…",
-    "unknown": "残高不明",
-    "ready": "利用可能",
-    "notReady": "準備中",
-    "expired": "期限切れ",
-    "disabled": "無効",
-    "exhausted": "残高を使い切り",
-    "claimFailed": "まだキーを取得できていません：{{reason}}",
-    "quotaError": "残高を取得できません：{{reason}}",
-    "autoHint": "初回起動時に自動で取得します。設定は不要です。",
-    "customHint": "いずれかの項目を入力すると自分のモデル（Anthropic互換）を使います。空にすると自動設定に戻ります。",
-    "customActive": "使用中",
-    "customReset": "クリアして自動に戻す",
-    "fieldKey": "APIキー",
-    "fieldBaseUrl": "ベースURL",
-    "fieldModel": "モデル名",
-    "working": "お待ちください…"
+    "fieldModel": "モデル名"
   },
   "tasks": {
     "title": "予約タスク",
@@ -234,7 +203,7 @@
   "modelError": {
     "notConfigured": "利用可能なモデルがありません：カスタムモデルが未設定で、AIサービスのキーもまだ取得されていません。",
     "withReason": "（{{reason}}）",
-    "customMissingKey": "カスタムモデルにAPIキーがありません。設定 → AIサービスで入力してください。",
+    "customMissingKey": "カスタムモデルにAPIキーがありません：アプリデータディレクトリの config.json（engine_model_configs.builtin）に追記し、アプリ再起動で反映されます。",
     "keyStale": "キーが無効になり、自動での交換に失敗しました：{{reason}}",
     "keyRejected": "モデルサービスがこのAPIキーを拒否しました。設定でキーを確認してください。",
     "quotaExhausted": "このキーの残高を使い切りました。新しいキーに交換できます。",
@@ -248,7 +217,6 @@
     "suffixStatus": "（HTTP {{status}}）",
     "suffixDetail": "（{{detail}}）",
     "retry": "再試行",
-    "openSettings": "設定を開く",
     "dismiss": "閉じる"
   },
   "recovery": {

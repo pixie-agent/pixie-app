@@ -115,38 +115,7 @@
     "stop": "Stop"
   },
   "ai": {
-    "service": "AI service",
-    "autoTitle": "Auto setup",
-    "customTitle": "Custom model",
-    "managePortal": "Manage quota (portal)",
-    "copyKey": "Copy key",
-    "copied": "Copied — paste it in the portal to sign in.",
-    "copyFailed": "Copy failed, try again.",
-    "refresh": "Refresh",
-    "newKey": "Get a new key",
-    "remaining": "{{count}} tokens left",
-    "unlimited": "Unlimited quota",
-    "usedOf": "Used {{used}} / {{total}}",
-    "expiresOn": "Expires {{date}}",
-    "expiredOn": "Expired {{date}}",
-    "noExpiry": "No expiry",
-    "checking": "Checking…",
-    "unknown": "Quota unknown",
-    "ready": "Ready",
-    "notReady": "Not ready",
-    "expired": "Expired",
-    "disabled": "Disabled",
-    "exhausted": "Quota used up",
-    "claimFailed": "No key yet: {{reason}}",
-    "quotaError": "Quota unavailable: {{reason}}",
-    "autoHint": "Claimed automatically on first launch — nothing to configure.",
-    "customHint": "Fill in any field to use your own model (Anthropic-compatible); clear them to go back to auto setup.",
-    "customActive": "In use",
-    "customReset": "Clear and return to auto",
-    "fieldKey": "API key",
-    "fieldBaseUrl": "Base URL",
-    "fieldModel": "Model name",
-    "working": "One moment…"
+    "fieldModel": "Model name"
   },
   "tasks": {
     "title": "Scheduled tasks",
@@ -234,7 +203,7 @@
   "modelError": {
     "notConfigured": "No model available yet: no custom model is configured and the AI service key hasn't been claimed.",
     "withReason": " ({{reason}})",
-    "customMissingKey": "Your custom model is missing an API key — complete it in Settings → AI service.",
+    "customMissingKey": "Your custom model is missing an API key — add it to config.json in the app data directory (engine_model_configs.builtin); takes effect on app restart.",
     "keyStale": "The key has expired and swapping in a fresh one failed: {{reason}}",
     "keyRejected": "The model service rejected this API key — check the key in Settings.",
     "quotaExhausted": "This key's quota is used up — you can get a new key.",
@@ -248,7 +217,6 @@
     "suffixStatus": " (HTTP {{status}})",
     "suffixDetail": " ({{detail}})",
     "retry": "Retry",
-    "openSettings": "Open settings",
     "dismiss": "Got it"
   },
   "recovery": {

@@ -256,10 +256,12 @@ async fn builtin_probe(id: &str) -> EngineStatus {
 }
 
 /// Fetch available models for a given engine.
-/// Returns a list of (model_id, display_label) pairs.
-pub async fn list_models(engine_id: &str) -> Vec<(String, String)> {
+/// Returns a list of (model_id, display_label) pairs. `refresh` skips the
+/// builtin engine's catalog cache (used when the app comes back to the
+/// foreground); a Settings save invalidates the cache on its own.
+pub async fn list_models(engine_id: &str, refresh: bool) -> Vec<(String, String)> {
     match engine_id {
-        "builtin" => builtin::list_models().await,
+        "builtin" => builtin::list_models(refresh).await,
         _ => vec![],
     }
 }

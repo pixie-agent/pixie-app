@@ -734,7 +734,7 @@ fn debug_gateway_block() -> Option<GatewayFailure> {
         ModelSource::User => None,
         ModelSource::Gateway | ModelSource::Missing => Some(GatewayFailure::new(
             GatewayErrorCode::Refused,
-            "调试包不可用内置网关：请在设置里配置本地测试服务（BASE_URL 指向本机 mock）",
+            "调试包不可用内置网关：在应用数据目录预置 config.json 的 engine_model_configs.builtin（BASE_URL 指向本机测试服务）",
         )),
     }
 }
@@ -1035,8 +1035,11 @@ mod tests {
     /// 给引擎写显式测试配置（`ModelSource::User`）：直连 `issue_locked` /
     /// `renew_from_if_still` 的既有单测在 debug 构建里要靠它被
     /// `debug_gateway_block` 守卫放行（release 下该守卫不存在，此配置无影响）。
-    /// 调用方持有 [`fresh_state`] 的共享锁；测试结束须调 [`clear_engine_test_config`]。
-    fn enable_explicit_test_config() {
+    /// 调用方持有 [`fresh_state`] 的共享锁。返回的守卫 Drop 时清理——测试
+    /// 中途一败也把状态复原，不会把「显式配置」漏给后面跑的测试（与
+    /// builtin 测试的 `CleanUp` 同款模式）。绑定名别用 `let _ =`（那会立刻
+    /// 丢弃），要 `let _explicit = …` 让它活到测试体末尾。
+    fn enable_explicit_test_config() -> ExplicitTestConfig {
         crate::engine::shared::set_engine_model_config(
             "builtin",
             [
@@ -1048,11 +1051,15 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
         );
+        ExplicitTestConfig
     }
 
-    /// [`enable_explicit_test_config`] 的配对清理。
-    fn clear_engine_test_config() {
-        crate::engine::shared::set_engine_model_config("builtin", HashMap::new());
+    /// [`enable_explicit_test_config`] 返回的清理守卫。
+    struct ExplicitTestConfig;
+    impl Drop for ExplicitTestConfig {
+        fn drop(&mut self) {
+            crate::engine::shared::set_engine_model_config("builtin", HashMap::new());
+        }
     }
 
     /// Compiled without `PIXIE_GATEWAY_*` (as CI does), the constants must be
@@ -1091,6 +1098,22 @@ mod tests {
         assert_eq!(
             gateway_url(Some("https://127.0.0.1:9/"), PROD),
             "https://127.0.0.1:9/"
+        );
+    }
+
+    /// 分档位无关的绊线（dup 原文）：ci.yml 的 Rust 检查跑调试档，带
+    /// #[cfg(not(debug_assertions))] 的生产常量断言在 CI 里一次不跑——本测试
+    /// 在任何档位都跑：测试构建里 PIXIE_GATEWAY_* 一旦被设就红，测试构建
+    /// 永远不会带着网关覆盖开关被误当生产构建。
+    #[test]
+    fn gateway_override_env_is_unset_in_test_builds() {
+        assert!(
+            option_env!("PIXIE_GATEWAY_PRIMARY_URL").is_none(),
+            "PIXIE_GATEWAY_PRIMARY_URL is set: test builds must not carry a gateway override"
+        );
+        assert!(
+            option_env!("PIXIE_GATEWAY_FALLBACK_URL").is_none(),
+            "PIXIE_GATEWAY_FALLBACK_URL is set: test builds must not carry a gateway override"
         );
     }
 
@@ -1340,7 +1363,7 @@ mod tests {
         let (_guard, _clear) = fresh_state();
         // debug 构建的 debug_gateway_block 守卫会拒绝无显式测试配置的领钥匙；
         // 本测试走的是直连 issue_locked 的单元路径，须以显式测试配置放行。
-        enable_explicit_test_config();
+        let _explicit = enable_explicit_test_config();
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let dir = temp_dir();
@@ -1407,14 +1430,13 @@ mod tests {
 
             fs::remove_dir_all(&dir).unwrap();
         });
-        clear_engine_test_config();
     }
 
     #[test]
     fn renew_if_still_replaces_stale_key_once_and_skips_when_already_replaced() {
         let (_guard, _clear) = fresh_state();
         // debug 构建守卫放行： renewal 直连 renew_from_if_still，须显式测试配置。
-        enable_explicit_test_config();
+        let _explicit = enable_explicit_test_config();
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let dir = temp_dir();
@@ -1468,7 +1490,6 @@ mod tests {
 
             fs::remove_dir_all(&dir).unwrap();
         });
-        clear_engine_test_config();
     }
 
     /// 缺陷整改单测（仅 debug 构建）：无显式测试配置时拒绝内置网关。
@@ -1489,7 +1510,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(
                 err.message,
-                "调试包不可用内置网关：请在设置里配置本地测试服务（BASE_URL 指向本机 mock）"
+                "调试包不可用内置网关：在应用数据目录预置 config.json 的 engine_model_configs.builtin（BASE_URL 指向本机测试服务）"
             );
             // 失败原因进 build_status（前端 modelNotConfigured withReason 的来源）。
             let status = build_status();
@@ -1497,7 +1518,7 @@ mod tests {
             assert_eq!(status.error_code, Some(GatewayErrorCode::Refused));
             assert_eq!(
                 status.error.as_deref(),
-                Some("调试包不可用内置网关：请在设置里配置本地测试服务（BASE_URL 指向本机 mock）")
+                Some("调试包不可用内置网关：在应用数据目录预置 config.json 的 engine_model_configs.builtin（BASE_URL 指向本机测试服务）")
             );
 
             fs::remove_dir_all(&dir).unwrap();
@@ -1510,7 +1531,7 @@ mod tests {
     #[cfg(debug_assertions)]
     fn debug_allows_explicit_base_url_test_config() {
         let (_guard, _clear) = fresh_state();
-        enable_explicit_test_config();
+        let _explicit = enable_explicit_test_config();
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let dir = temp_dir();
@@ -1530,7 +1551,6 @@ mod tests {
 
             fs::remove_dir_all(&dir).unwrap();
         });
-        clear_engine_test_config();
     }
 
     #[test]
