@@ -217,7 +217,6 @@
     "suffixStatus": " (HTTP {{status}})",
     "suffixDetail": " ({{detail}})",
     "retry": "Retry",
-    "openSettings": "Open settings",
     "dismiss": "Got it"
   },
   "recovery": {

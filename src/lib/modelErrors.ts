@@ -16,7 +16,7 @@ import type { ResponseError } from "../types";
 export const NOT_CONFIGURED_MARKER = "builtin_model_not_configured";
 
 /** What the banner offers besides dismissing it. */
-export type ModelFailureAction = "claim-key" | "settings";
+export type ModelFailureAction = "claim-key";
 
 export interface ModelFailure {
   /** One line for the banner. */
@@ -72,16 +72,17 @@ export function describeModelFailure(failure: FailureInput): ModelFailure {
   switch (failure.kind) {
     case "http": {
       // A gateway key that was rejected and could not be swapped: the old key
-      // is still in place, so the user has to get a new one (Settings).
+      // is still in place. The banner only tells (story E removed the settings
+      // entry, so these gateway banners carry no action button).
       if (status === 401 && failure.renew_error) {
-        return { text: suffix(line("keyStale", { reason: failure.renew_error })), action: "settings" };
+        return { text: suffix(line("keyStale", { reason: failure.renew_error })), action: null };
       }
       if (status === 401 || status === 403) {
-        return { text: suffix(line("keyRejected")), action: "settings" };
+        return { text: suffix(line("keyRejected")), action: null };
       }
       if (status === 429) {
         if (detail && mentionsQuota(detail)) {
-          return { text: suffix(line("quotaExhausted")), action: "settings" };
+          return { text: suffix(line("quotaExhausted")), action: null };
         }
         return { text: suffix(line("rateLimited")), action: null };
       }

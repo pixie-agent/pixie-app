@@ -251,11 +251,6 @@ function AppShell() {
 
   const handleSystemPromptChange = useCallback((prompt: string) => setSystemPrompt(prompt), []);
 
-  const openSettings = useCallback(() => {
-    setMainView("settings");
-    setHistoryOpen(false);
-  }, []);
-
   const handleModelChange = useCallback((model: string | undefined) => {
     if (activeConversation) setConversationModel(activeConversation.id, model);
   }, [activeConversation, setConversationModel]);
@@ -446,11 +441,6 @@ function AppShell() {
                         onClick={() => void claimGatewayKey()}
                       >
                         {t("errors.retry")}
-                      </button>
-                    )}
-                    {error.action === "settings" && (
-                      <button className="banner-btn" onClick={openSettings}>
-                        {t("modelError.openSettings")}
                       </button>
                     )}
                   </div>

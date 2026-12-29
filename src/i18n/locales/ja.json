@@ -217,7 +217,6 @@
     "suffixStatus": "（HTTP {{status}}）",
     "suffixDetail": "（{{detail}}）",
     "retry": "再試行",
-    "openSettings": "設定を開く",
     "dismiss": "閉じる"
   },
   "recovery": {
