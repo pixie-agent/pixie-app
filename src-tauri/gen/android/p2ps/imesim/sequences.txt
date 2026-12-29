@@ -1,0 +1,4687 @@
+# 模拟输入法的回放序列：模拟器端到端验证（android/imesim/replay/replay.js）和 core 的单元测试
+# （ImeSequencesTest）共用这一份。每一行是一步，格式见 SimIme.kt 的 parseLine。
+#
+# 每段以「## <编号>」开头，之后的「# 名字: 值」是这段的说明，其余非注释行是步骤：
+#   group      组别
+#   name       这一段模拟的是什么
+#   expect     期望电脑输入框里最后出现的文字（\n 换行、\r 回车、\t 制表符、\\ 反斜杠）
+#   expect-ref 期望「参考输入框」（系统自己的 EditText，模拟器里由系统算出来）里的文字；
+#              不写时和 expect 相同。两者不同只发生在产品行为和系统编辑框有意不同的时候（动作键、撤销自动纠错、断线）。
+#   delay      每两步之间等多少毫秒（模拟边说边出字），不写是 0
+#   after      回放结束后测试脚本先做的事：hide = 收起输入法（文字在收起时才发出去）
+#   notice     这一段里 App 应当给用户的一条提示：not-applied（改动没发出去，电脑上还是原来的文字）或者 unsent（组字文字没发出去）
+#
+# 位置：不小于 0 从这次回放自己的文字的开头数，小于 0 从编辑框末尾往前数（-4 是最后 4 个字的开头），end 是末尾。
+# debug：让 App 那边发生一件不是输入法做的事——`debug tap`（手机点了画面）、`debug focus other` / `debug focus text`
+#        （电脑上的焦点离开输入框又回来）、`debug host action=pause` / `debug host action=resume`（电脑暂停、恢复远程控制）。
+# 「随机一段」在文件末尾，由 replay/sequences.js --write 生成（种子和条数写在标记行里），不要手改。
+
+## a1
+# group: a
+# name: 组字区不断变长后提交
+compose : 今天
+compose : 今天天气
+compose : 今天天气怎么样
+commit : 今天天气怎么样
+# expect: 今天天气怎么样
+
+## a2
+# group: a
+# name: 组字区变长，最后提交的比最后一次组字短
+compose : 今
+compose : 今天天气怎么样啊
+commit : 今天天气怎么样
+# expect: 今天天气怎么样
+
+## a3
+# group: a
+# name: 组字区变长，用结束组字收尾
+compose : 今
+compose : 今天
+compose : 今天天气
+finish
+# expect: 今天天气
+
+## a4
+# group: a
+# name: 边说边出字（每步之间等 300 毫秒）
+# delay: 300
+compose : 今
+compose : 今天
+compose : 今天天
+compose : 今天天气
+commit : 今天天气怎么样
+# expect: 今天天气怎么样
+
+## a5
+# group: a
+# name: 拼音变成汉字
+compose : jin
+compose : jintian
+commit : 今天
+# expect: 今天
+
+## a6
+# group: a
+# name: 组字时光标放在组字区开头
+compose cursor=0 : 今天天气
+compose : 今天天气怎么样
+commit : 今天天气怎么样
+# expect: 今天天气怎么样
+
+## b1
+# group: b
+# name: 重复设置同一段组字
+compose : 今天天气
+compose : 今天天气
+compose : 今天天气
+commit : 今天天气
+# expect: 今天天气
+
+## b2
+# group: b
+# name: 回头改前面的字
+compose : 今天天汽
+compose : 今天天气
+commit : 今天天气怎么样
+# expect: 今天天气怎么样
+
+## b3
+# group: b
+# name: 变短再变长
+compose : 今天天气怎么样
+compose : 今天天气
+compose : 今天天气怎么样啊
+commit : 今天天气怎么样啊
+# expect: 今天天气怎么样啊
+
+## b4
+# group: b
+# name: 组字区被清空再重新组
+compose : 今天天气
+compose :
+compose : 你好
+commit : 你好
+# expect: 你好
+
+## b5
+# group: b
+# name: 已上屏的字被重新变成组字区再改写（最后的「汽」改成「气」）
+commit : 今天天汽
+region -4 end
+compose : 今天天气
+commit : 今天天气
+# expect: 今天天气
+
+## b6
+# group: b
+# name: 已上屏的一句被组字区改短，用结束组字收尾
+commit : 今天天气怎么样
+region -7 end
+compose : 天气
+finish
+# expect: 天气
+
+## b7
+# group: b
+# name: 已上屏的字变成组字区后直接提交（不经组字）
+commit : 今天天汽
+region -4 end
+commit : 今天天气
+# expect: 今天天气
+
+## b8
+# group: b
+# name: 只把组字区的后半段重新设成组字区再改
+compose : 今天天气
+region -2 end
+compose : 气晴
+finish
+# expect: 今天气晴
+
+## b9
+# group: b
+# name: 提交一句后改写最后几个字再续写
+commit : 我们下午去了博物馆
+compose : 非常有意思
+commit : 非常有意思
+region -5 end
+compose : 特别有意思
+commit : 特别有意思
+# expect: 我们下午去了博物馆特别有意思
+
+## b10
+# group: b
+# name: 连续两次把已上屏的字变成组字区改写
+commit : 今天天汽
+region -4 -2
+compose : 今明
+commit : 今明
+region -4 end
+compose : 今天天晴
+commit : 今天天晴
+# expect: 今天天晴
+
+## c1
+# group: c
+# name: 边说边上屏：提交一句，下一句反复设置组字区，再提交
+compose : 我今天去了公园
+commit : 我今天去了公园
+compose : 看到很多
+compose : 看到很多人
+compose : 看到很多人在跑步
+commit : 看到很多人在跑步
+# expect: 我今天去了公园看到很多人在跑步
+
+## c2
+# group: c
+# name: 边说边上屏，最后一句用结束组字收尾
+compose : 我今天去了公园
+commit : 我今天去了公园
+compose : 看到很多
+compose : 看到很多人
+finish
+# expect: 我今天去了公园看到很多人
+
+## c3
+# group: c
+# name: 连说三句（每步之间等 250 毫秒）
+# delay: 250
+compose : 他说明天
+compose : 他说明天开会
+commit : 他说明天开会
+compose : 让我们准时
+compose : 让我们准时到
+commit : 让我们准时到
+compose : 别忘了带
+compose : 别忘了带材料
+commit : 别忘了带材料
+# expect: 他说明天开会让我们准时到别忘了带材料
+
+## c4
+# group: c
+# name: 每句话都边说边改
+commit : 他说
+compose : 明天开会
+compose : 明天不开会
+commit : 明天不开会
+compose : 我们别迟到
+compose : 我们不要迟到
+commit : 我们不要迟到
+# expect: 他说明天不开会我们不要迟到
+
+## d1
+# group: d
+# name: a1 包在批量编辑里
+begin
+compose : 今天
+compose : 今天天气
+compose : 今天天气怎么样
+commit : 今天天气怎么样
+end
+# expect: 今天天气怎么样
+
+## d2
+# group: d
+# name: b5 包在批量编辑里（批量编辑里改写已上屏的字）
+begin
+commit : 今天天汽
+region -4 end
+compose : 今天天气
+commit : 今天天气
+end
+# expect: 今天天气
+
+## d3
+# group: d
+# name: c1 包在批量编辑里
+begin
+compose : 我今天去了公园
+commit : 我今天去了公园
+compose : 看到很多
+compose : 看到很多人
+compose : 看到很多人在跑步
+commit : 看到很多人在跑步
+end
+# expect: 我今天去了公园看到很多人在跑步
+
+## d4
+# group: d
+# name: 批量编辑套两层
+begin
+begin
+compose : 你好
+commit : 你好
+end
+compose : 世界
+commit : 世界
+end
+# expect: 你好世界
+
+## d5
+# group: d
+# name: 批量编辑没有结束（输入法忘了 endBatchEdit）
+begin
+commit : 今天天气
+compose : 明天
+finish
+# expect: 今天天气明天
+
+## e1
+# group: e
+# name: 提交之后紧接着又开始组字
+commit : 今天天气
+compose : 明天
+commit : 明天会下雨
+# expect: 今天天气明天会下雨
+
+## e2
+# group: e
+# name: 提交之后紧接着组字，用结束组字收尾
+commit : 今天天气
+compose : 明天
+finish
+# expect: 今天天气明天
+
+## e3
+# group: e
+# name: 提交之后组字，再用另一段文字提交
+commit : 今天
+compose : 明天天气
+commit : 后天
+# expect: 今天后天
+
+## e5
+# group: e
+# name: 提交之后组字还没结束就收起键盘（待发的文字在收起时发出去）
+# after: hide
+commit : 今天
+compose : 明天天气
+# expect: 今天明天天气
+
+## e6
+# group: e
+# name: 连续四次「提交、组字、提交」同样的文字
+commit : 你好
+compose : 谢谢
+commit : 谢谢
+compose : 谢谢
+commit : 谢谢
+# expect: 你好谢谢谢谢
+
+## f1
+# group: f
+# name: 英文键盘逐段提交
+commit : Hello
+commit : ,\s
+commit : world
+commit : !
+# expect: Hello, world!
+
+## f2
+# group: f
+# name: 粘贴一段中英混排带标点的文字
+commit : 会议安排如下：周二 10:30 评审；周三 14:00 和客户通话（地点 TBD）。请提前准备材料，谢谢！
+# expect: 会议安排如下：周二 10:30 评审；周三 14:00 和客户通话（地点 TBD）。请提前准备材料，谢谢！
+
+## f3
+# group: f
+# name: 带 emoji（带连接符的序列）
+commit : 今天去爬山🚵‍♂️哈哈
+# expect: 今天去爬山🚵‍♂️哈哈
+
+## f4
+# group: f
+# name: 带换行的文字
+commit : 第一行\n第二行
+# expect: 第一行\n第二行
+
+## f5
+# group: f
+# name: 粘贴 300 个字（超过一条消息里一段文字的长度）
+commit : 第1句：今天天气不错 we go to the park 1。第2句：今天天气不错 we go to the park 2。第3句：今天天气不错 we go to the park 3。第4句：今天天气不错 we go to the park 4。第5句：今天天气不错 we go to the park 5。第6句：今天天气不错 we go to the park 6。第7句：今天天气不错 we go to the park 7。第8句：今天天气不错 we go to the park 8。第9句：今天天气不错 we go to the park 9。第10句：今天天气不错 we go to 
+# expect: 第1句：今天天气不错 we go to the park 1。第2句：今天天气不错 we go to the park 2。第3句：今天天气不错 we go to the park 3。第4句：今天天气不错 we go to the park 4。第5句：今天天气不错 we go to the park 5。第6句：今天天气不错 we go to the park 6。第7句：今天天气不错 we go to the park 7。第8句：今天天气不错 we go to the park 8。第9句：今天天气不错 we go to the park 9。第10句：今天天气不错 we go to 
+
+## f6
+# group: f
+# name: 粘贴 600 个字（超过一条消息的上限，要分成两条发）
+commit : 第1句：今天天气不错 we go to the park 1。第2句：今天天气不错 we go to the park 2。第3句：今天天气不错 we go to the park 3。第4句：今天天气不错 we go to the park 4。第5句：今天天气不错 we go to the park 5。第6句：今天天气不错 we go to the park 6。第7句：今天天气不错 we go to the park 7。第8句：今天天气不错 we go to the park 8。第9句：今天天气不错 we go to the park 9。第10句：今天天气不错 we go to the park 10。第11句：今天天气不错 we go to the park 11。第12句：今天天气不错 we go to the park 12。第13句：今天天气不错 we go to the park 13。第14句：今天天气不错 we go to the park 14。第15句：今天天气不错 we go to the park 15。第16句：今天天气不错 we go to the park 16。第17句：今天天气不错 we go to the park 17。第18句：今天天气不错 we go to the park 18。第19句：今天天气不错 we go to the
+# expect: 第1句：今天天气不错 we go to the park 1。第2句：今天天气不错 we go to the park 2。第3句：今天天气不错 we go to the park 3。第4句：今天天气不错 we go to the park 4。第5句：今天天气不错 we go to the park 5。第6句：今天天气不错 we go to the park 6。第7句：今天天气不错 we go to the park 7。第8句：今天天气不错 we go to the park 8。第9句：今天天气不错 we go to the park 9。第10句：今天天气不错 we go to the park 10。第11句：今天天气不错 we go to the park 11。第12句：今天天气不错 we go to the park 12。第13句：今天天气不错 we go to the park 13。第14句：今天天气不错 we go to the park 14。第15句：今天天气不错 we go to the park 15。第16句：今天天气不错 we go to the park 16。第17句：今天天气不错 we go to the park 17。第18句：今天天气不错 we go to the park 18。第19句：今天天气不错 we go to the
+
+## f7
+# group: f
+# name: 提交括号后光标放在括号里
+commit cursor=0 : 「」
+compose : 你好
+commit : 你好
+# expect: 你好「」
+
+## f8
+# group: f
+# name: 连续多次单个字母提交
+commit : a
+commit : b
+commit : c
+commit : d
+commit : e
+commit : f
+commit : g
+commit : h
+# expect: abcdefgh
+
+## f9
+# group: f
+# name: 带 emoji 序列、肤色、国旗和变体选择符
+commit : 家庭👨‍👩‍👧‍👦和国旗🇨🇳还有爱心❤️好的
+# expect: 家庭👨‍👩‍👧‍👦和国旗🇨🇳还有爱心❤️好的
+
+## f10
+# group: f
+# name: 带回车换行（\r\n）的文字：电脑上是按一次回车
+commit : 甲\r\n乙
+# expect: 甲\n乙
+# expect-ref: 甲\r\n乙
+
+## g1
+# group: g
+# name: 退格两次
+commit : 今天天气
+key DEL
+key DEL
+# expect: 今天
+
+## g2
+# group: g
+# name: 组字过程中退格一次，再提交
+compose : 今天天气
+key DEL
+commit : 今天天晴
+# expect: 今天天晴
+
+## g3
+# group: g
+# name: 回车
+commit : 今天天气
+key ENTER
+commit : 你好
+# expect: 今天天气\n你好
+
+## g4
+# group: g
+# name: 发送动作键（电脑上按回车）
+commit : 你好
+action send
+# expect: 你好\n
+# expect-ref: 你好
+
+## g5
+# group: g
+# name: 搜索动作键（电脑上按回车）
+commit : 你好
+action search
+# expect: 你好\n
+# expect-ref: 你好
+
+## g6
+# group: g
+# name: 组字中按完成动作键：先发文字再按回车
+compose : 今天天气
+action done
+# expect: 今天天气\n
+# expect-ref: 今天天气
+
+## g7
+# group: g
+# name: 删除光标前的字
+commit : 今天天气怎么样
+delete 3 0
+commit : 很好
+# expect: 今天天气很好
+
+## g8
+# group: g
+# name: 光标移到前面，删除光标后的字
+commit : 今天天气怎么样
+select -3 -3
+delete 0 3
+commit : 很好
+# expect: 今天天气很好
+
+## g9
+# group: g
+# name: 同时删除光标前和光标后的字
+commit : 今天天气怎么样
+select -3 -3
+delete 2 3
+commit : 很好
+# expect: 今天很好
+
+## g10
+# group: g
+# name: 用 replaceText 改写已上屏的字
+commit : 今天天汽
+replace -4 end : 今天天气
+commit : 怎么样
+# expect: 今天天气怎么样
+
+## g11
+# group: g
+# name: replaceText 之后光标放在开头，再往那里组字
+commit : 今天天气
+replace -2 end cursor=0 : 气晴
+compose : 怎么
+commit : 怎么
+# expect: 今天怎么气晴
+
+## g12
+# group: g
+# name: 按码点删除光标前的字（前一个字在 UTF-16 里占两个单元）
+commit : 今天𠮷很好
+deletecp 2 0
+commit : 不错
+# expect: 今天𠮷不错
+
+## g13
+# group: g
+# name: 输入框是空的，连按两次退格（退格要发给电脑）
+key DEL
+key DEL
+commit : 你好
+# expect: 你好
+
+## g14
+# group: g
+# name: 在末尾按前删键（电脑上收到 Delete 键，文字不变）
+commit : 你好
+key FORWARD_DEL
+commit : 世界
+# expect: 你好世界
+
+## g15
+# group: g
+# name: 输入框是空的，删除光标前一个字（退格要发给电脑）
+delete 1 0
+commit : 你好
+# expect: 你好
+
+## g16
+# group: g
+# name: Shift + 回车
+commit : 你好
+key ENTER meta=0x1
+commit : 世界
+# expect: 你好\n世界
+
+## g17
+# group: g
+# name: 选中这次输入的全部文字再按退格（选区里的字删掉）
+commit : 今天天气
+select -4 end
+key DEL
+# expect:
+
+## g21
+# group: g
+# name: 光标在这段文字的开头，删光标前的字（电脑上光标前面本来有的字被删掉，这段文字不动）
+commit : 今天天气
+select -4 -4
+delete 4 0
+# expect: 今天天气
+
+## g18
+# group: g
+# name: 输入框是空的，连按三次退格再输入
+key DEL
+key DEL
+key DEL
+commit : 好
+# expect: 好
+
+## g19
+# group: g
+# name: 光标移到中间按退格，再在那里输入
+commit : abcd
+key DPAD_LEFT
+key DEL
+commit : X
+# expect: abXd
+
+## g20
+# group: g
+# name: 光标移到中间删除光标后的字，再在那里输入
+commit : abcdef
+select 3 3
+delete 0 2
+commit : XY
+# expect: abcXYf
+
+## h1
+# group: h
+# name: 没有组字时结束组字、提交空文字
+finish
+commit : 你好
+commit :
+finish
+# expect: 你好
+
+## h2
+# group: h
+# name: 空的组字区之后照常组字
+region 0 0
+compose : 你好
+commit : 你好
+# expect: 你好
+
+## h3
+# group: h
+# name: 光标移到开头再提交（文字插在前面）
+commit : 你好
+select 0 0
+commit : 大家
+# expect: 大家你好
+
+## h4
+# group: h
+# name: 光标位置超出范围时被忽略
+commit : 你好
+select 9 9
+commit : 世界
+# expect: 你好世界
+
+## h5
+# group: h
+# name: 选中两个字的选区再组字（选区里的字被替换掉）
+commit : 你好世界
+select 0 2
+compose : 大家
+commit : 大家好
+# expect: 大家好世界
+
+## h6
+# group: h
+# name: 已上屏的字变成组字区之后把光标移走再提交
+commit : 今天天气
+region -4 end
+select 0 0
+commit : 你好
+# expect: 你好
+
+## h7
+# group: h
+# name: 撤销自动纠错（Gboard 的做法：退格后把上屏的词变回原来打的字母）
+compose : hell
+commit : he'll\s
+delete 1 0
+compose cursor=1 : hell
+compose cursor=1 : hello
+commit : hello
+# expect: hello
+# expect-ref: he'llhello
+
+## h8
+# group: h
+# name: 像撤销自动纠错的顺序，但新的组字和原来打的不一样：不撤销
+compose : hell
+commit : he'll\s
+delete 1 0
+compose : helo
+commit : helo
+# expect: he'llhelo
+# expect-ref: he'llhelo
+
+## h9
+# group: h
+# name: 组字被退格删空后再组字（空编辑框上的那次退格发给电脑）
+compose : 你好
+key DEL
+key DEL
+key DEL
+compose : 天气
+commit : 天气
+# expect: 天气
+
+## h10
+# group: h
+# name: 退格删掉一部分组字后继续说，再提交更长的
+compose : 今天天气怎么样
+key DEL
+key DEL
+compose : 今天天气晴
+commit : 今天天气晴朗
+# expect: 今天天气晴朗
+
+## f11
+# group: f
+# name: 用带文字属性的接口（Android 13+）组字、提交
+compose attr : 今天
+commit attr : 今天天气
+# expect: 今天天气
+
+## b11
+# group: b
+# name: 改写已上屏的字，提交之前把光标放进旧文字中间：光标前的用退格、光标后的用向前删除
+commit : 今天天汽
+region -4 end
+select 2 2
+commit : 今明天气晴
+# expect: 今明天气晴
+
+## b12
+# group: b
+# name: 改写已上屏的字，提交时光标放到新文字前面（newCursorPosition 是负的）
+commit : 今天天汽
+region -4 end
+compose : 今明天气晴
+commit cursor=-2 : 今明天气晴
+# expect: 今明天气晴
+
+## i1
+# group: i
+# name: 手机点了画面之后开始组字（新增的文字照常发）
+debug tap
+compose : 今天天气
+commit : 今天天气
+# expect: 今天天气
+
+## i2
+# group: i
+# name: 组字中手机点了画面：待发的文字先发出去，再处理点击
+compose : 明天天气
+debug tap
+# expect: 明天天气
+
+## i3
+# group: i
+# name: 点过画面之后回头改写已上屏的字：旧文字删不了，新文字不发、电脑上保持原来的文字
+commit : 今天天汽
+debug tap
+region -4 end
+compose : 今天天气
+commit : 今天天气
+# expect: 今天天汽
+# expect-ref: 今天天气
+# notice: not-applied
+
+## i4
+# group: i
+# name: 电脑上的焦点离开输入框又回来之后回头改写：同 i3
+commit : 今天天汽
+debug focus other
+debug focus text
+region -4 end
+compose : 今天天气
+commit : 今天天气
+# expect: 今天天汽
+# expect-ref: 今天天气
+# notice: not-applied
+
+## i5
+# group: i
+# name: 电脑暂停远程控制时还在组字里的文字发不出去：提示用户；恢复后输入法再提交同一段文字也不发
+compose : 明天天气
+debug host action=pause
+debug host action=resume
+commit : 明天天气
+# expect:
+# expect-ref: 明天天气
+# notice: unsent
+
+# ---- 随机一段开始（由 replay/sequences.js 生成：seed=20261223 count=300；要改就改生成器再跑 `node android/imesim/replay/sequences.js --write`）----
+
+## r0001
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+replace 0 0 : 晴
+compose : 我们
+commit : 我
+compose : 跑步
+
+## r0002
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key FORWARD_DEL
+commit : 今天
+finish
+compose : 😊
+compose : 😊
+key ENTER
+
+## r0003
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 输入
+finish
+finish
+delete 0 0
+
+## r0004
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 非常
+compose cursor=-1 : 电常
+commit : 电常
+select 2 2
+compose : 明天
+key DEL
+replace 1 1 : 😊
+compose : good
+commit : good
+delete 0 0
+
+## r0005
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+commit cursor=-1 : 一
+end
+compose : 🇨🇳
+compose : 跑步🇨🇳
+compose : 跑步🇨🇳手机
+commit : 跑步🇨🇳手机
+
+## r0006
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 博物馆
+commit : 博物馆
+finish
+compose : 非常
+compose : 时间
+compose cursor=-1 : 我间
+select 4 4
+
+## r0007
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+select 0 0
+compose : 输入
+compose : the
+deletecp 0 0
+compose cursor=-1 : th
+compose : th手机
+key DEL
+compose : 下雨
+deletecp 0 0
+compose : test
+
+## r0008
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+select 0 0
+delete 0 0
+commit : 谢谢
+compose : 出发
+compose : 怎么样
+finish
+
+## r0009
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : the
+compose : thethe
+compose : 公园，
+key DPAD_LEFT
+commit : 公园，
+key DEL
+commit cursor=-1 : 我们
+commit cursor=0 : 谢谢
+compose : 👍🏽
+finish
+compose : 开会
+region 8 12
+
+## r0010
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+select 0 0
+commit cursor=0 : the
+replace 0 1 : ❤️
+compose : 公园
+
+## r0011
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 你好
+compose : 61
+compose cursor=-1 : 61世界
+replace 5 6 cursor=0 : hello
+replace 1 1 : hello
+compose cursor=-1 : the
+
+## r0012
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : world
+compose cursor=0 : world我们
+commit : world我们
+select 2 2
+begin
+end
+commit cursor=-1 : 三
+region 4 8
+
+## r0013
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=0 : 输入
+compose : 博物馆
+commit : 博物馆
+compose : hello
+
+## r0014
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 😊
+deletecp 0 0
+delete 0 0
+compose : 时间
+commit : 时间
+delete 0 0
+commit : 73
+commit : 😊
+delete 4 0
+compose : 我们
+commit : 我们
+select 2 2
+
+## r0015
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key FORWARD_DEL
+compose cursor=0 : 晴👨‍👩‍👧
+delete 0 0
+commit : 晴👨‍👩‍👧
+finish
+commit cursor=0 : 天气
+
+## r0016
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+delete 0 0
+compose : 出发
+delete 0 0
+select 2 2
+compose : 出发不要
+compose : 不要不要
+finish
+
+## r0017
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : world
+compose : hello
+compose : 22hello
+compose : worldhello
+compose : 明天
+key DEL
+compose : 👨‍👩‍👧
+
+## r0018
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 有意思
+compose : 👍
+finish
+finish
+compose : 谢谢
+select 4 4
+compose : 谢谢❤️
+delete 2 0
+
+## r0019
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 开会
+commit : 开会
+compose : ok
+compose : 34
+select 0 0
+commit : 34
+compose cursor=-1 : the
+select 3 3
+commit : 开会e
+compose cursor=-1 : 三
+compose : 二三
+compose : 不要
+commit : 语要
+
+## r0020
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 我们
+compose : 世界
+replace 0 2 cursor=0 : 40
+begin
+compose : 谢谢。
+end
+compose : 33。
+finish
+compose : world
+
+## r0021
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 👨‍👩‍👧
+commit : the
+compose : 语音
+compose : 👍🏽
+
+## r0022
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 非常？
+begin
+end
+commit : 非常？
+compose : 手机
+compose : 手机hello
+finish
+compose : 公园
+commit cursor=0 : 公园
+delete 0 0
+compose : world
+select 10 10
+
+## r0023
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 有意思❤️
+compose : 👨‍👩‍👧
+compose : 👨‍👩‍👧怎么样
+commit : 👨‍👩‍👧怎么样
+
+## r0024
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+compose : 83
+finish
+end
+commit : 谢谢
+finish
+compose cursor=0 : good
+commit : goo
+key ENTER
+
+## r0025
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 天气
+compose : 48
+compose : 不要
+replace 1 2 : 迟到
+compose : 输入
+commit : 输入
+commit : 🇨🇳
+commit : 谢谢
+compose : 你好
+compose : 你好怎么样
+commit : 你好怎么
+compose : hello
+compose : 有意思llo
+delete 2 0
+
+## r0026
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+select 0 0
+commit : 手机
+compose : 三
+finish
+replace 0 3 cursor=0 : 输入
+commit : 怎么样
+select 4 4
+compose cursor=-1 : 👨‍👩‍👧
+compose : 天气
+commit : 天气
+compose : 有意思
+select 8 8
+select 9 9
+compose : 你好思
+
+## r0027
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 非常
+select 2 2
+compose : 非常电脑
+commit : 非常电脑
+
+## r0028
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : ok
+delete 0 0
+finish
+compose : 谢谢
+delete 1 0
+replace 3 3 : 我们
+compose : 🇨🇳
+commit cursor=-1 : 🇨🇳
+
+## r0029
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 天气、
+finish
+compose : 三
+commit : 三
+region 0 4
+commit : 天气、三
+commit cursor=-1 : 跑步、
+compose : 我们
+compose : 迟到
+replace 6 9 : 明天👨‍👩‍👧
+compose : 我们
+compose : 我们出发
+commit : 我们出发
+
+## r0030
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key DEL
+commit : 电脑
+finish
+commit : 非常
+commit : 👍🏽
+
+## r0031
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+commit : 👨‍👩‍👧
+deletecp 5 0
+end
+
+## r0032
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+delete 0 0
+compose : 开会
+compose : 开跑
+compose : 公园
+compose : 三
+compose : 12三
+
+## r0033
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 晴，
+commit cursor=0 : 晴，你好。
+region 4 5
+compose cursor=-1 : 。开会
+
+## r0034
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=0 : 不要
+select 2 2
+commit : 不要
+compose : 迟到
+deletecp 2 0
+
+## r0035
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 世界
+commit : 不要
+select 0 0
+finish
+compose : 👨‍👩‍👧
+
+## r0036
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+select 0 0
+compose : 你好
+compose : 你好迟到
+compose : 今天迟到
+select 3 3
+commit : 今天迟到跑步
+compose cursor=0 : 今天
+commit : 今天天气
+compose : 怎么样、
+compose : 有意思，样、
+compose : 有电思，样、
+
+## r0037
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 博物馆
+begin
+compose : 跑步
+delete 0 0
+end
+begin
+replace 2 2 : test
+end
+
+## r0038
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 有意思
+delete 0 0
+key FORWARD_DEL
+compose : 出发思
+compose cursor=0 : 90思
+begin
+end
+compose : 9输思
+compose cursor=-1 : 9输思good
+
+## r0039
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=0 : 语音
+begin
+end
+delete 0 0
+select 1 1
+compose : 语
+compose : 天气语
+
+## r0040
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=0 : 三？
+compose : test三？
+commit : test三？
+compose : 非常
+compose : ok
+
+## r0041
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+delete 0 0
+delete 0 0
+commit : 30
+compose : 今天？
+compose cursor=0 : 今天
+compose : 今天输入
+compose : 👍今天输入
+key FORWARD_DEL
+commit : 👍公天输入
+finish
+compose : 谢谢
+select 1 1
+
+## r0042
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+select 0 0
+delete 0 0
+delete 0 0
+select 0 0
+compose : 87
+commit : 87
+key DPAD_LEFT
+commit : ok
+compose cursor=0 : 二
+compose : 三二
+
+## r0043
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 一
+compose cursor=0 : 一hello
+key DEL
+compose : 一hello96
+delete 0 0
+compose : 不要ello96
+begin
+compose : 不要ello96非常
+end
+finish
+begin
+compose : 🇨🇳
+compose : 🇨🇳二
+end
+
+## r0044
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+replace 0 0 : 我们
+region 0 2
+finish
+commit : ❤️
+compose : 53
+compose : 5我
+commit : 5我
+region 0 6
+commit : 我们❤️5我
+key DEL
+delete 3 0
+compose : 74
+
+## r0045
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+compose : 开会
+commit : 开会
+end
+compose : 手机
+finish
+finish
+compose : 电脑
+replace 4 4 : 三
+commit : 二
+
+## r0046
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+compose : 迟到👍
+delete 0 0
+compose : 天气
+commit : 43
+commit cursor=0 : 开会👍
+finish
+delete 1 4
+compose : world
+commit : world
+finish
+commit : 不要
+region 1 7
+
+## r0047
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 怎么样
+compose : 有意思
+region 0 3
+finish
+compose : 怎么样！
+commit : 怎么样！
+finish
+
+## r0048
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=0 : 不要
+compose cursor=0 : 天要
+compose cursor=-1 : 天要迟到
+compose : 天要迟到下雨
+compose : 天要迟到下雨时间
+finish
+region 7 8
+compose cursor=-1 : 今天间
+
+## r0049
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+select 0 0
+commit : 我们
+key DEL
+compose : 输入
+delete 0 0
+region 0 3
+delete 0 0
+begin
+compose : 我输入手机
+compose : 一
+end
+key FORWARD_DEL
+commit : 一
+
+## r0050
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key DEL
+commit : 博物馆
+commit : 世界，
+compose : 公园
+begin
+compose : the
+end
+
+## r0051
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+delete 0 0
+begin
+commit : 😊
+end
+commit : 👨‍👩‍👧
+finish
+commit : 公园
+compose : 👍🏽
+delete 2 0
+finish
+finish
+replace 2 10 : 天气
+compose : 三。
+key DEL
+
+## r0052
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+compose : 不要
+select 2 2
+end
+compose : 世要
+compose : 世要出发
+
+## r0053
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key DEL
+commit : 你好
+commit : 不要
+commit : 👨‍👩‍👧
+begin
+compose : good
+end
+commit cursor=-1 : good世界
+replace 2 12 : 今天
+region 7 10
+region 4 10
+key ENTER
+
+## r0054
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key DPAD_RIGHT
+compose : 👍
+compose : 出发
+commit cursor=0 : 出发
+compose : test
+select 0 0
+compose : te电t
+compose cursor=-1 : te电
+
+## r0055
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit cursor=-1 : 👍🏽
+delete 0 0
+commit cursor=-1 : ❤️
+region 4 6
+compose : 明天。
+finish
+compose : 😊
+compose : 你好❤️
+commit : 你好❤️hello
+delete 1 0
+replace 8 15 : 👨‍👩‍👧
+delete 9 0
+
+## r0056
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit cursor=-1 : 非常
+commit : 非常
+commit : 93
+replace 2 6 : 非常
+compose : 跑步👍
+region 2 8
+
+## r0057
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+select 0 0
+end
+select 0 0
+compose : good
+compose : 下雨
+compose cursor=0 : 晴下雨
+compose : 晴下雨晴
+commit : 晴下雨晴公园
+finish
+commit : 你好
+
+## r0058
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 二
+begin
+end
+compose cursor=-1 : world
+compose : 二
+commit cursor=-1 : 二
+
+## r0059
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+finish
+end
+delete 0 0
+commit : 谢谢
+
+## r0060
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 晴？
+commit : 晴？
+begin
+compose : 一👍🏽
+replace 3 7 : 二？
+end
+key DEL
+compose : 不要
+compose : 不要出发
+compose cursor=-1 : good不要出发
+
+## r0061
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 🇨🇳
+commit : 二🇨🇳
+select 1 1
+compose : hello
+commit : hello
+compose : 晴
+commit : 晴
+commit cursor=0 : 输入
+finish
+key DEL
+commit : 输入
+compose : 电脑
+commit : 电脑
+
+## r0062
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 不要
+commit : 不要
+finish
+compose cursor=-1 : 天气
+finish
+
+## r0063
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key DEL
+compose : good
+replace 1 4 : 输入😊
+begin
+commit : 晴！
+finish
+end
+commit cursor=-1 : the
+commit : 公园👍🏽
+compose : 三、
+select 18 18
+delete 5 0
+key FORWARD_DEL
+select 2 2
+
+## r0064
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 你好
+compose : 你好world
+begin
+compose cursor=0 : 博好world
+compose : 电脑。world
+end
+compose : 跑步👨‍👩‍👧
+compose : 跑步👨‍👩‍👧语音、
+commit cursor=-1 : 输入？👨‍👩‍👧语音、
+
+## r0065
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 下雨、
+commit : 出发
+select 5 5
+begin
+compose : 公园
+compose : 公园👨‍👩‍👧
+end
+compose : 公园👨‍👩‍👧手机
+
+## r0066
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 👍
+commit : 👍明天
+compose : 怎么样👨‍👩‍👧
+delete 4 0
+compose : 怎么样👨‍👩‍👧迟到
+compose : 怎么样👨‍👩‍👧迟到今天
+
+## r0067
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 今天
+select 0 2
+compose : 语音
+select 1 1
+compose : hello
+replace 1 3 : 下雨
+
+## r0068
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : world
+compose : world世界，
+commit : world世界，
+delete 1 0
+replace 3 7 : 下雨
+select 0 0
+key FORWARD_DEL
+commit : 不要
+compose : 时间
+compose : 时间博物馆👍
+
+## r0069
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 85
+compose : 电脑。
+compose cursor=0 : 二。
+delete 0 0
+compose : world
+compose : 谢谢
+commit cursor=0 : 谢谢
+commit : 时间❤️
+select 2 2
+select 6 6
+commit cursor=0 : hello
+
+## r0070
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+key DPAD_RIGHT
+compose : 跑步
+compose : 跑
+replace 1 1 : 时间
+compose : 天气
+
+## r0071
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit cursor=0 : 下雨
+compose : 输入
+select 4 4
+compose : 三
+compose : 89三
+
+## r0072
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+end
+compose : 晴
+compose : world
+commit : world
+compose : 谢谢
+
+## r0073
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 跑步
+compose : 怎么样
+compose cursor=0 : 怎么
+commit : 下雨、怎么
+commit : 我们
+begin
+end
+compose : 不要
+
+## r0074
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 有意思
+delete 0 0
+compose : 天气有意思
+compose : 明天
+compose : 明公
+compose cursor=0 : 你好
+compose : world
+select 2 2
+compose : world🇨🇳
+compose : 非常world🇨🇳
+compose : theworld🇨🇳
+compose : theworld🇨🇳跑步
+
+## r0075
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+commit : hello
+commit : 天气
+commit : 有意思？
+commit : 64
+commit : 公园😊
+compose : 三
+key ENTER
+
+## r0076
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+end
+compose : 谢谢❤️
+select 4 4
+commit cursor=0 : 谢谢❤️
+commit cursor=-1 : hello
+commit : 跑步
+compose : 二
+delete 0 4
+key DEL
+delete 0 0
+compose : 非常
+
+## r0077
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 时间
+commit cursor=0 : 开会
+commit : hello
+commit : ❤️
+begin
+commit : world
+compose : 出发
+end
+
+## r0078
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit cursor=0 : world
+compose : 🇨🇳
+region 4 9
+commit : world
+
+## r0079
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 一
+key DEL
+delete 0 0
+compose : 我们
+commit : 我们
+compose : 今天
+commit : 今天
+replace 3 4 : the
+compose : 你好👍🏽
+select 8 8
+region 1 6
+
+## r0080
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 天气
+finish
+begin
+compose : 👍
+compose : 一
+end
+key ENTER
+
+## r0081
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 19
+compose : ok
+compose : ok手机
+key FORWARD_DEL
+compose : 你好🇨🇳
+
+## r0082
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+compose : hello
+compose : 天气llo
+end
+select 4 5
+key DPAD_RIGHT
+finish
+
+## r0083
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 🇨🇳
+compose : 🇨🇳明天
+finish
+region 0 6
+compose : 🇨🇳明天非常
+delete 0 0
+
+## r0084
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 公园
+finish
+compose : 二
+finish
+commit : 非常！
+commit : 手机、
+commit : 晴
+compose : 谢谢
+compose : test谢谢
+compose : test谢谢不要
+
+## r0085
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 👨‍👩‍👧
+key DEL
+compose : 👍🏽
+compose : 👍🏽明天👨‍👩‍👧
+
+## r0086
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+delete 0 0
+compose : 谢谢
+compose cursor=-1 : 谢谢有意思
+select 0 0
+commit : 谢谢有意思我们
+compose : 时间！
+compose : 时间！怎么样
+
+## r0087
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 👨‍👩‍👧
+compose : 👨‍👩‍👧开会
+commit : good👨‍👩‍👧开会
+compose : 👍
+
+## r0088
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=0 : 我们
+replace 2 2 : 跑步
+compose : 天气
+compose cursor=0 : 世界天气
+compose : 世界天
+begin
+end
+compose : 世界天三
+compose cursor=-1 : 世界天三test
+
+## r0089
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : good
+begin
+commit cursor=0 : 一
+compose : 😊
+end
+compose : 开会😊
+
+## r0090
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 63
+region 0 2
+key DEL
+key DEL
+replace 0 0 cursor=0 : 下雨
+compose cursor=0 : 下雨
+commit : 不要
+begin
+commit : test
+end
+commit : 有意思
+
+## r0091
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+delete 0 0
+commit : 🇨🇳
+region 0 4
+select 0 0
+commit : 22
+compose cursor=0 : 3
+
+## r0092
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 96
+compose : 天气
+select 4 4
+compose : 天
+
+## r0093
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 跑步
+compose : 天气👍🏽
+compose : 天气
+compose : 世界
+compose cursor=0 : 世界电脑
+replace 3 4 : 二。
+compose : 迟到
+commit cursor=-1 : 迟到
+delete 0 0
+begin
+end
+compose : 不要
+
+## r0094
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 🇨🇳
+compose : 不要，🇨🇳
+commit : 不要，
+compose : 二
+compose : 时间👍
+compose : 我们、
+select 6 6
+key DPAD_LEFT
+compose : 我博、
+region 3 6
+commit : 我博、手机
+delete 4 0
+compose : 博物馆
+
+## r0095
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : the
+region 0 3
+replace 1 1 : 👨‍👩‍👧
+compose : 今天！
+commit : 明天👨‍👩‍👧！
+commit : 明天、
+delete 0 1
+region 20 24
+compose : 开会、e
+deletecp 13 0
+compose : 晴、e
+finish
+commit : test
+
+## r0096
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=-1 : 手机
+compose : 手机下雨
+compose : 手机下
+compose : 输入👨‍👩‍👧
+replace 10 10 : 👍
+select 2 2
+select 2 2
+delete 2 0
+key DPAD_RIGHT
+compose : 明天
+key DPAD_RIGHT
+commit : 明天谢谢，
+compose : 时间。
+
+## r0097
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=-1 : 电脑
+commit : 电脑
+select 0 0
+key DEL
+commit : 世界❤️
+compose : 明天
+region 0 4
+compose : 世界❤️ok
+replace 0 1 : 有意思
+compose : 三。
+compose cursor=-1 : 怎么样
+replace 5 7 cursor=0 : 电脑？
+compose : 公园
+
+## r0098
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 语音
+key FORWARD_DEL
+select 2 2
+compose : 语
+begin
+commit : 语
+compose : 开会
+end
+select 0 0
+
+## r0099
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 你好
+compose : 开会
+delete 0 0
+key DEL
+compose : 开👨‍👩‍👧
+commit cursor=0 : 开👨‍👩‍👧
+commit : 99
+commit : 语音👨‍👩‍👧
+compose : 时间
+commit cursor=-1 : 时间下雨
+region 17 25
+commit : 博物馆👨‍👩‍👧
+
+## r0100
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+delete 0 0
+delete 0 0
+compose : 97
+delete 0 0
+compose : 出发
+key DEL
+select 0 0
+begin
+compose : 二
+key FORWARD_DEL
+end
+compose : 二一。
+finish
+
+## r0101
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+end
+compose cursor=0 : 有意思
+compose : 👍🏽思
+compose : 三👨‍👩‍👧
+compose : 我们
+delete 0 0
+commit : 我们54
+commit : 世界
+compose : 世界！
+finish
+
+## r0102
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 我们！
+delete 0 0
+commit : 我们！
+select 2 2
+
+## r0103
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 开会
+commit : 开会有意思
+commit : 语音
+key DEL
+finish
+delete 3 0
+compose : 今天
+compose : 今
+
+## r0104
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 天气！
+compose : 天怎！
+begin
+compose : 天怎！good
+end
+select 6 7
+
+## r0105
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+compose : 语音。
+compose : 语音。hello
+compose : 开会
+begin
+commit : 开会你好
+commit cursor=-1 : 出发
+end
+
+## r0106
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+delete 0 0
+key DPAD_LEFT
+compose : 晴
+finish
+begin
+end
+finish
+compose : 有意思
+
+## r0107
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 62
+region 0 2
+finish
+commit : ok
+commit : 博物馆，
+replace 1 2 : 二
+replace 7 8 : 我们
+select 6 6
+compose : 二
+commit : 二
+commit cursor=-1 : 博物馆
+delete 3 3
+compose : good
+replace 0 2 : the
+key ENTER
+
+## r0108
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key DEL
+commit : the
+compose : 我们
+compose cursor=-1 : 我
+compose cursor=0 : 跑步我
+select 2 2
+compose : 🇨🇳
+commit : 二
+region 1 4
+finish
+finish
+compose : 迟到
+compose : 迟到下雨
+compose : 迟到下雨👍
+
+## r0109
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+deletecp 0 0
+compose : 下雨
+begin
+compose : 输入
+end
+begin
+finish
+compose cursor=0 : 迟到
+end
+commit : 开到
+key DPAD_RIGHT
+compose cursor=-1 : 不要
+key DEL
+compose cursor=-1 : 不要😊
+
+## r0110
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 今天
+compose : 电脑
+compose : 有意思电脑
+key DEL
+key DEL
+delete 0 0
+compose : 有意思输入
+compose cursor=0 : 有意思输入天气？
+deletecp 0 0
+key DPAD_LEFT
+replace 6 8 : 下雨
+compose cursor=-1 : 一
+compose cursor=-1 : 明天
+commit : 明电
+
+## r0111
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+end
+compose : the
+compose cursor=0 : th
+
+## r0112
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+compose : 公园
+select 1 1
+compose : 公园world
+compose : 公园worl
+compose : 有意思worl
+begin
+delete 0 0
+end
+commit : 怎么样思worl
+
+## r0113
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 23
+commit : 跑步
+delete 0 0
+region 0 4
+compose cursor=0 : the23跑步
+compose : 公园e23跑步
+
+## r0114
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+select 0 0
+replace 0 0 : 🇨🇳
+compose cursor=0 : 时间❤️
+compose : 时间
+select 0 0
+
+## r0115
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : ok
+commit : 怎么样❤️
+compose : 天气。
+key DEL
+commit : 天气手机
+compose : 谢谢
+compose : 谢博
+compose : 谢
+compose : 迟到
+delete 4 0
+commit : 迟到
+compose cursor=-1 : 明天
+
+## r0116
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 谢谢
+delete 2 0
+commit : 谢谢
+select 2 2
+compose : 输入
+key FORWARD_DEL
+compose : 输入天气
+finish
+delete 5 0
+delete 1 0
+
+## r0117
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+select 0 0
+compose : hello
+compose cursor=0 : hello明天
+begin
+key FORWARD_DEL
+end
+compose : ello明天三
+commit : ello明天三世界
+compose : 迟到
+region 8 9
+compose : 界今天👍🏽
+compose : 语音界今天👍🏽
+compose : 语音界今天👍🏽世界
+select 13 13
+
+## r0118
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 手机
+commit : 手机
+delete 1 0
+compose : 世界👍🏽
+select 2 2
+replace 2 2 : 出发
+delete 0 1
+commit : 下雨👨‍👩‍👧
+finish
+begin
+commit : 出发，
+end
+
+## r0119
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 75
+compose cursor=0 : 有意思，
+select 4 4
+compose : 有意思，9
+compose : 有意思，9时间
+compose : 输入思，9时间
+
+## r0120
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 👨‍👩‍👧
+compose : 👨‍👩‍👧非常
+begin
+commit : 👨‍👩‍👧非常
+replace 9 10 : 🇨🇳
+end
+compose : 52
+begin
+finish
+end
+replace 0 8 cursor=0 : 不要
+
+## r0121
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 三？
+begin
+compose cursor=0 : 三？一🇨🇳
+compose : 三？一🇨🇳👍
+end
+delete 0 0
+select 1 1
+compose cursor=-1 : 天气三？一🇨🇳👍
+compose : 天气三？一一👍
+replace 6 8 cursor=0 : 二
+commit : 怎么样
+replace 7 7 : 三
+commit : 84
+key FORWARD_DEL
+
+## r0122
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 迟到
+compose : 迟到一
+compose : 迟到
+replace 0 2 : 非常❤️
+compose : 不要
+compose : 手要
+select 2 2
+compose : 手
+region 0 4
+
+## r0123
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+end
+compose cursor=-1 : 你好
+compose : 跑步👍
+
+## r0124
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 输入
+compose : 输入出发
+commit : 输入出发🇨🇳
+deletecp 6 0
+select 1 1
+compose : 时间
+compose : 时间ok
+compose : 时间ok我们
+begin
+end
+replace 2 2 : 今天
+commit : 今天
+
+## r0125
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+replace 0 0 : 迟到❤️
+compose : 博物馆
+replace 2 7 cursor=0 : 出发
+select 2 2
+commit : ok
+
+## r0126
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+replace 0 0 cursor=0 : 明天👍🏽
+finish
+compose : 🇨🇳
+region 0 10
+
+## r0127
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 天气
+compose : 晴天气
+delete 0 0
+compose : 有意思气
+compose : the思气
+compose : 二
+commit : 二
+begin
+end
+compose : 晴
+commit : 晴
+finish
+compose : 手机
+
+## r0128
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 谢谢
+key DEL
+key DEL
+commit cursor=0 : 世界
+compose : 下雨
+commit : 下雨
+finish
+
+## r0129
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 公园，
+compose : 天气
+delete 0 0
+select 2 2
+finish
+commit : 世界
+commit : 天气
+compose : 跑步
+delete 4 0
+
+## r0130
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 博物馆？
+compose : 开会
+begin
+delete 0 0
+end
+commit : 开会
+commit : 三
+compose : 世界
+finish
+compose : the
+
+## r0131
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+commit : 你好
+commit : 74
+commit cursor=0 : ok
+compose : 非常
+deletecp 4 1
+region 0 3
+
+## r0132
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+compose : 二🇨🇳
+commit cursor=-1 : 二🇨🇳
+end
+commit : 明天
+select 3 3
+begin
+end
+compose : 👍🏽
+
+## r0133
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 手机
+select 1 1
+select 0 0
+replace 1 2 : 二
+compose : 出发
+compose : 出语
+begin
+commit : 出语
+delete 4 0
+end
+compose : 电脑
+compose : 👍
+select 2 2
+
+## r0134
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=0 : hello
+compose : ok
+deletecp 0 0
+finish
+compose : 👨‍👩‍👧
+key ENTER
+
+## r0135
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 博物馆
+delete 3 0
+compose : 手机❤️
+deletecp 0 0
+select 2 2
+compose cursor=0 : 手机
+compose : 手机语音
+compose : 明天语音
+select 4 4
+key DPAD_LEFT
+commit : 明天语音
+commit : 博物馆
+
+## r0136
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 二
+compose : 语音👨‍👩‍👧
+finish
+compose : 晴
+
+## r0137
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 语音
+compose cursor=0 : world
+select 2 2
+compose : 👍world
+compose : 明天
+compose : 一
+commit : 一
+compose cursor=0 : 手机
+compose : ❤️手机
+compose cursor=-1 : ❤️手机非常
+compose : ❤️手机非常天气
+compose : good机非常天气
+compose cursor=-1 : 天气od机非常天气
+delete 2 0
+
+## r0138
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+replace 0 0 : ok
+region 1 2
+commit : 公园？
+compose : 电脑
+finish
+finish
+compose : 跑步
+
+## r0139
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+compose : the
+end
+begin
+end
+key FORWARD_DEL
+select 1 1
+commit : 👍e
+compose : 手机、
+key DEL
+compose : 我们🇨🇳
+region 0 3
+
+## r0140
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=-1 : 公园
+delete 0 0
+compose : 出园
+compose cursor=0 : ok
+compose : the
+compose : the时间
+
+## r0141
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 我们
+compose : 电脑
+compose : 迟到电脑
+begin
+end
+delete 0 0
+delete 0 0
+compose : 迟到电我
+compose cursor=0 : 迟到下我
+commit : 迟到下我
+key DPAD_RIGHT
+delete 0 0
+compose cursor=0 : 出发
+
+## r0142
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+commit cursor=-1 : 开会
+end
+begin
+compose : 出发
+commit : 出发
+end
+
+## r0143
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+compose : 晴
+compose : 晴78
+end
+key DPAD_RIGHT
+delete 0 0
+commit : 晴78ok
+compose : 公园
+commit : 公园下雨
+compose : 二❤️
+compose cursor=-1 : 二❤️手机
+select 4 4
+
+## r0144
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 天气
+commit : 天明
+delete 2 0
+select 0 0
+compose : 迟到！
+commit : 迟到！
+compose cursor=0 : 二
+select 3 3
+
+## r0145
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 👍🏽
+commit : 怎么样👍
+compose : 晴
+begin
+commit : 非常
+end
+compose : 👍🏽
+compose : 👍🏽明天
+
+## r0146
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key DEL
+compose : the
+compose cursor=-1 : thegood
+begin
+end
+begin
+compose : thegoo
+end
+compose cursor=0 : thegoogood
+commit : thegoogood
+select 1 1
+compose : 🇨🇳
+select 8 8
+
+## r0147
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 迟到😊
+commit : 语音，
+compose : good
+compose : goo
+region 5 10
+compose : 音时goo
+compose : the
+
+## r0148
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+delete 0 0
+compose : 有意思
+finish
+compose : 我们
+delete 0 0
+begin
+end
+region 2 3
+key DEL
+select 4 4
+compose : 思world
+compose : 思world出发
+
+## r0149
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+compose : ❤️
+delete 0 0
+compose : 45❤️
+compose : 一45❤️
+compose : good
+compose : go语d
+select 3 3
+delete 0 0
+commit : go语d
+
+## r0150
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 怎么样😊
+finish
+finish
+key DEL
+compose : world
+select 6 6
+compose : 一？rld
+
+## r0151
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 我们
+compose cursor=0 : 跑步、
+compose : 跑步、🇨🇳
+commit : 跑步、🇨🇳
+begin
+commit : 👨‍👩‍👧
+end
+
+## r0152
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 谢谢
+finish
+compose : 晴
+replace 2 3 : 出发
+select 2 2
+compose cursor=-1 : 天气？
+compose : 天气
+region 4 6
+key FORWARD_DEL
+key DEL
+commit cursor=-1 : 发
+
+## r0153
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 公园
+key DPAD_RIGHT
+commit : 公园
+compose : 时间
+commit cursor=0 : 时间
+compose : 三
+delete 0 0
+
+## r0154
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key DPAD_RIGHT
+commit : 晴
+compose : 博物馆、
+compose : 晴馆、
+compose : 三晴馆、
+key DEL
+commit cursor=-1 : 三晴馆语音👨‍👩‍👧
+begin
+deletecp 0 3
+compose : 公园？
+end
+
+## r0155
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=0 : 三
+begin
+end
+compose : 输入
+
+## r0156
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 天气
+compose : 怎么样
+commit : 怎么样
+select 1 3
+compose : 天气
+begin
+compose cursor=-1 : 👍
+delete 0 0
+end
+compose : 今天。
+begin
+compose : 有意思
+end
+
+## r0157
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key FORWARD_DEL
+commit : 我们
+region 0 2
+compose cursor=0 : 手机、
+
+## r0158
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : good
+commit : good
+deletecp 1 0
+compose : 时间
+compose cursor=-1 : 今天
+select 2 5
+compose : 今
+select 0 0
+select 2 2
+compose cursor=-1 : 跑步今
+finish
+
+## r0159
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 手机、
+select 1 1
+begin
+commit cursor=0 : 手机、
+key DEL
+end
+
+## r0160
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+end
+compose : 👨‍👩‍👧
+delete 0 0
+replace 0 8 : 不要
+commit : 😊
+compose : 不要
+begin
+compose : 64
+end
+
+## r0161
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 天气
+key DEL
+commit : 天world
+commit : 电脑
+compose cursor=-1 : 下雨
+
+## r0162
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 你好❤️
+compose cursor=-1 : 你好❤️博物馆
+compose : 你好❤️博物馆55
+compose : 晴❤️博物馆55
+replace 0 6 : 怎么样
+compose : 天气！
+compose : 不要
+region 4 6
+
+## r0163
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 谢谢
+compose : 迟谢
+delete 0 0
+commit : 迟谢
+finish
+replace 2 2 : 世界
+commit : 🇨🇳
+replace 1 8 : 谢谢
+replace 3 3 : 出发
+begin
+commit cursor=0 : 晴
+select 6 6
+end
+
+## r0164
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 明天。
+compose : 迟天。
+compose : 迟天。
+compose : 二。
+compose : 二。test
+finish
+finish
+compose cursor=0 : 公园
+begin
+end
+select 6 6
+commit : 公园
+region 6 8
+
+## r0165
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 非常
+select 2 2
+select 2 2
+compose cursor=-1 : 非常输入
+delete 0 0
+compose : 非常输入world
+compose : 手机
+compose : 手机迟到
+
+## r0166
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 输入
+finish
+compose : 有意思
+select 3 3
+select 2 2
+commit : 有意怎
+
+## r0167
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=0 : 2
+finish
+commit : 你好
+compose : 今天
+
+## r0168
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key DEL
+compose : 迟到
+compose : 迟到
+compose : 下雨
+finish
+replace 0 2 cursor=0 : 输入
+compose : 三
+delete 0 1
+compose cursor=-1 : 三手机
+
+## r0169
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 博物馆？
+finish
+region 1 4
+commit : 物馆？
+
+## r0170
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 手机
+compose : 明天
+compose : 明天不要
+delete 0 0
+select 0 0
+deletecp 0 0
+compose : 天气
+finish
+
+## r0171
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+delete 0 0
+begin
+end
+deletecp 0 0
+commit cursor=0 : ❤️
+compose : 公园
+finish
+commit : 32
+compose : ok
+
+## r0172
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 二
+compose cursor=0 : 73
+compose : 73😊
+compose : 谢3😊
+compose : 谢3😊今天
+commit : 谢3😊今
+region 0 5
+compose : 谢3😊
+compose : 谢3😊手机
+compose : 怎么样，
+compose : 怎么样
+compose : 😊
+compose : 二
+
+## r0173
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+replace 0 0 : 👍🏽
+end
+finish
+compose : ok
+commit : ❤️
+compose : 二、
+compose cursor=-1 : 二、手机！
+delete 4 0
+region 0 2
+
+## r0174
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 怎么样
+delete 0 0
+key DPAD_LEFT
+compose : 迟到🇨🇳样
+compose : 迟到🇨🇳样时间👍
+compose cursor=-1 : 迟到🇨🇳样时间
+compose : 迟到🇨🇳样时
+compose : hello🇨🇳样时
+commit : hello🇨🇳样时
+region 3 11
+commit : 30lo🇨🇳样时
+compose : 👨‍👩‍👧
+commit : 👨‍👩‍👧
+
+## r0175
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 不要
+commit : 天气
+compose cursor=0 : 电脑？
+delete 1 0
+select 6 6
+compose : 一电脑？
+delete 3 0
+compose : the
+finish
+select 1 1
+finish
+compose : 晴
+select 3 3
+compose : hello晴
+
+## r0176
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+deletecp 0 0
+commit cursor=0 : 迟到
+compose : 迟到
+delete 0 1
+finish
+compose : 跑步
+compose : 跑
+compose : 今天
+finish
+delete 0 0
+
+## r0177
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 明天
+key DEL
+compose : 明语音
+compose : 明语
+commit : 明语二
+compose : ok
+compose cursor=0 : o
+
+## r0178
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 🇨🇳
+compose : 你好🇨🇳
+commit : 你好🇨🇳48
+region 6 8
+commit : 不要
+commit : 世界
+
+## r0179
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 手机😊
+compose : 手机迟
+select 2 2
+compose cursor=-1 : 今天迟
+begin
+commit : 今天迟
+end
+replace 0 2 : 世界
+
+## r0180
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : hello
+begin
+commit : hello
+commit : 一😊
+end
+commit : 公园❤️
+compose : 非常，
+
+## r0181
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 你好
+compose : 谢谢
+begin
+compose cursor=0 : 怎么样
+end
+compose : 怎么样good
+compose : 😊
+select 0 0
+select 0 0
+compose : 二
+compose : 时间
+deletecp 0 0
+
+## r0182
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=-1 : 谢谢
+begin
+compose : 世界！
+end
+select 2 2
+compose : 世界！26
+commit : 世界！26
+replace 1 5 cursor=0 : 有意思
+compose cursor=-1 : 有意思
+compose : 语音思
+compose : 非常
+
+## r0183
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+select 0 0
+replace 0 0 : test
+key DEL
+finish
+commit cursor=0 : 输入
+select 1 5
+compose : 跑步
+compose : 跑步出发？
+
+## r0184
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 👍
+begin
+end
+compose : 👍ok
+begin
+commit : 👍ok
+end
+select 2 2
+compose cursor=0 : 电脑
+begin
+compose : 晴，
+end
+
+## r0185
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : world
+compose : world非常。
+commit cursor=0 : world非常。
+compose cursor=0 : 非常
+key DEL
+delete 0 4
+commit : 非常明天
+commit : 今天
+region 0 1
+compose : 79非
+commit : 79非👨‍👩‍👧
+deletecp 8 1
+compose cursor=0 : 出发
+compose cursor=0 : 语音
+
+## r0186
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 手机
+delete 2 0
+compose : 下雨
+compose : 你好下雨
+commit : 你好下雨
+commit : 手机
+begin
+end
+commit cursor=0 : 出发
+
+## r0187
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 公园
+compose : 👍🏽
+compose : 迟到
+compose : 谢谢
+commit : 谢谢
+
+## r0188
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 出发！
+select 1 1
+commit : 出发！
+compose : 😊
+finish
+compose : good
+commit : good
+
+## r0189
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+select 0 0
+finish
+begin
+commit : 手机、
+compose : 👨‍👩‍👧
+end
+begin
+commit : 👨‍👩‍👧
+commit : 👍
+end
+compose : 跑步
+key FORWARD_DEL
+commit : 跑步
+
+## r0190
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+select 0 0
+end
+compose : 你好？
+compose : 世界👍🏽？
+finish
+delete 1 0
+commit : 有意思
+compose : good
+
+## r0191
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=-1 : test
+replace 0 4 cursor=0 : 😊
+finish
+commit cursor=-1 : 非常！
+region 2 5
+compose : 手机！😊
+compose : 手机世😊
+region 0 2
+compose : 非常跑步
+compose : 非常跑步谢谢
+
+## r0192
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 一
+select 0 0
+compose : 一下雨
+key DPAD_LEFT
+compose : 有意思
+begin
+end
+commit : 有意思
+compose cursor=-1 : 手机、
+commit cursor=0 : ok手机、
+compose cursor=-1 : 二
+finish
+
+## r0193
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 三
+commit : 三
+region 0 1
+begin
+compose cursor=0 : 🇨🇳三
+compose : 电脑、
+end
+commit cursor=0 : 电脑、🇨🇳
+commit : 迟到
+begin
+select 2 2
+compose : 迟到！
+end
+
+## r0194
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 明天
+delete 0 0
+compose : 明跑
+compose : 一
+select 0 0
+finish
+compose : 迟到
+
+## r0195
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 三
+compose : 公园三
+compose : 你好、三
+commit : 语音你好、三
+finish
+select 6 6
+commit : 晴
+commit : 天气
+commit : 出发🇨🇳
+
+## r0196
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 输入👍
+delete 3 0
+compose : 二
+compose : 非常
+compose cursor=0 : 非常天气
+deletecp 1 0
+delete 0 0
+commit : 非常天气
+region 1 4
+commit : 常天气
+commit : 天气
+compose : test
+compose : t非st
+select 7 9
+
+## r0197
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key DPAD_RIGHT
+compose : 电脑
+compose : 电脑world
+compose cursor=-1 : helloworld
+compose : helloworld天气，
+
+## r0198
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key DEL
+commit cursor=0 : 👨‍👩‍👧
+begin
+end
+select 0 0
+region 0 8
+select 8 8
+delete 0 0
+commit : 你好，👨‍👩‍👧
+compose : 你好
+select 2 2
+commit : 三
+
+## r0199
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 晴
+compose : 不要，
+delete 0 0
+commit : 今天，
+begin
+commit : 67
+end
+
+## r0200
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 晴
+compose : 开会、晴
+finish
+commit : 时间
+compose : 非常？
+commit : 非常？
+compose : 今天
+commit : 今晴
+compose : 有意思
+compose : 有意
+
+## r0201
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 有意思
+commit : 下雨思
+compose : 语音
+replace 3 4 : 时间👨‍👩‍👧
+compose : 我们
+commit cursor=-1 : 我们
+key ENTER
+
+## r0202
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+select 0 0
+key DPAD_RIGHT
+compose cursor=-1 : 你好
+commit : 你好
+region 0 2
+compose cursor=0 : 你迟
+commit : 你迟
+
+## r0203
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+delete 0 0
+end
+delete 0 0
+delete 0 0
+compose : 你好
+key FORWARD_DEL
+key DEL
+compose : 你开会
+commit : 你开会
+compose : 今天
+
+## r0204
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+end
+delete 0 0
+commit : 博物馆
+
+## r0205
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 晴
+compose : 晴good
+deletecp 0 0
+compose : 明天晴good
+
+## r0206
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+commit : 下雨
+key DEL
+region 0 1
+
+## r0207
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 晴
+compose : 97
+compose : 手机97
+compose : 手机97输入
+
+## r0208
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : world
+commit : world
+finish
+commit : 今天
+compose : 明天❤️
+compose : 怎么样❤️
+finish
+commit : 语音？
+region 14 15
+compose : 明天？
+region 3 12
+compose : ld今天怎么样❤️test
+
+## r0209
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+end
+select 0 0
+compose : 今天
+select 0 0
+finish
+
+## r0210
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+compose cursor=0 : 非常
+compose : 非
+end
+commit cursor=0 : 下雨😊非
+
+## r0211
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit cursor=0 : 怎么样
+begin
+compose : 手机
+end
+region 1 2
+key FORWARD_DEL
+compose : 👨‍👩‍👧
+compose : hello
+key DEL
+key FORWARD_DEL
+compose : hel语
+compose : hel语电脑
+key DEL
+
+## r0212
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key DEL
+commit cursor=0 : 明天！
+replace 2 3 : 明天？
+compose : 博物馆
+
+## r0213
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 🇨🇳
+replace 0 4 cursor=0 : 输入❤️
+select 2 2
+begin
+key DEL
+end
+key DEL
+commit : 一
+compose : 不要
+compose cursor=0 : 一要
+compose : 一要开会
+compose : 手机开会
+delete 0 0
+
+## r0214
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+select 0 0
+compose : good
+commit : good
+compose cursor=-1 : 明天
+begin
+compose : 下雨
+finish
+end
+commit : 一
+commit : 99
+begin
+commit : 你好
+end
+
+## r0215
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+delete 0 0
+select 0 0
+delete 0 0
+select 0 0
+compose : 😊
+begin
+end
+commit : 😊
+finish
+compose : 非常😊
+compose : 不要😊
+finish
+commit cursor=-1 : 不要
+
+## r0216
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : ❤️
+delete 0 0
+key DEL
+key DPAD_LEFT
+compose : 时间👍🏽
+compose : 👍
+finish
+select 0 0
+
+## r0217
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+commit : 手机
+delete 1 0
+delete 0 0
+commit : 电脑
+select 0 0
+compose : 开会
+replace 5 5 cursor=0 : 不要
+delete 4 2
+compose : hello
+key DEL
+compose cursor=-1 : 世界ll
+
+## r0218
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 下雨
+compose : 56
+commit : 56
+region 0 2
+commit : 56怎么样
+
+## r0219
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 一
+compose : 公园一
+compose : 公园
+compose : 公园hello
+delete 0 0
+compose : 出发hello
+commit : 出发hello
+region 3 7
+compose : ello语音
+
+## r0220
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+select 0 0
+compose : 世界
+compose : 世
+compose : ok
+compose : ok下雨？
+compose cursor=0 : ❤️下雨？
+key ENTER
+
+## r0221
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+select 0 0
+select 0 0
+select 0 0
+compose : 电脑
+compose : 不要，
+select 3 3
+begin
+commit cursor=-1 : 不要，
+end
+compose : 世界，
+begin
+key DPAD_LEFT
+end
+compose : 👍，
+
+## r0222
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : ok
+select 1 1
+finish
+compose : 下雨
+compose : 下雨👨‍👩‍👧
+commit : 下雨👨‍👩‍👧
+compose : 有意思
+select 13 13
+deletecp 8 1
+commit : 有意思ok
+commit : 65
+key FORWARD_DEL
+commit : 世界
+select 8 8
+
+## r0223
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 电脑
+begin
+finish
+end
+replace 0 2 cursor=0 : 博物馆
+region 1 3
+
+## r0224
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=-1 : 出发
+compose : 时间
+commit : 时
+deletecp 1 0
+commit : 我们
+compose : 世界❤️
+commit : 世界❤️😊
+compose : 语音
+finish
+compose : 下雨
+key DEL
+compose : 明天下
+commit : 明天下
+compose : 二？
+
+## r0225
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : good
+select 2 2
+commit : good
+compose : world
+commit : worl
+compose : 🇨🇳
+compose : 你好
+finish
+key FORWARD_DEL
+compose : 今天
+delete 2 0
+commit : 今天
+commit : 出发
+
+## r0226
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+compose : 开会👨‍👩‍👧
+compose : 谢谢
+compose : 电脑
+compose : 电
+commit : 今天电
+commit : 我们
+commit cursor=0 : 跑步，
+compose : 输入😊
+delete 1 1
+
+## r0227
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+delete 0 0
+compose : 电脑
+finish
+compose : 跑步
+
+## r0228
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 不要、
+select 3 3
+delete 0 0
+compose cursor=-1 : 不要、今天
+commit : 不要、今天
+
+## r0229
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+compose : good
+compose : g怎od
+commit : g怎odthe
+commit : good
+compose : 跑步
+commit : 跑步
+compose : ❤️
+compose : ❤️下雨
+compose : ❤️下雨world
+compose : 输入、❤️下雨world
+compose : 输入、❤️下雨world开会，
+compose : 世界？、❤️下雨world开会，
+region 11 13
+
+## r0230
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=-1 : 二
+compose : 公园
+commit : 公园
+key DEL
+commit : 出发
+commit : 一
+region 3 4
+compose : 输入
+commit : 输入
+region 1 5
+commit : 出发输入
+compose cursor=0 : 明天
+commit cursor=0 : 明天hello
+region 1 4
+
+## r0231
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+compose : 你好
+end
+commit : 你好
+deletecp 1 0
+delete 0 0
+commit : the
+commit cursor=0 : hello
+region 7 9
+commit : lo
+select 1 1
+commit : 语音
+compose : 晴
+compose : 晴晴，
+
+## r0232
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 三
+commit : 三非常
+begin
+compose cursor=0 : 时间
+end
+delete 3 0
+select 0 0
+compose cursor=0 : 时间跑步
+compose : 时间跑步跑步。
+select 2 2
+compose : 时间跑步跑步。公园
+compose : 时间跑步跑步。公园一
+
+## r0233
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 输入
+compose : 输入出发
+compose : 输入出发今天
+delete 0 0
+select 2 2
+replace 3 6 : test
+begin
+end
+compose : world
+delete 0 0
+region 1 7
+finish
+compose cursor=-1 : test
+key FORWARD_DEL
+
+## r0234
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+end
+commit : hello
+finish
+region 1 5
+delete 0 0
+compose : 电脑ello
+compose : 二ello
+compose : 二ello👍🏽
+key DPAD_RIGHT
+delete 1 0
+commit : 二ello👍🏽
+compose cursor=-1 : 👍
+
+## r0235
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+replace 0 0 : ok
+compose : test
+key DEL
+compose : 怎么样s
+compose cursor=0 : 怎么样s晴
+compose : 怎么样s晴谢谢
+region 0 2
+commit : ok
+compose : 1
+commit cursor=0 : 谢谢
+begin
+compose : 非常
+end
+compose : ok
+
+## r0236
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit cursor=-1 : 世界
+commit : 开会
+key DEL
+commit : 明天！
+begin
+delete 3 0
+compose cursor=-1 : 跑步
+end
+deletecp 2 0
+region 2 3
+compose : 三、步
+commit : 三、步
+
+## r0237
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : hello
+finish
+compose : 不要？
+compose cursor=0 : 不要
+delete 1 0
+commit : 不要
+begin
+end
+replace 5 6 : good
+finish
+compose : hello
+compose : 迟到llo
+commit : 迟到llotest
+
+## r0238
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 迟到
+key DPAD_RIGHT
+compose : 今天
+commit : 今天
+key DEL
+compose : ❤️
+delete 1 0
+select 0 0
+replace 2 2 : 电脑
+key DEL
+commit : 晴
+key DEL
+delete 3 0
+
+## r0239
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 非常
+select 0 0
+compose : 非常电脑
+compose cursor=-1 : world电脑
+compose : 96
+compose : 明天。
+compose : 天气。
+compose : 天气
+commit cursor=-1 : ❤️天气
+replace 0 4 : 跑步
+region 1 2
+delete 0 0
+commit : 步
+
+## r0240
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=0 : 迟到
+compose : 迟
+commit : 迟
+finish
+compose : 怎么样
+region 3 4
+select 3 3
+select 1 4
+finish
+finish
+begin
+end
+compose : 公园
+compose cursor=-1 : 公园手机
+
+## r0241
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 晴
+compose : 👍
+delete 0 0
+finish
+compose : 输入
+begin
+end
+compose : test
+compose : test👨‍👩‍👧
+
+## r0242
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 明天
+compose : 天气明天
+compose : 天气明天时间
+compose cursor=0 : 62天气明天时间
+compose : ❤️
+
+## r0243
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 迟到
+compose : 明天迟到
+compose : 明天迟到二、
+compose : 明天迟到二、博物馆👍🏽
+compose cursor=-1 : 21明天迟到二、博物馆👍🏽
+compose : 迟到。
+
+## r0244
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 😊
+region 0 2
+compose cursor=0 : 😊😊
+key DEL
+select 0 0
+commit : 😊😊the
+
+## r0245
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+deletecp 0 0
+finish
+compose : 语音
+begin
+compose cursor=0 : 今音
+compose : 你好，
+end
+compose cursor=0 : 你好，非常
+delete 0 0
+compose : ❤️你好，非常
+select 0 4
+compose : ❤️你好三非常
+compose : 谢谢好三非常
+
+## r0246
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+delete 0 0
+finish
+replace 0 0 : 非常👨‍👩‍👧
+delete 8 0
+region 0 2
+compose : ok
+compose cursor=0 : ok不要
+compose : 👍🏽
+compose : 出发
+compose : 出发晴
+compose : 出发晴
+finish
+compose : 怎么样
+compose : 怎么样the
+
+## r0247
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : world
+compose cursor=0 : 电脑
+delete 4 0
+compose : 跑步。
+deletecp 1 0
+compose : 有意思
+compose : 博物馆思
+compose : 博物馆
+select 2 2
+commit cursor=0 : 谢谢博物馆
+compose : ok
+compose cursor=-1 : o
+compose : goodo
+compose : 一odo
+
+## r0248
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+delete 0 0
+select 0 0
+compose : 2
+compose : 出发2
+commit cursor=-1 : 出发2我们
+compose : 公园
+compose cursor=0 : 公
+compose : 不要
+
+## r0249
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+replace 0 0 cursor=0 : 跑步
+compose : 电脑
+compose : 👨‍👩‍👧
+compose : 👨‍👩‍👧the
+key DEL
+commit : 👨‍👩‍👧th
+select 9 9
+compose : the
+region 13 15
+compose cursor=-1 : 跑步明天
+begin
+compose : 跑步明
+end
+
+## r0250
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 跑步
+commit : 跑步
+compose : 👍🏽
+compose : 👍🏽👍🏽
+key DEL
+delete 0 0
+commit : 👍🏽
+replace 2 6 : 今天
+
+## r0251
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 手机。
+region 2 3
+select 1 1
+commit cursor=0 : 。明天，
+compose : 🇨🇳
+commit : 🇨🇳
+compose : 出发👍
+compose : 世界
+
+## r0252
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+select 0 0
+compose : 晴
+select 1 1
+key DEL
+key DPAD_RIGHT
+finish
+delete 0 0
+delete 0 0
+
+## r0253
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+replace 0 0 : 跑步
+compose : 有意思
+compose : 有意思手机
+compose : 公园❤️思手机
+compose : 语音公园❤️思手机
+select 9 11
+select 9 9
+replace 9 11 : 开会
+compose : 开会
+
+## r0254
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 时间
+delete 0 0
+compose : 怎么样！
+compose : 怎么样
+replace 3 3 cursor=0 : 我们
+replace 0 5 : ok
+compose : ok
+compose : 时间
+region 3 4
+compose : 一间
+region 2 3
+commit : 时
+compose : good
+
+## r0255
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : hello
+commit : hello
+compose : 时间
+key DEL
+delete 5 0
+delete 0 0
+commit : test
+
+## r0256
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit cursor=-1 : 👨‍👩‍👧
+compose : 语音
+select 8 10
+compose : 晴
+region 0 8
+region 8 9
+compose : 晴good
+commit : 晴good
+
+## r0257
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+begin
+compose : 👨‍👩‍👧
+compose : 👨‍👩‍👧你好
+end
+compose : 天气
+delete 0 0
+commit : 天气good
+select 1 1
+region 4 6
+begin
+replace 5 6 cursor=0 : good
+commit : 公园
+end
+
+## r0258
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+begin
+compose : 怎么样
+end
+select 2 2
+commit : 怎么样世界
+finish
+replace 5 5 : 二
+commit : hello
+compose : 39
+compose : 世界
+deletecp 5 0
+commit : 出发？世界
+
+## r0259
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+select 0 0
+commit : 👨‍👩‍👧
+delete 8 0
+compose : test
+delete 0 0
+commit : test77
+commit cursor=-1 : test
+commit : 谢谢
+key DEL
+key ENTER
+
+## r0260
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : test
+compose : 公园
+commit : 公园
+replace 0 2 : 明天
+key FORWARD_DEL
+compose cursor=0 : 👍🏽
+compose : 迟到👍🏽
+
+## r0261
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key DPAD_LEFT
+compose : 今天！
+delete 0 0
+select 2 2
+compose : 开会
+compose : 66
+compose : 66晴、
+select 0 0
+commit cursor=-1 : 66晴、
+key DEL
+compose : 63
+
+## r0262
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : test
+compose : 手机
+compose : 36
+compose : 一
+select 1 1
+
+## r0263
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key DEL
+compose : 明天
+deletecp 0 0
+compose : 你天
+commit : 明天
+compose : 76
+delete 2 0
+compose : 76👍🏽
+compose : the👍🏽
+select 7 7
+
+## r0264
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 世界
+compose : 世界时间
+compose : 😊世界时间
+compose cursor=-1 : 67界时间
+compose : 我们界时间
+finish
+commit : 语音
+commit : 有意思。
+region 1 3
+
+## r0265
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 你好
+compose : 时间
+compose : 时间❤️
+compose : 时间❤️83
+begin
+commit : 时间❤️83
+end
+finish
+
+## r0266
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 我们
+key DEL
+begin
+end
+commit : 我
+compose : world
+commit : wor非d
+compose : 非常
+compose : 我们
+
+## r0267
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 16
+select 1 1
+compose : 怎么样
+delete 0 0
+compose : 博物馆
+compose cursor=0 : good馆
+compose : ❤️od馆
+commit : 输入d馆
+finish
+compose : test
+replace 3 8 : 迟到
+
+## r0268
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 出发
+commit : 输入
+compose : 二？
+compose : 电脑
+key DEL
+begin
+compose : 电手机
+end
+commit : 电手谢
+compose : test
+commit : test
+commit : 一
+commit : 三。
+
+## r0269
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+delete 0 0
+compose : 一
+finish
+compose : 出发
+finish
+replace 0 3 cursor=0 : 非常
+select 0 0
+finish
+region 0 2
+compose : 公园
+compose : good
+delete 0 0
+
+## r0270
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 非常
+compose : 非常
+select 0 0
+compose : 非公
+finish
+key DPAD_LEFT
+begin
+end
+region 0 2
+commit : 非公
+region 1 2
+compose : world
+commit : 不要rld
+
+## r0271
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 你好
+compose cursor=-1 : 你好输入，
+compose : 天气👍🏽
+select 2 2
+delete 0 0
+select 0 0
+compose : 今天
+finish
+
+## r0272
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : the
+begin
+end
+compose : the怎么样
+compose : the怎么
+commit : 公园the怎么
+select 2 6
+delete 1 0
+region 2 6
+commit : he怎么
+
+## r0273
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 博物馆
+finish
+finish
+key DEL
+commit : 谢谢
+compose : 😊
+select 4 4
+select 1 1
+deletecp 1 0
+commit : 😊
+replace 3 5 : 出发
+
+## r0274
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose cursor=-1 : 下雨
+commit : 语音
+key DEL
+commit : 三
+compose : 怎么样
+compose : 非常
+compose : 非常不要
+commit : 非常不要
+compose cursor=0 : 手机
+
+## r0275
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 电脑
+compose : 开会
+compose cursor=-1 : 开会38
+compose : 今天开会38
+commit : 今天开会38
+commit : 跑步
+finish
+compose : 谢谢
+select 10 10
+compose : 谢谢有意思
+delete 2 0
+delete 2 0
+commit : 谢谢有意
+compose cursor=0 : 世界？
+
+## r0276
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+delete 0 0
+commit : 跑步
+select 2 2
+commit : 晴
+delete 3 0
+compose : 晴
+compose : 晴非常
+select 2 2
+compose : 天气
+commit : 天气
+deletecp 2 0
+key ENTER
+
+## r0277
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 明天
+commit : 明天
+compose : 👍🏽
+finish
+finish
+compose : 下雨
+compose : 今雨
+commit : 今雨
+compose : 世界
+compose cursor=-1 : 非常
+commit : 非常
+key DEL
+compose : ❤️
+compose : 明天
+
+## r0278
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+commit cursor=0 : 时间
+compose cursor=0 : 你好
+region 2 4
+commit : 时间
+compose : 跑步
+compose : 语音
+compose : 语音我们
+compose : 语音我们迟到
+compose : 语音我们迟到不要
+
+## r0279
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+begin
+end
+select 0 0
+finish
+compose : 下雨
+compose : 天气。
+finish
+
+## r0280
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+key DPAD_RIGHT
+compose : good
+compose : goodthe
+commit : goodthe
+compose : 输入
+
+## r0281
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 一
+key FORWARD_DEL
+replace 1 1 : 不要
+compose : 电脑
+commit : 电脑
+compose : 明天
+delete 5 0
+
+## r0282
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+compose : 博物馆。
+compose : 博物馆。公园
+commit : 博物馆。公园
+select 0 0
+compose : 你好
+
+## r0283
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 输入
+compose cursor=-1 : 输
+compose : 迟到
+replace 2 2 : 一，
+begin
+select 2 2
+end
+commit : 有意思
+compose cursor=-1 : 怎么样
+finish
+compose : good
+compose : good23
+delete 1 2
+compose : 输ood23
+
+## r0284
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 下雨
+compose : 明天
+replace 1 1 cursor=0 : 我们
+commit : 2
+begin
+compose : 怎么样
+end
+key DEL
+begin
+compose cursor=0 : 明么
+commit cursor=-1 : 明么
+end
+key ENTER
+
+## r0285
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 天气
+region 1 2
+key DPAD_LEFT
+commit : 气
+commit : 手机
+compose : 语音
+
+## r0286
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : world
+compose cursor=0 : 今天
+commit : 出发今天
+finish
+compose : 博物馆
+compose : 博物
+commit : 博物
+key FORWARD_DEL
+commit : ok
+region 3 10
+commit : 三出发今天博
+commit cursor=0 : 不要
+
+## r0287
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+deletecp 0 0
+compose : 二
+select 0 0
+compose : 二二
+compose : 二二时间
+compose : 二二时间今天👨‍👩‍👧
+compose : 跑步时间今天👨‍👩‍👧
+compose : 你好👍
+
+## r0288
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+key DEL
+compose : 开会
+delete 0 0
+replace 1 2 : 语音👨‍👩‍👧
+commit : 有意思
+finish
+commit : 95
+compose : 你好
+commit : 你好
+delete 5 0
+
+## r0289
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 世界
+finish
+compose : 手机
+commit : test
+compose cursor=-1 : 电脑
+compose cursor=-1 : 电脑hello
+compose : 电脑hello公园
+key ENTER
+
+## r0290
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 博物馆
+key DEL
+commit : 博物
+replace 2 2 : 54
+commit : 跑步
+replace 0 1 cursor=0 : 博物馆👍
+deletecp 0 4
+
+## r0291
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 不要
+compose : 不要😊
+key DEL
+compose : 不要天气
+key DEL
+commit cursor=0 : 不要天👍
+compose : 迟到
+select 3 3
+region 4 7
+compose : 二❤️
+compose : 出发
+compose : hello
+compose : hello开会
+select 8 8
+
+## r0292
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 二。
+commit : 二。跑步
+compose : ok
+begin
+compose : o
+region 2 5
+end
+key FORWARD_DEL
+commit : 有意思❤️o
+compose : 时间
+compose : 时间test
+
+## r0293
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 怎么样
+commit : 时间
+delete 0 0
+commit : world
+compose : test
+compose cursor=-1 : test电脑
+commit cursor=0 : test电脑
+region 1 4
+commit : 🇨🇳时
+
+## r0294
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 有意思
+compose : 今意思
+compose : 今天
+begin
+commit : 今天
+end
+compose : 99
+compose : 语音
+finish
+replace 3 4 : 一
+commit cursor=0 : 出发
+compose : the
+
+## r0295
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+finish
+select 0 0
+compose : 电脑
+commit cursor=-1 : 世脑
+commit : 谢谢
+compose : 晴
+commit : 晴
+
+## r0296
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : good
+key DPAD_LEFT
+begin
+compose : 非常
+compose : 时间
+end
+
+## r0297
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+commit : 时间
+region 0 2
+key DPAD_LEFT
+select 1 1
+compose : 时间the
+replace 2 5 cursor=0 : 👨‍👩‍👧
+key ENTER
+
+## r0298
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+deletecp 0 0
+compose : 迟到
+key DEL
+compose : the
+compose : the跑步👨‍👩‍👧
+compose : 开会e跑步👨‍👩‍👧
+finish
+replace 5 5 : 下雨
+compose : 出发
+compose : 出发你好
+compose cursor=0 : 出发你
+commit : 出发你
+key ENTER
+
+## r0299
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 输入
+begin
+compose : 输入我们
+end
+compose cursor=0 : 天气我们
+key FORWARD_DEL
+compose : good
+compose : good😊
+
+## r0300
+# group: r
+# name: 随机序列（期望文字由参考输入框给出）
+compose : 你好
+compose : 你好公园。
+commit : 你好公园。
+compose : 一
+compose : 一下雨
+commit : 一下雨晴
+begin
+select 7 7
+end
+compose : 开会
+select 9 9
+
+# ---- 随机一段结束 ----

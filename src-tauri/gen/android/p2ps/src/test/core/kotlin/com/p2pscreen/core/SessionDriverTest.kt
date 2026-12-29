@@ -2096,6 +2096,15 @@ class SessionDriverTest {
                 notices += text
             }
 
+            override fun onCodedNotice(code: String, args: List<String>) {
+                // i18n 之后 driver 只发 code（SessionController 在界面层翻文字）：测试用 zh 桩按资源同一句式翻。
+                if (code != "proto-newer") return
+                val who = if (args.getOrNull(0) == "signal") "信令服务" else "电脑端"
+                val proto = args.getOrNull(1)?.toIntOrNull() ?: return
+                val mine = args.getOrNull(2)?.toIntOrNull() ?: return
+                notices += "$who 使用的协议版本较新（v$proto），请更新本应用。目前按 v$mine 尽力连接。"
+            }
+
             override fun onHostErrorNotice(code: String) {
                 hostErrorNotices += code
             }
