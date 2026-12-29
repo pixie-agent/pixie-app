@@ -923,10 +923,11 @@ async fn user_catalog(config: &ResolvedModel, refresh: bool) -> Vec<(String, Str
     models
 }
 
-/// `GET {BASE_URL}/v1/models`, authenticated like a chat request (`x-api-key`
-/// + `anthropic-version`). Anything but a 2xx JSON reply with a `data` array
-/// of model ids — unreachable, slow, 404/405, not JSON, no list — is an empty
-/// catalog: the upstream may simply not support listing models.
+/// `GET {BASE_URL}/v1/models`, authenticated like a chat request: both the
+/// `x-api-key` header and the `anthropic-version` header are sent. Anything
+/// but a 2xx JSON reply with a `data` array of model ids — unreachable, slow,
+/// 404/405, not JSON, no list — is an empty catalog: the upstream may simply
+/// not support listing models.
 async fn fetch_catalog(config: &ResolvedModel) -> Vec<(String, String)> {
     let base_url = config
         .base_url
