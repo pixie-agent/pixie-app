@@ -698,14 +698,15 @@ impl AgentTool for WebFetchTool {
         }
 
         // 6) Content-type whitelist, before reading the body.
-        let mime = response
+        let mime_allowed = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .and_then(content_type_mime);
-        let Some(mime) = mime.filter(|m| content_type_allowed(m)) else {
+            .and_then(content_type_mime)
+            .is_some_and(|m| content_type_allowed(&m));
+        if !mime_allowed {
             return Err(bail_failure(FETCH_CONTENT_REJECTED, &S_FETCH_CONTENT));
-        };
+        }
 
         // 7) Body: at most ~1 MB, decoded lossily. Nothing usable is its own
         // class; otherwise cap the characters and note any truncation.
