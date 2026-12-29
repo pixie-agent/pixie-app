@@ -42,7 +42,9 @@ function mentionsQuota(text: string): boolean {
  *  is included when there is one. */
 export function modelNotConfigured(): ModelFailure {
   if (gatewayStatus()?.activeSource === "custom") {
-    return { text: line("customMissingKey"), action: "settings" };
+    // The AI service card is removed (story E): the remedy is a config.json
+    // preseed, not a settings page — so no action button here.
+    return { text: line("customMissingKey"), action: null };
   }
   const reason = gatewayStatus()?.error;
   return {

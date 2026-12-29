@@ -734,7 +734,7 @@ fn debug_gateway_block() -> Option<GatewayFailure> {
         ModelSource::User => None,
         ModelSource::Gateway | ModelSource::Missing => Some(GatewayFailure::new(
             GatewayErrorCode::Refused,
-            "调试包不可用内置网关：请在设置里配置本地测试服务（BASE_URL 指向本机 mock）",
+            "调试包不可用内置网关：在应用数据目录预置 config.json 的 engine_model_configs.builtin（BASE_URL 指向本机测试服务）",
         )),
     }
 }
@@ -1489,7 +1489,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(
                 err.message,
-                "调试包不可用内置网关：请在设置里配置本地测试服务（BASE_URL 指向本机 mock）"
+                "调试包不可用内置网关：在应用数据目录预置 config.json 的 engine_model_configs.builtin（BASE_URL 指向本机测试服务）"
             );
             // 失败原因进 build_status（前端 modelNotConfigured withReason 的来源）。
             let status = build_status();
@@ -1497,7 +1497,7 @@ mod tests {
             assert_eq!(status.error_code, Some(GatewayErrorCode::Refused));
             assert_eq!(
                 status.error.as_deref(),
-                Some("调试包不可用内置网关：请在设置里配置本地测试服务（BASE_URL 指向本机 mock）")
+                Some("调试包不可用内置网关：在应用数据目录预置 config.json 的 engine_model_configs.builtin（BASE_URL 指向本机测试服务）")
             );
 
             fs::remove_dir_all(&dir).unwrap();

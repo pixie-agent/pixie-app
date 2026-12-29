@@ -11,7 +11,7 @@ name: Android Debug APK
 
 on:
   push:
-    branches: ["defect2-real-stop", "story-w-neutral-copy", "settle-banner-fix"]
+    branches: ["defect2-real-stop", "story-w-neutral-copy", "settle-banner-fix", "story-e-model-visibility"]
   workflow_dispatch:
 
 concurrency:

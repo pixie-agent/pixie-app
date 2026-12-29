@@ -177,17 +177,6 @@ export const DEFAULT_ENGINE_MODEL_CONFIGS: EngineModelConfigs = {
   builtin: {},
 };
 
-export const ENGINE_MODEL_FIELDS: Record<
-  AgentEngineId,
-  { key: string; label: string; secret?: boolean }[]
-> = {
-  builtin: [
-    { key: "ANTHROPIC_API_KEY", label: "API Key", secret: true },
-    { key: "ANTHROPIC_BASE_URL", label: "Base URL" },
-    { key: "ANTHROPIC_MODEL", label: "Model" },
-  ],
-};
-
 /** A preview-open request (what callers pass to the handler). */
 export type PreviewRequest =
   | { kind: "file"; path: string }
