@@ -36,7 +36,7 @@ import {
   terminalContentBackfillable,
   terminalEventPatchable,
 } from "../lib/generationTracking";
-import { settleInterruptedConversations } from "../lib/recovery";
+import { settleInterruptedConversations, settleRunningTools } from "../lib/recovery";
 import {
   applyStreamBatch,
   emptyStreamBatch,
@@ -55,6 +55,15 @@ const STARTUP_MODEL_WAIT_MS = 2_500;
 
 /** At most this much between two key claims triggered by the network coming back. */
 const ONLINE_RETRY_MIN_MS = 10_000;
+
+/** B2 一键继续: one resume target per conversation — which interrupted bubble
+ *  is being continued (its streamed text is the seed prefix). The ref is read
+ *  by the event handlers to settle THAT message; the state mirrors it for
+ *  rendering (the bubble's own「续写中」strip). */
+interface ResumeTarget {
+  messageId: string;
+  prefix: string;
+}
 
 /** The engine statuses with the builtin engine already probed. That probe is a
  *  local check — is a model key configured? — so it costs nothing to run here,
@@ -276,6 +285,20 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   const onlineRetryAtRef = useRef(0);
   const streamBatchesRef = useRef(new Map<string, StreamBatch>());
   const streamFlushScheduledRef = useRef(false);
+  /** B2 续写目标:convId → {messageId, prefix}。ref 供事件/结算读,state 供渲染。 */
+  const continueTargetsRef = useRef<Map<string, ResumeTarget>>(new Map());
+  const [resumeMap, setResumeMap] = useState<Record<string, ResumeTarget>>({});
+  /** 注册/注销一个续写目标(ref 与渲染 state 同步;ref 删除走这里,不散落)。 */
+  const setResumeTarget = useCallback((convId: string, target: ResumeTarget | null) => {
+    if (target) continueTargetsRef.current.set(convId, target);
+    else continueTargetsRef.current.delete(convId);
+    setResumeMap((prev) => {
+      const next = { ...prev };
+      if (target) next[convId] = target;
+      else delete next[convId];
+      return next;
+    });
+  }, []);
   // Timestamp of the last streamed UI flush, for rate-limiting (see below).
   const lastStreamFlushAtRef = useRef(0);
   // Cap streamed UI updates to ~20fps. Each flush rebuilds the conversation
@@ -318,7 +341,9 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       setAllConversations((prev) => {
         let next = prev;
         for (const [convId, batch] of toFlush) {
-          next = applyStreamBatch(next, convId, batch, convIndexRef);
+          // B2 续写:流式增量必须落到被打断的原气泡,不是最后一条消息。
+          const target = continueTargetsRef.current.get(convId);
+          next = applyStreamBatch(next, convId, batch, convIndexRef, target?.messageId);
         }
         return next;
       });
@@ -668,6 +693,49 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       const u2 = await listen<ResponseDone>("agent-done", (event) => {
         const done = event.payload;
         flushStreamBatches(done.conversation_id);
+
+        // B2 续写:这次 done 结算的是被打断的原气泡,不是最后一条消息。
+        // 内容 = 种子前缀 + 后端返回的续写文本(流式增量已先 flush 进正文,
+        // 与「prefix + full_text」等价,这里按权威值整体覆写)。
+        const resumeTarget = continueTargetsRef.current.get(done.conversation_id);
+        if (resumeTarget) {
+          setAllConversations((prev) =>
+            patchConversation(prev, done.conversation_id, (conv) => {
+              const msgs = [...conv.messages];
+              const idx = msgs.findIndex((m) => m.id === resumeTarget.messageId);
+              if (idx >= 0 && msgs[idx].role === "assistant" && terminalEventPatchable(msgs[idx].status)) {
+                const continued = done.full_text
+                  ? resumeTarget.prefix + done.full_text
+                  : msgs[idx].content;
+                msgs[idx] = {
+                  ...msgs[idx],
+                  content: continued,
+                  status: "done",
+                  timestamp: Date.now(),
+                };
+              }
+              return { ...conv, messages: msgs, updatedAt: Date.now() };
+            }, convIndexRef),
+          );
+          continueTargetsRef.current.delete(done.conversation_id);
+          setResumeMap((prev) => {
+            const next = { ...prev };
+            delete next[done.conversation_id];
+            return next;
+          });
+          setGeneratingIds((prev) => {
+            const next = new Set(prev);
+            next.delete(done.conversation_id);
+            return next;
+          });
+          // 故事 A:续写也是一路生成,归还真保活(幂等)
+          generationTracker.finish(done.conversation_id);
+          setError(null);
+          // 续写成功不写知识库:半截正文已在首轮写过一次,追加续写段没有
+          // 意义(设计口径)。
+          return;
+        }
+
         setAllConversations((prev) =>
           patchConversation(prev, done.conversation_id, (conv) => {
             const msgs = [...conv.messages];
@@ -757,20 +825,67 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         // 后的晚到 agent-error 是归位的必然回声，不是真失败——不再弹「回答中途
         // 断了，请重试。」红横幅（QA R6b/R6c/A-10a 实测：它与消息框「内容已保留，
         // 点继续接着写」语义相反，横幅重试还会引导用户丢掉已生成内容）。判据与
-        // 下面缺陷③的消息状态守卫同源：最后一条消息已被终态收口（非在途）即为
-        // 回声；在途仍是真失败，照常弹横幅（R3：不吞真错误）。
+        // 下面缺陷③的消息状态守卫同源：这一路生成的目标消息（无续写目标时即
+        // 最后一条）已被终态收口（非在途）即为回声；在途仍是真失败，照常弹
+        // 横幅（R3：不吞真错误）。
         const echoWsId = findWorkspaceForConversation(
           allConversationsRef.current, err.conversation_id, convIndexRef,
         );
         const echoConv = echoWsId
           ? allConversationsRef.current[echoWsId]?.find((c) => c.id === err.conversation_id)
           : undefined;
-        const echoLast = echoConv?.messages[echoConv.messages.length - 1];
-        if (!lateErrorIsSettleEcho(echoLast?.role, echoLast?.status)) {
-          // Worded here rather than by the backend, so it is in the user's
-          // language and says what they can do about it.
+        // B2 续写目标先读出：回声判据按目标走（PO 口径）。
+        const resumeTarget = continueTargetsRef.current.get(err.conversation_id);
+        // 有续写目标（一键继续，含 B2-8 续写较早中断消息）→ 按目标那条消息的
+        // 状态判：在途=真失败弹横幅，已收口=归位回声不弹；没有续写目标（普通
+        // 发送/重试，目标必是最后一条）维持看末条（R1 原口径原样保留）。B2-8
+        // 场景里末条早已收口，按末条判会把真失败误判成回声吞掉横幅。目标消息
+        // 找不到（会话已重载等）→ undefined 按真失败弹（不吞错，与末条缺失同
+        // 保守方向）。横幅与下面 B2 气泡回填同时给、不互斥（气泡分支不碰
+        // setError）。
+        const echoSubject = resumeTarget
+          ? echoConv?.messages.find((m) => m.id === resumeTarget.messageId)
+          : echoConv?.messages[echoConv.messages.length - 1];
+        // Worded here rather than by the backend, so it is in the user's
+        // language and says what they can do about it.
+        if (!lateErrorIsSettleEcho(echoSubject?.role, echoSubject?.status)) {
           setError(describeModelFailure(err));
         }
+
+        // B2 续写:失败落回它自己的气泡 —— 有正文保持「已中断」,没正文落
+        // 错误块;失败原因一行存进 failureText,「继续」按钮原样挂回。
+        if (resumeTarget) {
+          setAllConversations((prev) =>
+            patchConversation(prev, err.conversation_id, (conv) => {
+              const msgs = [...conv.messages];
+              const idx = msgs.findIndex((m) => m.id === resumeTarget.messageId);
+              if (idx >= 0 && msgs[idx].role === "assistant" && terminalEventPatchable(msgs[idx].status)) {
+                const tools = settleRunningTools(msgs[idx].tools);
+                msgs[idx] = {
+                  ...msgs[idx],
+                  status: interruptedStatusFor(msgs[idx].content),
+                  failureText: describeModelFailure(err).text,
+                  ...(tools !== msgs[idx].tools ? { tools } : {}),
+                };
+              }
+              return { ...conv, messages: msgs, updatedAt: Date.now() };
+            }, convIndexRef),
+          );
+          continueTargetsRef.current.delete(err.conversation_id);
+          setResumeMap((prev) => {
+            const next = { ...prev };
+            delete next[err.conversation_id];
+            return next;
+          });
+          setGeneratingIds((prev) => {
+            const next = new Set(prev);
+            next.delete(err.conversation_id);
+            return next;
+          });
+          generationTracker.finish(err.conversation_id);
+          return;
+        }
+
         setAllConversations((prev) =>
           patchConversation(prev, err.conversation_id, (conv) => {
             const msgs = [...conv.messages];
@@ -860,12 +975,29 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   // __pixieOnNotificationStop：通知上的「停止」按钮，与手动停止同口径（正常完成）。
   useEffect(() => {
     window.__pixieOnGenerationStopped = () => {
-      // 先把未刷新的流式文本落进消息内容，再判定有无正文
+      // 先把未刷新的流式文本落进消息内容,再判定有无正文
       flushStreamBatches();
       const ids = Array.from(generatingIdsRef.current);
       if (ids.length === 0) return;
-      // native 侧已无条件收摊（服务/唤醒锁/通知），前端只清账本
+      // native 侧已无条件收摊(服务/唤醒锁/通知),前端只清账本
       generationTracker.finishAll();
+      // B2:被 native 收摊的会话若正处续写,目标一并注销
+      for (const id of ids) {
+        if (continueTargetsRef.current.has(id)) {
+          continueTargetsRef.current.delete(id);
+        }
+      }
+      setResumeMap((prev) => {
+        const next = { ...prev };
+        let changed = false;
+        for (const id of ids) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
       startTransition(() => {
         setGeneratingIds(new Set());
         setAllConversations((prev) => {
@@ -875,13 +1007,21 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
             let listChanged = false;
             const mapped = list.map((conv) => {
               if (!ids.includes(conv.id)) return conv;
+              // B2 (v1.2 追加):不止最后一条 —— 会话里所有仍在途的消息一并
+              // 归位。手动续写期间旧气泡被翻回 streaming,若此时 native 收摊
+              // (预算到点/看门狗),旧气泡也必须落回「已中断」,不能永远挂
+              // 在途状态。
               const msgs = [...conv.messages];
-              const last = msgs[msgs.length - 1];
-              if (last && last.role === "assistant" && (last.status === "streaming" || last.status === "sending")) {
-                msgs[msgs.length - 1] = {
-                  ...last,
-                  status: interruptedStatusFor(last.content),
+              for (let i = 0; i < msgs.length; i++) {
+                const m = msgs[i];
+                if (m.role !== "assistant") continue;
+                if (m.status !== "streaming" && m.status !== "sending") continue;
+                const tools = settleRunningTools(m.tools);
+                msgs[i] = {
+                  ...m,
+                  status: interruptedStatusFor(m.content),
                   timestamp: Date.now(),
+                  ...(tools !== m.tools ? { tools } : {}),
                 };
                 listChanged = true;
               }
@@ -895,7 +1035,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
           return changed ? next : prev;
         });
       });
-      // 落盘走既有 persist effect：generatingIds 清空后它立即持久化，不经 2s 防抖
+      // 落盘走既有 persist effect:generatingIds 清空后它立即持久化,不经 2s 防抖
     };
 
     window.__pixieOnNotificationStop = () => {
@@ -1020,6 +1160,11 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
 
   /** Delete one message from a conversation (chat message long-press menu). */
   const deleteMessage = useCallback((convId: string, messageId: string) => {
+    // 删的正是续写目标:注销,别让终态结算再找它。
+    const target = continueTargetsRef.current.get(convId);
+    if (target?.messageId === messageId) {
+      setResumeTarget(convId, null);
+    }
     setAllConversations((prev) =>
       patchConversation(prev, convId, (conv) => ({
         ...conv,
@@ -1027,7 +1172,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         updatedAt: Date.now(),
       }), convIndexRef),
     );
-  }, []);
+  }, [setResumeTarget]);
 
   /** Retry from a user message: drop that message and everything after it,
    *  then send its content again as a fresh turn. */
@@ -1216,6 +1361,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         .trim();
       if (!content) return;
       const kept = conv.messages.slice(0, idx);
+      // 被截断的范围覆盖续写目标(它在 user 之后):旧目标一律注销。
+      if (continueTargetsRef.current.has(convId)) {
+        setResumeTarget(convId, null);
+      }
       setAllConversations((prev) =>
         patchConversation(prev, convId, (c) => ({
           ...c,
@@ -1225,7 +1374,160 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       );
       await sendMessage(content, convId);
     },
-    [sendMessage],
+    [sendMessage, setResumeTarget],
+  );
+
+  /** B2 一键继续:把「已中断」或「失败且无正文」的回复原地续写。目标气泡
+   *  自己进入「续写中」,之后的流式事件与终态结算都落到它身上(见
+   *  continueTargetsRef 在各路终态的定向分支),前后的其他消息一概不动。
+   *  有正文的失败块不在 B2 范围(失败态统一是 B3)。 */
+  const continueMessage = useCallback(
+    async (convId: string, messageId: string) => {
+      // 一会话同时只允许一路生成;已在续写不重复发起。
+      if (generatingIdsRef.current.has(convId)) return;
+      if (continueTargetsRef.current.has(convId)) return;
+
+      const wsId = findWorkspaceForConversation(allConversationsRef.current, convId, convIndexRef);
+      const conv = wsId ? allConversationsRef.current[wsId]?.find((c) => c.id === convId) : undefined;
+      if (!conv) return;
+      const idx = conv.messages.findIndex((m) => m.id === messageId);
+      if (idx < 0) return;
+      const targetMsg = conv.messages[idx];
+      if (targetMsg.role !== "assistant") return;
+      const continuable =
+        targetMsg.status === "interrupted" ||
+        (targetMsg.status === "error" && !targetMsg.content.trim());
+      if (!continuable) return;
+
+      // 续写语境的用户提问:目标之前最近的一条 user 消息(剥 KB wrapper,
+      // 与重试同口径)。
+      let prompt = "";
+      for (let i = idx - 1; i >= 0; i--) {
+        const m = conv.messages[i];
+        if (m.role === "user") {
+          prompt = m.content.replace(/^<details\b[\s\S]*?<\/details>\n*/, "").trim();
+          break;
+        }
+      }
+      if (!prompt) return;
+
+      // 种子前缀 = 已流出的正文。运行任务卡的占位文案不是正文:以空串续写,
+      // 模型从头回答这一问(否则占位文案会被当成已写出的回答)。
+      const prefix = targetMsg.content.trim() === i18n.t("process.running") ? "" : targetMsg.content;
+
+      // 已完成的工具步骤连同答案一起入上下文(后端不重跑也不重发请求);
+      // 悬空/在途步骤不上报,是否重新发起由模型在续写时自行决定。
+      const tools = (targetMsg.tools ?? [])
+        .filter((t) => (t.status === "done" || t.status === "error") && t.result !== undefined)
+        .map((t) => ({
+          id: t.id,
+          name: t.name,
+          input: t.rawInput ?? null,
+          result: t.result ?? null,
+          is_error: t.status === "error",
+        }));
+
+      setResumeTarget(convId, { messageId, prefix });
+      turnErroredConvIds.delete(convId);
+      setError(null);
+      setGeneratingIds((prev) => new Set(prev).add(convId));
+      setAllConversations((prev) =>
+        patchConversation(prev, convId, (c) => {
+          const msgs = [...c.messages];
+          const at = msgs.findIndex((m) => m.id === messageId);
+          if (at >= 0) msgs[at] = { ...msgs[at], status: "streaming" };
+          return { ...c, messages: msgs, updatedAt: Date.now() };
+        }, convIndexRef),
+      );
+      // B4:复用故事 A 的后台保活 start/stop。通知权限首轮已请求过,这里
+      // 不再触发(设计口径:续写不弹系统窗)。
+      generationTracker.begin(convId, generationNotificationPayload());
+
+      /** 续写失败:落回它自己的气泡 —— 有正文保持「已中断」,没正文落错误块。 */
+      const failContinue = (failure: ModelFailure) => {
+        setError(failure);
+        generationTracker.finish(convId);
+        setGeneratingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(convId);
+          return next;
+        });
+        setResumeTarget(convId, null);
+        setAllConversations((prev) =>
+          patchConversation(prev, convId, (c) => {
+            const msgs = [...c.messages];
+            const at = msgs.findIndex((m) => m.id === messageId);
+            if (at >= 0 && msgs[at].role === "assistant" && terminalEventPatchable(msgs[at].status)) {
+              const settled = settleRunningTools(msgs[at].tools);
+              msgs[at] = {
+                ...msgs[at],
+                status: interruptedStatusFor(msgs[at].content),
+                failureText: failure.text,
+                ...(settled !== msgs[at].tools ? { tools: settled } : {}),
+              };
+            }
+            return { ...c, messages: msgs, updatedAt: Date.now() };
+          }, convIndexRef),
+        );
+      };
+
+      if ((conv.engine ?? defaultEngine) === "builtin") {
+        const gateway = await ensureGatewayModel();
+        if (gateway?.activeSource === "none") {
+          failContinue(modelNotConfigured());
+          return;
+        }
+      }
+
+      await invoke("set_active_workspace", { path: wsId }).catch(() => {});
+
+      try {
+        const result: string | null = await invoke("continue_message", {
+          conversationId: convId,
+          prompt,
+          prefix,
+          tools,
+          model: conv.model || null,
+        });
+        // agent-done 事件已定向结算过时(target 已注销),这里不再覆写;
+        // 反之 invoke 返回是权威(Android 事件通道不可靠时的兜底)。
+        if (!turnErroredConvIds.delete(convId)) {
+          setResumeTarget(convId, null);
+          setAllConversations((prev) =>
+            patchConversation(prev, convId, (c) => {
+              const msgs = [...c.messages];
+              const at = msgs.findIndex((m) => m.id === messageId);
+              if (at >= 0 && msgs[at].role === "assistant" && terminalEventPatchable(msgs[at].status)) {
+                const continued = result ? prefix + result : msgs[at].content;
+                msgs[at] = { ...msgs[at], content: continued, status: "done", timestamp: Date.now() };
+              }
+              return { ...c, messages: msgs, updatedAt: Date.now() };
+            }, convIndexRef),
+          );
+        }
+        setGeneratingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(convId);
+          return next;
+        });
+        generationTracker.finish(convId);
+      } catch (e) {
+        const hadAgentError = turnErroredConvIds.delete(convId);
+        // agent-error 事件已把气泡落回终态并配好分类文案:这里只清账。
+        if (!hadAgentError) {
+          failContinue(describeModelFailure({ error: typeof e === "string" ? e : String(e) }));
+        } else {
+          generationTracker.finish(convId);
+          setGeneratingIds((prev) => {
+            const next = new Set(prev);
+            next.delete(convId);
+            return next;
+          });
+          setResumeTarget(convId, null);
+        }
+      }
+    },
+    [defaultEngine, setResumeTarget],
   );
 
   const stopGeneration = useCallback(async (convId?: string) => {
@@ -1245,6 +1547,35 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     });
     // 故事 A：手动停止 = 正常完成口径，但保活必须一并归还（服务+唤醒锁随之停止）
     generationTracker.finish(targetId);
+
+    // B2 续写:停止结算落到被打断的原气泡上(它才是这次生成的消息)。
+    const resumeTarget = continueTargetsRef.current.get(targetId);
+    if (resumeTarget) {
+      continueTargetsRef.current.delete(targetId);
+      setResumeMap((prev) => {
+        const next = { ...prev };
+        delete next[targetId];
+        return next;
+      });
+      setAllConversations((prev) =>
+        patchConversation(prev, targetId, (conv) => {
+          const msgs = [...conv.messages];
+          const idx = msgs.findIndex((m) => m.id === resumeTarget.messageId);
+          if (idx >= 0 && msgs[idx].role === "assistant" && msgs[idx].status === "streaming") {
+            const tools = settleRunningTools(msgs[idx].tools);
+            msgs[idx] = {
+              ...msgs[idx],
+              status: "done",
+              timestamp: Date.now(),
+              ...(tools !== msgs[idx].tools ? { tools } : {}),
+            };
+          }
+          return { ...conv, messages: msgs, updatedAt: Date.now() };
+        }, convIndexRef),
+      );
+      return;
+    }
+
     setAllConversations((prev) =>
       patchConversation(prev, targetId, (conv) => {
         const msgs = [...conv.messages];
@@ -1437,6 +1768,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     restoreConversation,
     deleteMessage,
     retryUserMessage,
+    /** B2 一键继续:续写指定的中断/失败气泡(渲染层用它挂「继续」按钮)。 */
+    continueMessage,
+    /** convId → 正在续写的目标(messageId + 种子前缀),供气泡显示「续写中」。 */
+    resumeMap,
     sendMessage,
     stopGeneration,
     refreshEngineStatuses,

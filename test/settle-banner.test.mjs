@@ -75,3 +75,31 @@ test("归位结算口径回归：有正文 → interrupted，无正文 → error
   assert.equal(lateErrorIsSettleEcho("assistant", interruptedStatusFor("部分内容")), true);
   assert.equal(lateErrorIsSettleEcho("assistant", interruptedStatusFor("")), true);
 });
+
+// ------------------------------------------------------------------
+// B2-8 口径钉（PO 裁决）：agent-error 回声判据的「判谁」选择规则。
+// 规则本体 3 行内联在 useChat.ts agent-error 监听器（hook 无法被 node --test
+// 直测，import react/@tauri）；这里用判据原语把三分支的期望结果钉成可执行
+// 断言，选择规则改动时以此为对照：
+//   ① 有续写目标 → 按目标那条消息的状态判（在途=弹，已收口=回声不弹）；
+//   ② 无续写目标 → 维持看末条（R1 原口径原样保留）；
+//   ③ 横幅与 B2 气泡回填同时给、不互斥。
+test("B2-8：续写较早消息（目标在途 streaming）遇真失败 → 按目标判=弹横幅；旧末条判据会误判回声吞横幅（修的动因）", () => {
+  // 场景：目标气泡在中间（continueMessage findIndex 定位，前后消息不动），
+  // 后面还有已收口消息（末条 done）。同一时刻两个判据的判定分歧即本次修复。
+  assert.equal(lateErrorIsSettleEcho("assistant", "streaming"), false); // 修后取目标 → 弹
+  assert.equal(lateErrorIsSettleEcho("assistant", "done"), true);       // 旧取末条 → 吞（错）
+});
+
+test("B2-8：续写目标已被归位收口（interrupted）再报错 → 按目标判=回声不弹", () => {
+  assert.equal(lateErrorIsSettleEcho("assistant", "interrupted"), true);
+});
+
+test("B2-8：目标消息查不到（会话重载等）→ undefined 按真失败弹横幅（不吞错）", () => {
+  assert.equal(lateErrorIsSettleEcho(undefined, undefined), false);
+});
+
+test("无续写目标（普通发送/重试，目标必是末条）→ 维持看末条：归位收口不弹、在途真失败弹（R1/R3 原样保留）", () => {
+  assert.equal(lateErrorIsSettleEcho("assistant", "interrupted"), true);  // R6b/R6c/A-10a 不回归
+  assert.equal(lateErrorIsSettleEcho("assistant", "streaming"), false);   // R3 真失败照常弹
+});

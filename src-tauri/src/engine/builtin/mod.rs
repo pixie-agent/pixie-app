@@ -25,8 +25,11 @@ use futures_util::StreamExt;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use pixie_pi::ai::now_ms;
 use pixie_pi::ai::stream::AssistantMessageEvent;
-use pixie_pi::ai::types::{Api, ContentBlock, StopReason, ToolResultContent};
+use pixie_pi::ai::types::{
+    Api, AssistantMessage, ContentBlock, StopReason, ToolResultContent, ToolResultMessage,
+};
 use pixie_pi::{AgentEvent, AgentSession, Message, Model, ThinkingLevel, UserMessage};
 
 use super::{EngineStatus, NormalizedEvent, ToolEvent, ToolEventKind, UsageInfo};
@@ -273,6 +276,21 @@ pub struct ApiFailure {
     pub status: Option<u16>,
     /// The model endpoint's own wording (one line, bounded), when there is one.
     pub detail: Option<String>,
+}
+
+/// One completed tool call of an interrupted turn, as the frontend reports it
+/// for a continue (B2). Only finished steps arrive here — dangling calls
+/// (started but never answered) are deliberately left out, so a resumed
+/// request never carries a `tool_use` without its `tool_result`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContinuedTool {
+    pub id: String,
+    pub name: String,
+    /// Raw JSON arguments as the frontend received them (`None` = `{}`).
+    pub input: Option<String>,
+    /// The tool's answer text.
+    pub result: Option<String>,
+    pub is_error: bool,
 }
 
 impl ApiFailure {
@@ -545,40 +563,9 @@ impl BuiltinSession {
         let history_len = self.session.messages.len();
         let prompts = vec![Message::User(UserMessage::text(message))];
 
-        let mut final_text = String::new();
-        let mut had_error = false;
-        let mut renew_error: Option<GatewayFailure> = None;
+        let (final_text, mut had_error, failure) = self.run_passes(prompts, &mut emit).await;
 
-        // Pass 1 runs the turn. Pass 2 only happens when a rejected gateway key
-        // was swapped for a fresh one; it continues the same turn, so no prompt
-        // is sent again.
-        let mut pass = 0;
-        let failure = loop {
-            let round_prompts = if pass == 0 {
-                prompts.clone()
-            } else {
-                Vec::new()
-            };
-            pass += 1;
-            match self
-                .run_round(round_prompts, &mut final_text, &mut had_error, &mut emit)
-                .await
-            {
-                RoundOutcome::Done | RoundOutcome::Aborted => break None,
-                RoundOutcome::Failed(failure) => {
-                    if pass == 1
-                        && self
-                            .swap_rejected_gateway_key(&failure, &mut renew_error)
-                            .await
-                    {
-                        continue;
-                    }
-                    break Some(failure);
-                }
-            }
-        };
-
-        if let Some(failure) = failure {
+        if let Some((failure, renew_error)) = failure {
             // `pixie-pi` ends the turn without any text when a request fails.
             // Say so, or the user only sees an empty "done" reply.
             had_error = true;
@@ -587,7 +574,7 @@ impl BuiltinSession {
             log::error!("[builtin] model request failed: {}", failure.summary());
             emit(NormalizedEvent::ApiError {
                 failure,
-                renew_error: renew_error.map(|f| f.message),
+                renew_error,
             });
         }
 
@@ -604,6 +591,119 @@ impl BuiltinSession {
         }
 
         Ok((final_text, had_error))
+    }
+
+    /// Resume an interrupted or failed turn (B2 一键继续). The frontend reports
+    /// the turn's user prompt, the text the reply had already streamed, and the
+    /// tool steps that finished; this rebuilds the request context so the model
+    /// continues where it broke off instead of starting over:
+    /// - the streamed text is re-seeded as an assistant prefix, so the response
+    ///   is only the continuation — the frontend appends it to the same bubble;
+    /// - tool steps that already ran keep their answers in the context and are
+    ///   never re-executed;
+    /// - steps that were started but never answered are dropped, so no
+    ///   `tool_use` without a `tool_result` reaches the API;
+    /// - thinking is never re-sent: the seeded prefix is plain text, and the
+    ///   model decides afresh whether to think or call tools again.
+    ///
+    /// Returns only the continuation's text (the prefix is not repeated).
+    pub async fn run_turn_continue(
+        &mut self,
+        prompt: &str,
+        prefix: &str,
+        tools: &[ContinuedTool],
+        cancel_token: CancellationToken,
+        mut emit: impl FnMut(NormalizedEvent),
+    ) -> Result<(String, bool)> {
+        self.cancel_token = cancel_token;
+        self.last_error = None;
+
+        let history_len = self.seed_continue_turn(prompt, prefix, tools);
+
+        // The turn's context is already in the transcript, so the pass loop is
+        // started without a new prompt — an empty prompt list makes the agent
+        // loop continue from where the transcript ends.
+        let (final_text, mut had_error, failure) = self.run_passes(Vec::new(), &mut emit).await;
+
+        if let Some((failure, renew_error)) = failure {
+            had_error = true;
+            // The resume request failed before producing anything: roll the
+            // whole seeded context back so the next turn starts clean.
+            self.session.messages.truncate(history_len);
+            self.last_error = Some(failure.summary());
+            log::error!("[builtin] continue request failed: {}", failure.summary());
+            emit(NormalizedEvent::ApiError {
+                failure,
+                renew_error,
+            });
+        } else {
+            // Seeding leaves the prefix and the continuation as two adjacent
+            // assistant messages (the agent loop appends a fresh slot); fold
+            // them back together so the next request stays well-formed.
+            merge_consecutive_assistants(&mut self.session.messages);
+        }
+
+        log::info!(
+            "[builtin] continue finished: final_text_len={}, had_error={}",
+            final_text.len(),
+            had_error
+        );
+
+        if !had_error {
+            emit(NormalizedEvent::Final {
+                text: final_text.clone(),
+            });
+        }
+
+        Ok((final_text, had_error))
+    }
+
+    /// The pass loop shared by fresh turns and continuations: pass 1 runs the
+    /// round with `prompts`; pass 2 only happens when a rejected gateway key
+    /// was swapped for a fresh one, and continues the same turn without
+    /// re-sending any prompt. Returns the turn's final text, whether it
+    /// errored, and — on error — the failure plus any key-renewal detail for
+    /// the caller to report and to clean the transcript up after.
+    async fn run_passes(
+        &mut self,
+        prompts: Vec<Message>,
+        emit: &mut impl FnMut(NormalizedEvent),
+    ) -> (String, bool, Option<(ApiFailure, Option<String>)>) {
+        let mut final_text = String::new();
+        let mut had_error = false;
+        let mut renew_error: Option<GatewayFailure> = None;
+
+        let mut pass = 0;
+        let failure = loop {
+            let round_prompts = if pass == 0 {
+                prompts.clone()
+            } else {
+                Vec::new()
+            };
+            pass += 1;
+            match self
+                .run_round(round_prompts, &mut final_text, &mut had_error, emit)
+                .await
+            {
+                RoundOutcome::Done | RoundOutcome::Aborted => break None,
+                RoundOutcome::Failed(failure) => {
+                    if pass == 1
+                        && self
+                            .swap_rejected_gateway_key(&failure, &mut renew_error)
+                            .await
+                    {
+                        continue;
+                    }
+                    break Some(failure);
+                }
+            }
+        };
+
+        (
+            final_text,
+            had_error,
+            failure.map(|f| (f, renew_error.map(|e| e.message))),
+        )
     }
 
     /// One pass of the agent loop for the current turn. `prompts` is the user's
@@ -678,22 +778,7 @@ impl BuiltinSession {
     /// calls answered, text in place) is left untouched.
     fn repair_aborted_tail(&mut self, final_text: &str) {
         // Tool calls that got an answer keep their block; the rest are dropped.
-        let answered: HashSet<String> = self
-            .session
-            .messages
-            .iter()
-            .filter_map(|m| match m {
-                Message::ToolResult(t) => Some(t.tool_call_id.clone()),
-                _ => None,
-            })
-            .collect();
-        for m in &mut self.session.messages {
-            if let Message::Assistant(a) = m {
-                a.content.retain(
-                    |c| !matches!(c, ContentBlock::ToolCall { id, .. } if !answered.contains(id)),
-                );
-            }
-        }
+        drop_dangling_tool_calls(&mut self.session.messages);
         // Restore what streamed into an emptied trailing assistant slot. An
         // empty slot with nothing streamed stays — it carries no blocks and is
         // skipped when the next request is built.
@@ -769,6 +854,179 @@ impl BuiltinSession {
         if messages.len() == history_len + 1 && matches!(messages.last(), Some(Message::User(_))) {
             messages.truncate(history_len);
         }
+    }
+
+    /// Rebuild the transcript so it ends where the interrupted turn broke off,
+    /// ready for a continuation request. Returns the transcript length BEFORE
+    /// seeding, so a failed resume can roll everything back.
+    ///
+    /// Two shapes, depending on whether this session still holds the turn:
+    /// - **Live session** (`base` found): the prompt is located in the
+    ///   transcript; everything after it is dropped except assistant messages
+    ///   that carried tool calls and their answers — the turn's real work —
+    ///   stopping at the first text-only assistant. Dangling tool calls are
+    ///   then dropped, and the streamed text is appended as a fresh
+    ///   assistant prefix.
+    /// - **Cold session** (prompt not found — e.g. the process restarted and
+    ///   the transcript was rebuilt empty): the turn is reconstructed from
+    ///   what the frontend reports — the prompt, one assistant message with
+    ///   all completed tool calls, their answers, then the prefix.
+    ///
+    /// Thinking is never seeded in either shape.
+    fn seed_continue_turn(&mut self, prompt: &str, prefix: &str, tools: &[ContinuedTool]) -> usize {
+        let history_len = self.session.messages.len();
+
+        let base = self
+            .session
+            .messages
+            .iter()
+            .rposition(|m| matches!(m, Message::User(u) if u.text_content() == prompt));
+
+        if let Some(base) = base {
+            // Live session: walk forward from the prompt and keep only the
+            // turn's completed tool work — assistant messages that carried
+            // tool calls plus their answers — cutting at the first text-only
+            // assistant (its text is replaced by the fresh prefix, so a
+            // second continue after a failed one cannot stack the prefix
+            // twice) and dropping everything after it (e.g. newer turns).
+            let messages = &mut self.session.messages;
+            let mut idx = base + 1;
+            while idx < messages.len() {
+                match &messages[idx] {
+                    Message::Assistant(a)
+                        if a.content
+                            .iter()
+                            .any(|c| matches!(c, ContentBlock::ToolCall { .. })) =>
+                    {
+                        idx += 1;
+                        while idx < messages.len()
+                            && matches!(messages[idx], Message::ToolResult(_))
+                        {
+                            idx += 1;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            messages.truncate(idx);
+            drop_dangling_tool_calls(messages);
+        } else {
+            // Cold session: reconstruct the turn from the frontend's report.
+            let messages = &mut self.session.messages;
+            messages.push(Message::User(UserMessage::text(prompt)));
+            if !tools.is_empty() {
+                let calls = tools
+                    .iter()
+                    .map(|t| ContentBlock::ToolCall {
+                        id: t.id.clone(),
+                        name: t.name.clone(),
+                        arguments: t
+                            .input
+                            .as_deref()
+                            .and_then(|raw| serde_json::from_str(raw).ok())
+                            .unwrap_or_else(|| serde_json::Value::Object(Default::default())),
+                    })
+                    .collect();
+                messages.push(Message::Assistant(AssistantMessage {
+                    content: calls,
+                    ..AssistantMessage::empty()
+                }));
+                for t in tools {
+                    messages.push(Message::ToolResult(ToolResultMessage {
+                        tool_call_id: t.id.clone(),
+                        tool_name: t.name.clone(),
+                        content: vec![ToolResultContent::text(
+                            t.result.clone().unwrap_or_default(),
+                        )],
+                        is_error: t.is_error,
+                        timestamp: now_ms(),
+                    }));
+                }
+            }
+        }
+
+        if !prefix.is_empty() {
+            self.session
+                .messages
+                .push(Message::Assistant(AssistantMessage {
+                    content: vec![ContentBlock::Text {
+                        text: prefix.to_string(),
+                    }],
+                    ..AssistantMessage::empty()
+                }));
+        }
+
+        history_len
+    }
+}
+
+/// Drop every `tool_use` block that never received a `tool_result`: a request
+/// the API would reject. Answers that exist keep their call; a tool call that
+/// was interrupted before it ran is removed — on resume the model decides
+/// afresh whether to issue it again.
+fn drop_dangling_tool_calls(messages: &mut [Message]) {
+    let answered: HashSet<String> = messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::ToolResult(t) => Some(t.tool_call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    for m in messages {
+        if let Message::Assistant(a) = m {
+            a.content.retain(
+                |c| !matches!(c, ContentBlock::ToolCall { id, .. } if !answered.contains(id)),
+            );
+        }
+    }
+}
+
+/// Fold adjacent assistant messages into one. Resume seeding leaves the old
+/// prefix and the new continuation as two assistant slots in a row, which the
+/// API would reject as consecutive assistant turns. The prefix keeps its place
+/// at the head of the merged content; the continuation contributes the rest —
+/// minus its thinking blocks, which must lead an assistant message and so have
+/// no valid spot behind the prefix (thinking is not re-sent on resume anyway).
+/// The continuation's stop reason and usage win: they describe how the turn as
+/// a whole ended.
+fn merge_consecutive_assistants(messages: &mut Vec<Message>) {
+    let mut i = 0;
+    while i + 1 < messages.len() {
+        let mergeable = matches!(
+            (&messages[i], &messages[i + 1]),
+            (Message::Assistant(_), Message::Assistant(_))
+        );
+        if !mergeable {
+            i += 1;
+            continue;
+        }
+        {
+            let (head, tail) = messages.split_at_mut(i + 1);
+            let (Message::Assistant(prev), Message::Assistant(next)) =
+                (head.last_mut().unwrap(), &tail[0])
+            else {
+                unreachable!("both slots checked as assistants above");
+            };
+            let mut content = std::mem::take(&mut prev.content);
+            content.extend(
+                next.content
+                    .iter()
+                    .filter(|c| !matches!(c, ContentBlock::Thinking { .. }))
+                    .cloned(),
+            );
+            prev.content = content;
+            prev.stop_reason = next.stop_reason;
+            prev.error_message = next.error_message.clone();
+            prev.usage = next.usage.clone();
+            if !next.model.is_empty() {
+                prev.model = next.model.clone();
+            }
+            if next.response_id.is_some() {
+                prev.response_id = next.response_id.clone();
+            }
+            prev.timestamp = next.timestamp;
+        }
+        messages.remove(i + 1);
     }
 }
 
@@ -2718,5 +2976,373 @@ mod tests {
             panic!("expected assistant message");
         };
         assert_eq!(a.text_content(), "all done");
+    }
+
+    // -----------------------------------------------------------------------
+    // B2 一键继续: resuming an interrupted or failed turn
+    // -----------------------------------------------------------------------
+
+    /// One finished tool step as the UI reports it for a continue.
+    fn continued(id: &str, input: &str, result: &str, is_error: bool) -> ContinuedTool {
+        ContinuedTool {
+            id: id.to_string(),
+            name: "ls".to_string(),
+            input: Some(input.to_string()),
+            result: Some(result.to_string()),
+            is_error,
+        }
+    }
+
+    /// The transcript an interrupted turn leaves behind: prompt, one assistant
+    /// with `ids` tool calls, the answer for every id in `answered`, then the
+    /// text that streamed before the break.
+    fn interrupted_transcript(ids: &[&str], answered: &[&str], partial: &str) -> Vec<Message> {
+        let mut messages = vec![Message::User(UserMessage::text("hello"))];
+        if !ids.is_empty() {
+            messages.push(Message::Assistant(AssistantMessage {
+                content: ids.iter().map(|id| tool_call(id)).collect(),
+                ..AssistantMessage::empty()
+            }));
+            for id in answered {
+                messages.push(tool_result(id));
+            }
+        }
+        messages.push(Message::Assistant(AssistantMessage {
+            content: vec![ContentBlock::Text {
+                text: partial.to_string(),
+            }],
+            ..AssistantMessage::empty()
+        }));
+        messages
+    }
+
+    fn roles(messages: &[serde_json::Value]) -> Vec<&str> {
+        messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap_or("?"))
+            .collect()
+    }
+
+    /// The transcript text of a serialized request message — a text-only user
+    /// turn serializes as a plain string, the rest as content blocks.
+    fn request_text(message: &serde_json::Value) -> String {
+        match &message["content"] {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Array(blocks) => blocks
+                .iter()
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join(""),
+            _ => String::new(),
+        }
+    }
+
+    impl Rig {
+        /// Run the resume; returns what `run_turn_continue` returns, the events
+        /// it emitted and the text that streamed to the UI.
+        async fn continue_turn(
+            &mut self,
+            prompt: &str,
+            prefix: &str,
+            tools: &[ContinuedTool],
+        ) -> (String, bool, Vec<NormalizedEvent>, String) {
+            let mut events = Vec::new();
+            let streamed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let sink = streamed.clone();
+            let (final_text, had_error) = self
+                .session
+                .run_turn_continue(prompt, prefix, tools, CancellationToken::new(), |evt| {
+                    if let NormalizedEvent::TextDelta {
+                        text: delta,
+                        event_type,
+                    } = &evt
+                    {
+                        if *event_type == "delta" {
+                            sink.lock().unwrap().push_str(delta);
+                        }
+                    }
+                    events.push(evt);
+                })
+                .await
+                .unwrap();
+            let streamed = streamed.lock().unwrap().clone();
+            (final_text, had_error, events, streamed)
+        }
+    }
+
+    /// Resuming on a live session: the request is the prompt, the completed
+    /// tool call with its answer, and the streamed text as an assistant
+    /// prefix — nothing else, and no thinking. The continuation lands in the
+    /// same assistant slot as the prefix, so the next turn stays serializable.
+    #[test]
+    fn continue_on_a_live_session_resumes_from_the_seeded_context() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![Reply::Text(" continuation")], None).await;
+            rig.session.session.messages =
+                interrupted_transcript(&["toolu_1"], &["toolu_1"], "partial re");
+
+            let (final_text, had_error, events, streamed) = rig
+                .continue_turn(
+                    "hello",
+                    "partial re",
+                    &[continued("toolu_1", "{}", "a.txt", false)],
+                )
+                .await;
+
+            assert_eq!(final_text, " continuation");
+            assert!(!had_error);
+            assert_eq!(streamed, " continuation");
+            assert!(is_final(&events));
+
+            // What the model received: prompt, tool call, answer, prefix.
+            let seen = rig.next_request();
+            assert_eq!(
+                roles(&seen.messages),
+                vec!["user", "assistant", "user", "assistant"]
+            );
+            assert_eq!(request_text(&seen.messages[0]), "hello");
+            assert_eq!(seen.messages[1]["content"][0]["type"], "tool_use");
+            assert_eq!(seen.messages[1]["content"][0]["id"], "toolu_1");
+            assert_eq!(seen.messages[2]["content"][0]["type"], "tool_result");
+            assert_eq!(seen.messages[2]["content"][0]["tool_use_id"], "toolu_1");
+            // The prefix is the assistant prefill; the response is only the rest.
+            assert_eq!(request_text(&seen.messages[3]), "partial re");
+
+            // The transcript stays a single assistant message per round: the
+            // prefix and the continuation are merged back together.
+            let transcript = rig.transcript();
+            assert_eq!(transcript.len(), 4);
+            let Message::Assistant(a) = &transcript[3] else {
+                panic!("expected merged assistant message");
+            };
+            assert_eq!(a.text_content(), "partial re continuation");
+            assert_ne!(a.stop_reason, StopReason::Error);
+
+            rig.cleanup();
+        });
+    }
+
+    /// Dangling tool calls (started, never answered) must not reach the
+    /// request, and everything after the partial reply — a later turn in this
+    /// test — is cut so the resume continues the interrupted turn, not the
+    /// newest one. A second continue cannot stack the prefix twice: the old
+    /// prefix text is replaced, not repeated.
+    #[test]
+    fn continue_drops_dangling_calls_and_everything_after_the_partial_reply() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![Reply::Text(" again")], None).await;
+            let mut messages = interrupted_transcript(&["t1", "t2"], &["t1"], "partial");
+            // A later turn that must not leak into the resume request.
+            messages.push(Message::User(UserMessage::text("next q")));
+            messages.push(Message::Assistant(AssistantMessage {
+                content: vec![ContentBlock::Text {
+                    text: "next a".into(),
+                }],
+                ..AssistantMessage::empty()
+            }));
+            rig.session.session.messages = messages;
+
+            let (final_text, had_error, _events, _streamed) = rig
+                .continue_turn("hello", "partial", &[continued("t1", "{}", "a.txt", false)])
+                .await;
+
+            assert_eq!(final_text, " again");
+            assert!(!had_error);
+
+            let seen = rig.next_request();
+            assert_eq!(
+                roles(&seen.messages),
+                vec!["user", "assistant", "user", "assistant"]
+            );
+            // Only the answered call stays; the dangling `t2` is gone.
+            let tool_uses = seen.messages[1]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|b| b["type"] == "tool_use")
+                .count();
+            assert_eq!(tool_uses, 1, "dangling tool call must be dropped");
+            let all_text = seen
+                .messages
+                .iter()
+                .map(request_text)
+                .collect::<Vec<_>>()
+                .join("|");
+            assert!(
+                !all_text.contains("next q"),
+                "later turn leaked: {all_text}"
+            );
+            assert!(
+                !all_text.contains("next a"),
+                "later turn leaked: {all_text}"
+            );
+            assert_eq!(request_text(&seen.messages[3]), "partial");
+
+            rig.cleanup();
+        });
+    }
+
+    /// A cold session (transcript rebuilt empty, e.g. after a process restart)
+    /// reconstructs the whole turn from what the UI reports: prompt, tool call
+    /// with its arguments, the tool's answer, then the prefix.
+    #[test]
+    fn continue_rebuilds_the_turn_in_a_cold_session() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![Reply::Text(" resumed")], None).await;
+            assert!(rig.transcript().is_empty(), "cold session starts empty");
+
+            let (final_text, had_error, _events, _streamed) = rig
+                .continue_turn(
+                    "hello",
+                    "partial",
+                    &[continued("t1", r#"{"path":"a.txt"}"#, "listing", false)],
+                )
+                .await;
+
+            assert_eq!(final_text, " resumed");
+            assert!(!had_error);
+
+            let seen = rig.next_request();
+            assert_eq!(
+                roles(&seen.messages),
+                vec!["user", "assistant", "user", "assistant"]
+            );
+            assert_eq!(seen.messages[1]["content"][0]["type"], "tool_use");
+            assert_eq!(seen.messages[1]["content"][0]["name"], "ls");
+            assert_eq!(
+                seen.messages[1]["content"][0]["input"],
+                serde_json::json!({ "path": "a.txt" })
+            );
+            assert_eq!(seen.messages[2]["content"][0]["type"], "tool_result");
+            assert_eq!(
+                seen.messages[2]["content"][0]["content"].as_str(),
+                Some("listing")
+            );
+            assert_eq!(request_text(&seen.messages[3]), "partial");
+
+            rig.cleanup();
+        });
+    }
+
+    /// When the resume request itself fails, the seeded context rolls back
+    /// completely: the next turn must not inherit a half-built transcript.
+    #[test]
+    fn continue_failure_rolls_the_seed_back() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![REJECTED], None).await;
+            let before = interrupted_transcript(&["t1"], &["t1"], "partial");
+            rig.session.session.messages = before.clone();
+
+            let (final_text, had_error, events, streamed) = rig
+                .continue_turn("hello", "partial", &[continued("t1", "{}", "a.txt", false)])
+                .await;
+
+            assert!(had_error);
+            assert_eq!(final_text, "");
+            assert_eq!(streamed, "");
+            assert!(api_error_of(&events).is_some());
+            assert!(!is_final(&events));
+
+            // The rollback restores the transcript's shape — the same
+            // messages by role and content — but not the same message
+            // objects: the live path replaces the partial prefix with a
+            // freshly pushed assistant, and the rollback truncate keeps it
+            // (seeding never grows the transcript past its pre-attempt
+            // length). That object's timestamp is wall-clock metadata taken
+            // at push time and never reaches the model, so byte-for-byte
+            // equality races the millisecond clock and flakes whenever the
+            // fixture build and the prefix push straddle a boundary (seen on
+            // CI run 52576541469). Compare with the volatile timestamp
+            // ignored; everything else (role, content, tool ids, usage,
+            // stop reason) still matches exactly.
+            assert_eq!(rig.transcript().len(), before.len());
+            for (got, want) in rig.transcript().iter().zip(&before) {
+                let mut got = serde_json::to_value(got).unwrap();
+                let mut want = serde_json::to_value(want).unwrap();
+                for value in [&mut got, &mut want] {
+                    if let serde_json::Value::Object(fields) = value {
+                        fields.remove("timestamp");
+                    }
+                }
+                assert_eq!(got, want);
+            }
+
+            rig.cleanup();
+        });
+    }
+
+    /// The merge that folds the seeded prefix and the continuation into one
+    /// assistant message: the continuation's thinking has no valid spot behind
+    /// a text prefix and is dropped; its stop reason and usage win; a
+    /// `tool_result` between two assistants keeps them apart.
+    #[test]
+    fn merge_consecutive_assistants_folds_prefix_and_continuation() {
+        let merged_pair = vec![
+            Message::User(UserMessage::text("hello")),
+            Message::Assistant(AssistantMessage {
+                content: vec![ContentBlock::Text {
+                    text: "partial ".into(),
+                }],
+                ..AssistantMessage::empty()
+            }),
+            Message::Assistant(AssistantMessage {
+                content: vec![
+                    ContentBlock::Thinking {
+                        thinking: "hmm".into(),
+                        thinking_signature: "sig".into(),
+                        redacted: false,
+                    },
+                    ContentBlock::Text {
+                        text: "rest".into(),
+                    },
+                ],
+                ..AssistantMessage::empty()
+            }),
+        ];
+        let mut messages = merged_pair;
+        merge_consecutive_assistants(&mut messages);
+        assert_eq!(messages.len(), 2);
+        let Message::Assistant(a) = &messages[1] else {
+            panic!("expected merged assistant message");
+        };
+        assert_eq!(a.text_content(), "partial rest");
+        assert!(
+            !a.content
+                .iter()
+                .any(|c| matches!(c, ContentBlock::Thinking { .. })),
+            "thinking must not follow the text prefix"
+        );
+
+        // A tool result between two assistants is a boundary, not a merge.
+        let mut separated = vec![
+            Message::Assistant(AssistantMessage {
+                content: vec![tool_call("t1")],
+                ..AssistantMessage::empty()
+            }),
+            tool_result("t1"),
+            Message::Assistant(AssistantMessage::empty()),
+        ];
+        merge_consecutive_assistants(&mut separated);
+        assert_eq!(separated.len(), 3);
     }
 }

@@ -5,7 +5,7 @@ mod search;
 mod summarizer;
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
-use engine::builtin::{init_builtin_sessions, BuiltinSession, BuiltinSessionMap};
+use engine::builtin::{init_builtin_sessions, BuiltinSession, BuiltinSessionMap, ContinuedTool};
 use engine::{
     bind_conversation_engine, check_all_engines, conversation_engine_id,
     init_conversation_engine_map, normalize_engine_id, set_conversation_model,
@@ -129,6 +129,31 @@ pub struct ResponseTool {
     /// Tool result text (present on "result").
     pub content: Option<String>,
     pub is_error: bool,
+}
+
+/// One completed tool step of an interrupted turn, reported by the UI when the
+/// user resumes it (B2 一键继续). Mirrors `engine::builtin::ContinuedTool`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContinuedToolPayload {
+    pub id: String,
+    pub name: String,
+    /// Raw tool `input` as a JSON string (absent → `{}`).
+    pub input: Option<String>,
+    /// Tool result text (absent → empty).
+    pub result: Option<String>,
+    pub is_error: bool,
+}
+
+impl From<&ContinuedToolPayload> for ContinuedTool {
+    fn from(p: &ContinuedToolPayload) -> Self {
+        ContinuedTool {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            input: p.input.clone(),
+            result: p.result.clone(),
+            is_error: p.is_error,
+        }
+    }
 }
 
 /// Token / cost usage for a stage. `kind` = "turn" (per assistant message, accumulate for a
@@ -534,6 +559,132 @@ async fn send_message(
     }
 
     Ok(None)
+}
+
+/// Resume an interrupted or failed turn in place (B2 一键继续). The UI reports
+/// the turn's original prompt, the reply text that had already streamed
+/// (`prefix`), and the tool steps that had finished; the backend rebuilds the
+/// request context so the model continues where it broke off, and the reply
+/// streams back as the continuation only — the UI appends it to the same
+/// bubble. Events and lifecycle (cancel registry, agent-done/agent-error) are
+/// the same as `send_message`.
+#[tauri::command]
+async fn continue_message(
+    conversation_id: String,
+    prompt: String,
+    prefix: String,
+    tools: Option<Vec<ContinuedToolPayload>>,
+    model: Option<String>,
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    // Continuing is a builtin-engine concept (its transcript lives here, in
+    // the session map); an external-CLI conversation cannot resume in place.
+    let engine_id =
+        match conversation_engine_id(&state.conversation_engines, &conversation_id).await {
+            Some(e) => e,
+            None => "builtin".to_string(),
+        };
+    if engine_id != "builtin" {
+        return Err(format!(
+            "continue is not supported for the '{}' engine",
+            engine_id
+        ));
+    }
+
+    let tools = tools.unwrap_or_default();
+
+    log::info!(
+        "[continue_message] start: conv_id={}, prefix_len={}, tools={}",
+        conversation_id,
+        prefix.len(),
+        tools.len()
+    );
+
+    let workspace = state.workspace.lock().await.clone();
+
+    // One snapshot for key + base URL + model — same as `send_message`.
+    let mut config = engine::builtin::resolve_config();
+    if config.api_key.is_empty() && config.source == engine::builtin::ModelSource::Missing {
+        pixie_gateway::ensure_key(&app, false).await;
+        config = engine::builtin::resolve_config();
+    }
+    if config.api_key.is_empty() {
+        return Err(config.not_configured_error());
+    }
+
+    let builtin_sessions = state.builtin_sessions.clone();
+    let mut sessions = builtin_sessions.lock().await;
+
+    // A missing session (process restart, cleared map) is created cold: the
+    // seed builder then reconstructs the turn from what the UI reports.
+    if !sessions.contains_key(&conversation_id) {
+        let cwd = workspace.clone().unwrap_or_else(|| {
+            get_data_dir(&app)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| ".".to_string())
+        });
+        let session = BuiltinSession::new(model.as_deref(), None, &cwd, &config);
+        sessions.insert(conversation_id.clone(), session);
+    }
+
+    let session = sessions.get_mut(&conversation_id).unwrap();
+    session.refresh_config(model.as_deref());
+    let app_h = app.clone();
+    let conv_c = conversation_id.clone();
+
+    // Same token lifecycle as `send_message` (see the notes there): published
+    // under the session-map lock, removed before it is dropped.
+    let cancel_token = CancellationToken::new();
+    state
+        .builtin_cancel_tokens
+        .lock()
+        .await
+        .insert(conversation_id.clone(), cancel_token.clone());
+
+    let continued: Vec<ContinuedTool> = tools.iter().map(ContinuedTool::from).collect();
+    let result = session
+        .run_turn_continue(&prompt, &prefix, &continued, cancel_token, |evt| {
+            emit_agent_events(&app_h, &conv_c, &[evt]);
+        })
+        .await;
+
+    state
+        .builtin_cancel_tokens
+        .lock()
+        .await
+        .remove(&conversation_id);
+
+    drop(sessions);
+
+    match result {
+        Ok((final_text, had_error)) => {
+            log::info!(
+                "[continue_message] builtin done, cont_len={}, had_error={}",
+                final_text.len(),
+                had_error
+            );
+            if !had_error {
+                let _ = app.emit(
+                    "agent-done",
+                    ResponseDone {
+                        conversation_id: conversation_id.clone(),
+                        full_text: final_text.clone(),
+                    },
+                );
+            }
+            // Error turn — still return what we have so the user sees it.
+            Ok(Some(final_text))
+        }
+        Err(e) => {
+            log::error!("[continue_message] builtin error: {}", e);
+            let _ = app.emit(
+                "agent-error",
+                ResponseError::new(&conversation_id, e.to_string()),
+            );
+            Err(e.to_string())
+        }
+    }
 }
 
 #[tauri::command]
@@ -1659,6 +1810,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             send_message,
+            continue_message,
             set_engine_model_config,
             read_file_content,
             stop_generation,

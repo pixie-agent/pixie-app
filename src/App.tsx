@@ -174,6 +174,8 @@ function AppShell() {
     restoreConversation,
     deleteMessage,
     retryUserMessage,
+    continueMessage,
+    resumeMap,
     sendMessage,
     stopGeneration,
     clearError,
@@ -481,6 +483,8 @@ function AppShell() {
               onOpenPreview={handleOpenPreview}
               onRetryMessage={(convId, msgId) => void retryUserMessage(convId, msgId)}
               onDeleteMessage={(convId, msgId) => deleteMessage(convId, msgId)}
+              onContinueMessage={(convId, msgId) => void continueMessage(convId, msgId)}
+              resumeMap={resumeMap}
               onSuggestion={(text) => handleDraftChange(text)}
             />
           </Suspense>

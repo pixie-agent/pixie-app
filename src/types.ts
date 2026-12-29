@@ -1,7 +1,10 @@
 export interface ToolStep {
   id: string;
   name: string;
-  status: "running" | "done" | "error";
+  /** "interrupted" = the turn broke off before this step finished; it stays
+   *  as-is on resume, and the model decides afresh whether to re-issue it
+   *  (design spec §3.1, story B2). */
+  status: "running" | "done" | "error" | "interrupted";
   input?: unknown;
   rawInput?: string;
   result?: string;
@@ -35,6 +38,11 @@ export interface Message {
    *  event marks background timeouts mid-session (design spec §4.2, 「继续」
    *  entry comes with story B2). */
   status?: "sending" | "streaming" | "done" | "error" | "interrupted";
+  /** One-line wording of a failed model request, for the error block (the
+   *  backend classifies failures; the UI words them). Unset on messages that
+   *  were only recovered as interrupted-with-content — those show the
+   *  interrupted wording instead (design spec §5, story B2). */
+  failureText?: string;
   tools?: ToolStep[];
   usage?: MessageUsage;
   thinkingTokens?: number;
