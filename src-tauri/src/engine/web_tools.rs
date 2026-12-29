@@ -666,7 +666,7 @@ impl AgentTool for WebFetchTool {
             }
             TargetCheck::NeedDns => match tokio::net::lookup_host((host.as_str(), port)).await {
                 Err(_) => return Err(bail_failure(FETCH_NETWORK, &S_FETCH_NETWORK)),
-                Ok(addrs) => {
+                Ok(mut addrs) => {
                     if !addrs.all(|a| host_ip_allowed(a.ip())) {
                         return Err(bail_failure(FETCH_FORBIDDEN_TARGET, &S_FETCH_FORBIDDEN));
                     }
