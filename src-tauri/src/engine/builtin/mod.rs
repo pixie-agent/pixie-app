@@ -1055,7 +1055,9 @@ fn push_tool_steps(messages: &mut Vec<Message>, tools: &[ContinuedTool]) {
         messages.push(Message::ToolResult(ToolResultMessage {
             tool_call_id: t.id.clone(),
             tool_name: t.name.clone(),
-            content: vec![ToolResultContent::text(t.result.clone().unwrap_or_default())],
+            content: vec![ToolResultContent::text(
+                t.result.clone().unwrap_or_default(),
+            )],
             is_error: t.is_error,
             timestamp: now_ms(),
         }));
@@ -3215,18 +3217,25 @@ mod tests {
             let sink = streamed.clone();
             let (final_text, had_error) = self
                 .session
-                .run_turn_continue(prompt, prefix, tools, history, CancellationToken::new(), |evt| {
-                    if let NormalizedEvent::TextDelta {
-                        text: delta,
-                        event_type,
-                    } = &evt
-                    {
-                        if *event_type == "delta" {
-                            sink.lock().unwrap().push_str(delta);
+                .run_turn_continue(
+                    prompt,
+                    prefix,
+                    tools,
+                    history,
+                    CancellationToken::new(),
+                    |evt| {
+                        if let NormalizedEvent::TextDelta {
+                            text: delta,
+                            event_type,
+                        } = &evt
+                        {
+                            if *event_type == "delta" {
+                                sink.lock().unwrap().push_str(delta);
+                            }
                         }
-                    }
-                    events.push(evt);
-                })
+                        events.push(evt);
+                    },
+                )
                 .await
                 .unwrap();
             let streamed = streamed.lock().unwrap().clone();
@@ -3318,7 +3327,12 @@ mod tests {
             rig.session.session.messages = messages;
 
             let (final_text, had_error, _events, _streamed) = rig
-                .continue_turn("hello", "partial", &[continued("t1", "{}", "a.txt", false)], &[])
+                .continue_turn(
+                    "hello",
+                    "partial",
+                    &[continued("t1", "{}", "a.txt", false)],
+                    &[],
+                )
                 .await;
 
             assert_eq!(final_text, " again");
@@ -3420,7 +3434,12 @@ mod tests {
             rig.session.session.messages = before.clone();
 
             let (final_text, had_error, events, streamed) = rig
-                .continue_turn("hello", "partial", &[continued("t1", "{}", "a.txt", false)], &[])
+                .continue_turn(
+                    "hello",
+                    "partial",
+                    &[continued("t1", "{}", "a.txt", false)],
+                    &[],
+                )
                 .await;
 
             assert!(had_error);
@@ -3674,7 +3693,10 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let mut rig = on_gateway_key(vec![Reply::Text(" ok")], None).await;
-            rig.session.run_turn("only question", &[], |_| {}).await.unwrap();
+            rig.session
+                .run_turn("only question", &[], |_| {})
+                .await
+                .unwrap();
             let seen = rig.next_request();
             assert_eq!(seen.roles(), vec!["user"]);
             assert_eq!(request_text(&seen.messages[0]), "only question");
@@ -3715,7 +3737,12 @@ mod tests {
             assert_eq!(
                 seen.roles(),
                 vec![
-                    "user", "assistant", "user", "assistant", "user", "assistant"
+                    "user",
+                    "assistant",
+                    "user",
+                    "assistant",
+                    "user",
+                    "assistant"
                 ]
             );
             assert_eq!(request_text(&seen.messages[0]), "earlier question");
@@ -3745,9 +3772,8 @@ mod tests {
                 hist_assistant("earlier answer", vec![]),
             ];
 
-            let (final_text, had_error, events, _streamed) = rig
-                .continue_turn("q", "partial", &[], &history)
-                .await;
+            let (final_text, had_error, events, _streamed) =
+                rig.continue_turn("q", "partial", &[], &history).await;
             assert!(had_error);
             assert_eq!(final_text, "");
             assert!(api_error_of(&events).is_some());
@@ -3757,17 +3783,12 @@ mod tests {
                 rig.transcript().len()
             );
 
-            let (final_text, had_error) = rig
-                .continue_turn("q", "partial", &[], &history)
-                .await;
+            let (final_text, had_error) = rig.continue_turn("q", "partial", &[], &history).await;
             assert_eq!(final_text, " resumed");
             assert!(!had_error);
 
             let seen = rig.next_request();
-            assert_eq!(
-                seen.roles(),
-                vec!["user", "assistant", "user", "assistant"]
-            );
+            assert_eq!(seen.roles(), vec!["user", "assistant", "user", "assistant"]);
             assert_eq!(request_text(&seen.messages[0]), "earlier question");
             assert_eq!(request_text(&seen.messages[1]), "earlier answer");
             assert_eq!(request_text(&seen.messages[2]), "q");
@@ -3790,8 +3811,7 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let mut rig = on_gateway_key(vec![Reply::Text(" again")], None).await;
-            rig.session.session.messages =
-                interrupted_transcript(&["t1"], &["t1"], "partial");
+            rig.session.session.messages = interrupted_transcript(&["t1"], &["t1"], "partial");
             let before = rig.transcript().len();
 
             let history = vec![
@@ -3811,10 +3831,7 @@ mod tests {
 
             // The live shape: prompt, tool pair, prefix — nothing appended.
             let seen = rig.next_request();
-            assert_eq!(
-                seen.roles(),
-                vec!["user", "assistant", "user", "assistant"]
-            );
+            assert_eq!(seen.roles(), vec!["user", "assistant", "user", "assistant"]);
             let all_text = seen
                 .messages
                 .iter()
