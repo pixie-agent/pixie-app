@@ -29,7 +29,10 @@ export interface Message {
    *  as thumbnails in the bubble; sent to the engine as image content blocks. */
   images?: string[];
   timestamp: number;
-  status?: "sending" | "streaming" | "done" | "error";
+  /** "interrupted" = the reply was cut off mid-stream (e.g. the app process
+   *  was killed while generating) and its partial content is kept. Settled
+   *  from "streaming"/"sending" on history load — see lib/recovery.ts. */
+  status?: "sending" | "streaming" | "done" | "error" | "interrupted";
   tools?: ToolStep[];
   usage?: MessageUsage;
   thinkingTokens?: number;

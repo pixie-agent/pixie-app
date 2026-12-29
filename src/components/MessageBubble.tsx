@@ -28,6 +28,10 @@ interface MessageBubbleProps {
   onOpenPreview: (t: PreviewRequest) => void;
   onRetry?: () => void;
   onDelete?: () => void;
+  /** Interrupted messages only: show the「内容已保留…」hint line. ChatView
+   *  passes true for the first interrupted message on screen (design spec §2:
+   *  later ones show the title only, to reduce noise). */
+  showHint?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -475,11 +479,28 @@ function useCodeTheme(): "dark" | "light" {
 // The bubble
 // ---------------------------------------------------------------------------
 
-function MessageBubbleImpl({ message, basePath, onOpenPreview, onRetry, onDelete }: MessageBubbleProps) {
+/** 16×16 single-color「断开的流」icon for the interrupted strip (spec §2). */
+function InterruptedIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M1.5 8h5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      <path d="M10.5 8h4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" opacity="0.55" />
+      <path d="M6.8 10.6 9.2 5.4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function MessageBubbleImpl({ message, basePath, onOpenPreview, onRetry, onDelete, showHint }: MessageBubbleProps) {
   const { t } = useTranslation();
   const isUser = message.role === "user";
   const isStreaming = !isUser && message.status === "streaming";
-  const isError = message.status === "error";
+  const isInterrupted = !isUser && message.status === "interrupted";
+  // PO 口径 (2026-12-28 决议 #4): an interrupted reply with no body at all
+  // uses the existing red error block — no「已中断（无内容）」variant. Load
+  // settlement (lib/recovery.ts) already routes those to "error"; this keeps
+  // the rule true at render time as well.
+  const isError =
+    message.status === "error" || (isInterrupted && !message.content);
   const codeTheme = useCodeTheme();
 
   const markdownComponents = useMemo(
@@ -621,15 +642,27 @@ function MessageBubbleImpl({ message, basePath, onOpenPreview, onRetry, onDelete
           )}
         </div>
       ) : (
-        <div className={`markdown-body${isStreaming ? " streaming-cursor" : ""}`}>
-          <ReactMarkdown
-            remarkPlugins={[remarkGfm]}
-            rehypePlugins={[rehypeRaw]}
-            components={markdownComponents}
-          >
-            {message.content || (isStreaming ? "" : "\u00a0")}
-          </ReactMarkdown>
-        </div>
+        <>
+          <div className={`markdown-body${isStreaming ? " streaming-cursor" : ""}`}>
+            <ReactMarkdown
+              remarkPlugins={[remarkGfm]}
+              rehypePlugins={[rehypeRaw]}
+              components={markdownComponents}
+            >
+              {message.content || (isStreaming ? "" : "\u00a0")}
+            </ReactMarkdown>
+          </div>
+
+          {isInterrupted && (
+            <div className="interrupt-strip">
+              <span className="ic"><InterruptedIcon /></span>
+              <span className="t">
+                {t("recovery.interruptedTitle")}
+                {showHint && <small>{t("recovery.interruptedHint")}</small>}
+              </span>
+            </div>
+          )}
+        </>
       )}
 
       {actions}

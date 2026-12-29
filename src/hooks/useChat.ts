@@ -30,6 +30,7 @@ import {
   subscribeGateway,
 } from "../lib/gateway";
 import { describeModelFailure, modelNotConfigured, type ModelFailure } from "../lib/modelErrors";
+import { settleInterruptedConversations } from "../lib/recovery";
 import i18n from "../i18n";
 
 /** How long startup waits for the first key claim before reading the engine
@@ -90,6 +91,16 @@ export interface ConversationEntry {
 function generateId(): string {
   return crypto.randomUUID();
 }
+
+/**
+ * Conversation ids whose current send turn has received an agent-error event.
+ * A turn that fails mid-stream still resolves its send_message invoke with the
+ * partial text (the backend returns Ok(Some(final_text)) for error turns), so
+ * the success path must not mark the message "done" over the failure — this
+ * set is the per-turn marker. Cleared when a new send starts in the
+ * conversation and consumed when the turn's invoke resolves.
+ */
+const turnErroredConvIds = new Set<string>();
 
 function generateTitle(content: string): string {
   // Strip KB context block if present (injected by KB toggle in InputBar).
@@ -593,7 +604,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       conversations: conversationsFromHistory,
     };
 
-    const conversations: Record<string, Conversation[]> = {};
+    let conversations: Record<string, Conversation[]> = {};
     const seen = new Set<string>();
     const workspaces: WorkspaceState[] = [];
     for (const w of raw.workspaces) {
@@ -614,6 +625,13 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         seen.add(key);
       }
     }
+
+    // B1 cold-start recovery: an assistant message still marked mid-flight can
+    // only be the remains of a killed process — settle it to "interrupted"
+    // (partial content kept, no generation cursor). Runs only over what this
+    // effect just loaded from history; runtime placeholders (the running-task
+    // card from addRunningTask) are created later and are never touched.
+    conversations = settleInterruptedConversations(conversations);
 
     // Ensure a default workspace exists so the user can always start a conversation.
     const ensureDefault = async () => {
@@ -830,6 +848,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
 
       const u3 = await listen<ResponseError>("agent-error", (event) => {
         const err = event.payload;
+        // Remember the failure for this turn: the send_message invoke still
+        // resolves with the partial text below, and the success path must not
+        // turn that into a "done" message (partial text shown as complete).
+        turnErroredConvIds.add(err.conversation_id);
         flushStreamBatches(err.conversation_id);
         // Worded here rather than by the backend, so it is in the user's
         // language and says what they can do about it.
@@ -1085,6 +1107,9 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       }));
 
       setGeneratingIds((prev) => new Set(prev).add(convId!));
+      // Fresh turn: drop any error marker left over from an earlier turn in
+      // this conversation, so it cannot suppress this turn's completion.
+      turnErroredConvIds.delete(convId!);
       setError(null);
 
       const currentConv = allConversationsRef.current[wsId]?.find((c) => c.id === convId);
@@ -1139,19 +1164,26 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         // the assistant message content — this ensures Android works even
         // when the Tauri emit push channel is unavailable in dev mode.
         if (result) {
-          setAllConversations((prev) =>
-            patchConversation(prev, convId!, (conv) => {
-              const msgs = [...conv.messages];
-              const last = msgs[msgs.length - 1];
-              if (last && last.role === "assistant") {
-                // Use the direct result; fall back to streaming-accumulated
-                // content if result is empty (edge case).
-                const finalContent = result || last.content;
-                msgs[msgs.length - 1] = { ...last, content: finalContent, status: "done", timestamp: Date.now() };
-              }
-              return { ...conv, messages: msgs, updatedAt: Date.now() };
-            }, convIndexRef),
-          );
+          // An agent-error during this turn already settled the message as
+          // failed; the backend still resolves error turns with the partial
+          // text, so don't overwrite that failure marker with "done".
+          if (!turnErroredConvIds.delete(convId!)) {
+            setAllConversations((prev) =>
+              patchConversation(prev, convId!, (conv) => {
+                const msgs = [...conv.messages];
+                const last = msgs[msgs.length - 1];
+                if (last && last.role === "assistant") {
+                  // Use the direct result; fall back to streaming-accumulated
+                  // content if result is empty (edge case).
+                  const finalContent = result || last.content;
+                  msgs[msgs.length - 1] = { ...last, content: finalContent, status: "done", timestamp: Date.now() };
+                }
+                return { ...conv, messages: msgs, updatedAt: Date.now() };
+              }, convIndexRef),
+            );
+          }
+        } else {
+          turnErroredConvIds.delete(convId!);
         }
         setGeneratingIds((prev) => {
           const next = new Set(prev);
@@ -1159,6 +1191,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
           return next;
         });
       } catch (e) {
+        turnErroredConvIds.delete(convId!);
         failTurn(describeModelFailure({ error: typeof e === "string" ? e : String(e) }));
       }
     },

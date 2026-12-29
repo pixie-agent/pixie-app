@@ -241,5 +241,11 @@
     "retry": "重试",
     "openSettings": "打开设置",
     "dismiss": "知道了"
+  },
+  "recovery": {
+    "interruptedTitle": "回答中断了",
+    "interruptedHint": "内容已保留，点继续接着写",
+    "continue": "继续",
+    "resuming": "正在接着写…"
   }
 }
