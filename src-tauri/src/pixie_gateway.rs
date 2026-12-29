@@ -1520,7 +1520,9 @@ mod tests {
                 r#"{"key":"gw_test_debug_allowed_key_01","quota_tokens":200000}"#,
             )
             .await;
-            let ok = issue_locked(Some(&dir), &[base], true, false).await.unwrap();
+            let ok = issue_locked(Some(&dir), &[base], true, false)
+                .await
+                .unwrap();
             rx.await.unwrap();
             task.await.unwrap();
             assert_eq!(ok.key, "gw_test_debug_allowed_key_01");
