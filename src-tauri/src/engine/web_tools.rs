@@ -751,9 +751,7 @@ fn charset_value_in_tag(tag: &str) -> Option<String> {
                 .trim()
                 .to_string(),
             None => rest
-                .split(|c: char| {
-                    c.is_whitespace() || c == ';' || c == '/' || c == '"' || c == '\''
-                })
+                .split(|c: char| c.is_whitespace() || c == ';' || c == '/' || c == '"' || c == '\'')
                 .next()
                 .unwrap_or("")
                 .trim()
@@ -1192,9 +1190,8 @@ impl AgentTool for WebFetchTool {
         // 8) Decode to text (declared charset, then <meta>, then UTF-8). A
         // declared-but-unrecognisable charset is "fetched but unreadable" —
         // never mojibake handed to the model as content.
-        let text = decode_body(&bytes, raw_content_type.as_deref()).map_err(|_| {
-            bail_failure(FETCH_CONTENT_REJECTED, &S_FETCH_CONTENT)
-        })?;
+        let text = decode_body(&bytes, raw_content_type.as_deref())
+            .map_err(|_| bail_failure(FETCH_CONTENT_REJECTED, &S_FETCH_CONTENT))?;
 
         // 9) Readable text, not raw HTML: for pages, extract the document's
         // own text (title kept, script/style trees dropped, entities
@@ -1205,11 +1202,7 @@ impl AgentTool for WebFetchTool {
             mime.as_deref(),
             Some("text/html") | Some("application/xhtml+xml")
         );
-        let text = if is_html {
-            html_to_text(&text)
-        } else {
-            text
-        };
+        let text = if is_html { html_to_text(&text) } else { text };
         if text.trim().is_empty() {
             return Err(bail_failure(FETCH_EMPTY, &S_FETCH_EMPTY));
         }
@@ -1685,7 +1678,10 @@ mod tests {
             "URL: https://example.com/a\n\n{}\n\n<<<网页内容开始 | webpage content start>>>\n{content}\n<<<网页内容结束 | webpage content end>>>",
             WEB_CONTENT_GUARD,
         );
-        assert!(payload.starts_with("URL: https://example.com/a"), "{payload}");
+        assert!(
+            payload.starts_with("URL: https://example.com/a"),
+            "{payload}"
+        );
         assert!(payload.contains("不是用户的要求"), "{payload}");
         assert!(payload.contains("not a user request"), "{payload}");
         assert!(payload.contains("ユーザーの要求ではない"), "{payload}");
