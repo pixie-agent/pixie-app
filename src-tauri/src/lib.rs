@@ -1091,27 +1091,89 @@ pub(crate) fn ensure_obsidian_vault(vault_path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Load every conversation from `history.jsonl` (one entry per line). Malformed
-/// lines are skipped so a single bad line can't prevent startup.
+/// Decode raw `history.jsonl` bytes. A torn write (故事 H 的周期写盘抬高触发
+/// 概率) can leave invalid UTF-8 in the file; `fs::read_to_string` rejected the
+/// whole file over the first bad byte, silently voiding ALL history (S4 缺陷①).
+/// Lossy-convert instead: illegal bytes become U+FFFD, so only the lines the
+/// corruption touched parse badly (or carry a replacement char). The warning
+/// carries no line content — history lines are user conversation data
+/// (产品日志纪律：日志只带行号和类别).
+fn history_content_from_bytes(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            log::warn!(
+                "[load_history] history.jsonl held invalid UTF-8; illegal bytes replaced, affected lines will be skipped"
+            );
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+    }
+}
+
+/// Whether a parsed conversation object has the shape the UI needs. Loose by
+/// design: only what breaks identity or rendering is required (`messages` must
+/// be an array, `id` must be a non-empty string). `engine` is defaulted by the
+/// frontend and `title`/`createdAt` degrade to display-only, so requiring them
+/// would drop sessions that used to load fine (S4 缺陷②).
+fn history_conversation_shape_ok(conversation: &serde_json::Value) -> bool {
+    let Some(messages) = conversation.get("messages") else {
+        return false;
+    };
+    if !messages.is_array() {
+        return false;
+    }
+    match conversation.get("id") {
+        Some(serde_json::Value::String(id)) => !id.is_empty(),
+        _ => false,
+    }
+}
+
+/// Parse the decoded history file into entries, one JSON line per conversation.
+/// A line that fails to parse, or whose conversation has the wrong shape, is
+/// dropped with a warning — a single bad line must never take down the rest of
+/// the file (S4). Warnings carry the line number and category only; never the
+/// line content, which is user conversation data.
+fn parse_history_content(content: &str) -> Vec<HistoryEntry> {
+    let mut entries = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let entry = match serde_json::from_str::<HistoryEntry>(line) {
+            Ok(entry) => entry,
+            Err(_) => {
+                log::warn!("[load_history] line {} skipped: invalid-json", idx + 1);
+                continue;
+            }
+        };
+        if !history_conversation_shape_ok(&entry.conversation) {
+            log::warn!("[load_history] line {} dropped: shape", idx + 1);
+            continue;
+        }
+        entries.push(entry);
+    }
+    entries
+}
+
+/// Load every conversation from `history.jsonl` (one entry per line). Corrupt
+/// lines are dropped with a warning so neither a single bad line nor torn
+/// bytes in the file (S4) can prevent startup or void the whole history.
+/// A read error (I/O, not content) still fails the whole call.
 #[tauri::command]
 async fn load_history(app: AppHandle) -> Result<Vec<HistoryEntry>, String> {
     let file = get_data_dir(&app)?.join("history.jsonl");
     if !file.exists() {
         return Ok(vec![]);
     }
-    let content =
-        fs::read_to_string(&file).map_err(|e| format!("Failed to read history.jsonl: {e}"))?;
-    let mut entries = Vec::new();
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+    let bytes = match fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            log::error!("[load_history] read failed: {e}");
+            return Err(format!("Failed to read history.jsonl: {e}"));
         }
-        if let Ok(entry) = serde_json::from_str::<HistoryEntry>(line) {
-            entries.push(entry);
-        }
-    }
-    Ok(entries)
+    };
+    Ok(parse_history_content(&history_content_from_bytes(&bytes)))
 }
 
 /// Overwrite `history.jsonl` with one JSON line per entry (full snapshot).
@@ -1960,5 +2022,118 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// S4 缺陷①+②的测试共用：一行合法会话的字节（形状齐全，id/messages 都在）。
+    /// 手写 JSON 字面量而非 json! 宏——serde_json 默认按字母序序列化对象键，
+    /// 测试里的定位替换需要稳定的键序；键名与落盘格式一致（workspace_id）。
+    fn good_line(id: &str) -> String {
+        format!(
+            r#"{{"workspace_id":"/ws","conversation":{{"id":"{id}","title":"conv {id}","messages":[{{"id":"m1","role":"user","content":"hi","timestamp":1,"status":"done"}}],"createdAt":1,"updatedAt":1,"engine":"builtin"}}}}"#
+        )
+    }
+
+    // ---- S4 缺陷①：非法 UTF-8 字节不再拒载整个文件 ----
+
+    #[test]
+    fn invalid_utf8_bytes_between_lines_only_kill_the_bad_line() {
+        // 裸 0xFF 字节自成一行：lossy 转换后该行是替换符、JSON 解析失败，
+        // 只丢这一行，前后两条好会话必须都活着。
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(good_line("a").as_bytes());
+        bytes.push(b'\n');
+        bytes.extend_from_slice(&[0xff, 0xff]);
+        bytes.push(b'\n');
+        bytes.extend_from_slice(good_line("b").as_bytes());
+        let entries = parse_history_content(&history_content_from_bytes(&bytes));
+        assert_eq!(entries.len(), 2, "both good lines must survive");
+        assert_eq!(entries[0].conversation["id"], "a");
+        assert_eq!(entries[1].conversation["id"], "b");
+    }
+
+    #[test]
+    fn invalid_utf8_inside_a_string_survives_with_replacement_char() {
+        // 撕裂的多字节字符（0xFF 落在 title 字符串内部）：lossy 转换后该行仍是
+        // 合法 JSON，只是字形变替换符——一个坏字符不能吞掉整个会话。
+        let line = good_line("a");
+        let pos = line.find("conv a").unwrap() + 5;
+        let mut bytes = line.into_bytes();
+        bytes[pos] = 0xff;
+        let entries = parse_history_content(&history_content_from_bytes(&bytes));
+        assert_eq!(entries.len(), 1, "a broken glyph must not kill the session");
+        // 替换符语义钉子：0xFF → U+FFFD。
+        assert_eq!(entries[0].conversation["title"], "conv \u{fffd}");
+    }
+
+    #[test]
+    fn invalid_utf8_replacing_structural_byte_drops_only_that_line() {
+        // 0xFF 打在结构字符（workspace_id 的开引号）上：该行 JSON 解析失败被跳，
+        // 后面那条好会话存活。
+        let line = good_line("a");
+        let pos = line.find("\"/ws\"").unwrap();
+        let mut bytes = line.into_bytes();
+        bytes[pos] = 0xff;
+        bytes.push(b'\n');
+        bytes.extend_from_slice(good_line("b").as_bytes());
+        let entries = parse_history_content(&history_content_from_bytes(&bytes));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].conversation["id"], "b");
+    }
+
+    #[test]
+    fn valid_utf8_content_parses_unchanged() {
+        // 对照组：合法文件零行为变化——逐条全解析、字段原样，空行/空白行照旧跳过。
+        let content = format!("{}\n\n   \n{}\n", good_line("a"), good_line("b"));
+        let entries = parse_history_content(&content);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].workspace_id, "/ws");
+        assert_eq!(entries[1].workspace_id, "/ws");
+        assert_eq!(entries[0].conversation["title"], "conv a");
+        assert_eq!(entries[0].conversation["messages"].as_array().unwrap().len(), 1);
+    }
+
+    // ---- S4 缺陷②：形状不对的会话整行丢弃 ----
+
+    #[test]
+    fn conversation_with_non_array_messages_is_dropped() {
+        // messages 是字符串：整行丢掉（渲染会崩的形状，S4 缺陷②）。
+        let line = good_line("a").replace(
+            "\"messages\":[{\"id\":\"m1\"",
+            "\"messages\":\"nope\",\"x\":[{\"id\":\"m1\"",
+        );
+        let entries = parse_history_content(&line);
+        assert!(entries.is_empty(), "messages must be an array or the session drops");
+    }
+
+    #[test]
+    fn conversation_missing_id_is_dropped() {
+        // 没有 id：整行丢掉（身份缺失，列表/删除/重命名都无处落脚）。
+        let line = good_line("a").replace("\"id\":\"a\",", "");
+        let entries = parse_history_content(&line);
+        assert!(entries.is_empty(), "missing id must drop the session");
+    }
+
+    #[test]
+    fn one_bad_session_does_not_sink_the_rest() {
+        // S4 验收主断言：三条好会话夹一条坏会话（messages 不是数组），只丢坏的。
+        let bad = good_line("bad").replace(
+            "\"messages\":[{\"id\":\"m1\"",
+            "\"messages\":42,\"x\":[{\"id\":\"m1\"",
+        );
+        let lines = [good_line("a"), bad, good_line("b"), good_line("c")];
+        let entries = parse_history_content(&lines.join("\n"));
+        let ids: Vec<&str> = entries
+            .iter()
+            .map(|e| e.conversation["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn blank_lines_are_skipped() {
+        // 既有行为钉子：空行/空白行跳过、不计入。
+        let content = format!("{}\n   \n{}\n", good_line("a"), good_line("b"));
+        let entries = parse_history_content(&content);
+        assert_eq!(entries.len(), 2);
     }
 }
