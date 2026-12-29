@@ -614,6 +614,8 @@ async fn send_message(
 /// streams back as the continuation only — the UI appends it to the same
 /// bubble. Events and lifecycle (cancel registry, agent-done/agent-error) are
 /// the same as `send_message`.
+// history 入参整体装配重启前的转录，参数数超 clippy::too_many_arguments 上限（行为不变，仅注解放行）。
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn continue_message(
     conversation_id: String,
