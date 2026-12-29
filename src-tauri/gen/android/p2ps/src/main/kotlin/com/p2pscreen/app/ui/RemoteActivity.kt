@@ -170,6 +170,9 @@ class RemoteActivity : AppCompatActivity() {
     private var pairingDialog: AlertDialog? = null
     private var pairingLayout: TextInputLayout? = null
     private var pairingInput: EditText? = null
+
+    /** 组字观察者：记「组字还在吗、组字什么时候结束」，回车守卫用（故事 G，见 [ImeEnterGuard]）。 */
+    private val composeImeTracker = ImeCompositionTracker()
     private var pairingBusy = false
     private var endDialog: AlertDialog? = null
 
@@ -1374,6 +1377,8 @@ class RemoteActivity : AppCompatActivity() {
         edit.setOnEditorActionListener { _, actionId, event -> onComposeEditorAction(actionId, event) }
         // 输入法改了输入框里的文字：记成草稿（关着的时候也记）。代码改的不记，见 ComposeTextSync。
         edit.doAfterTextChanged { text -> composeSync?.onTextChanged(text?.toString().orEmpty()) }
+        // 同一次变化也喂给组字观察者：span 的消失时刻守卫要用（故事 G）。这里要 Editable（带 span），不能 toString。
+        edit.doAfterTextChanged { composeImeTracker.afterTextChanged(edit.text) }
         // 输入法弹出、收起的动画过程中，每一帧把输入法此刻的位置告诉输入框（见 AutoImeUi.onInsetsProgress）。
         ViewCompat.setWindowInsetsAnimationCallback(
             binding.root,
@@ -1537,6 +1542,13 @@ class RemoteActivity : AppCompatActivity() {
         DebugHooks.trace { "compose: editor action id=$actionId key=${event?.keyCode ?: -1}" }
         val isAction = event == null || actionId != EditorInfo.IME_NULL || (event.flags and KeyEvent.FLAG_EDITOR_ACTION) != 0
         if (!isAction) return false
+        // 组字确认不算「发送」（故事 G）：组字还在、或刚结束 150 毫秒内输入法转发来的动作都拦。物理键（event 非空、既不带
+        // 动作标记、也不带软键盘标记——软键盘标记说明是输入法用按键事件转发的，正好是要拦的窄缝，见 ImeEnterGuard）到不了这里，照旧。
+        val fromIme = event == null || (event.flags and (KeyEvent.FLAG_EDITOR_ACTION or KeyEvent.FLAG_SOFT_KEYBOARD)) != 0
+        if (fromIme && composeImeTracker.shouldBlockImeEnter()) {
+            DebugHooks.trace { "compose: editor action during/near composition -> blocked" }
+            return true
+        }
         sendFromCompose(enter = false)
         return true
     }
@@ -1563,6 +1575,11 @@ class RemoteActivity : AppCompatActivity() {
             return
         }
         if (event.action != KeyEvent.ACTION_DOWN) return
+        // 输入法发来的回车先过组字守卫（故事 G）：到这里的都是虚拟键盘（软输入法）来源，见上面的 deviceId 分流。
+        if (composeImeTracker.shouldBlockImeEnter()) {
+            DebugHooks.trace { "compose: ime enter during/near composition -> blocked" }
+            return
+        }
         DebugHooks.trace { "compose: enter key from the ime -> send" }
         sendFromCompose(enter = false)
     }

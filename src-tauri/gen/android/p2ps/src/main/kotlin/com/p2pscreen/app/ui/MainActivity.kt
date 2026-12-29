@@ -48,6 +48,9 @@ class MainActivity : AppCompatActivity() {
     /** 这个界面打开过控制界面：回来的路上连接已结束才自动 finish，第一次进来（还没连过）不跳。 */
     private var openedRemote = false
 
+    /** 地址框的组字观察者：记「组字还在吗、组字什么时候结束」，回车守卫用（故事 G）。 */
+    private val addressImeTracker = ImeCompositionTracker()
+
     private val settings: AppSettings get() = com.p2pscreen.app.App.settings
 
     private val scanLauncher = registerForActivityResult(ScanContract()) { result ->
@@ -79,8 +82,13 @@ class MainActivity : AppCompatActivity() {
         binding.connectButton.setOnClickListener { onConnectClicked() }
         binding.settingsButton.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
         binding.sessionBanner.setOnClickListener { startActivity(Intent(this, RemoteActivity::class.java)) }
-        binding.addressInput.setOnEditorActionListener { _, actionId, _ ->
+        binding.addressInput.setOnEditorActionListener { _, actionId, event ->
             if (actionId == EditorInfo.IME_ACTION_GO) {
+                // 输入法转发来的「前往」先过组字守卫（故事 G）：组字还在、或刚结束 150 毫秒内的不连接。
+                // event==null 是输入法动作键（performEditorAction）；带软键盘标记的是输入法用按键事件转发的回车（要拦的窄缝）。
+                // 物理键盘的回车（event 非空，两样标记都没有）不算输入法动作，照旧连接。
+                val fromIme = event == null || (event.flags and (KeyEvent.FLAG_EDITOR_ACTION or KeyEvent.FLAG_SOFT_KEYBOARD)) != 0
+                if (fromIme && addressImeTracker.shouldBlockImeEnter()) return@setOnEditorActionListener true
                 onConnectClicked()
                 true
             } else {
@@ -89,6 +97,8 @@ class MainActivity : AppCompatActivity() {
         }
         // 改了地址，上一条提示就不再适用。
         binding.addressInput.doAfterTextChanged { clearMessage() }
+        // 同一次变化也喂给组字观察者（要 Editable 里的 span，见 ImeCompositionTracker）。
+        binding.addressInput.doAfterTextChanged { addressImeTracker.afterTextChanged(binding.addressInput.text) }
         if (LoopbackHost.isAvailable()) {
             binding.loopbackButton.visibility = View.VISIBLE
             // 点一下：地址里带令牌，自动配对。长按：不带令牌，走输入配对码的流程（配对码 123456）。
