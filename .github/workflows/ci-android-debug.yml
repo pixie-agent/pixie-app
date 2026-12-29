@@ -1,0 +1,152 @@
+name: Android Debug APK
+
+# defect2-real-stop 分支专用：每次 push 自动出安卓 debug 包（aarch64），
+# 产物存 artifact pixie-android-debug-apk 供取件。准备步骤照 android-release.yml
+# （Java/pnpm/Node/SDK/NDK/Rust target/Gradle 缓存），去掉签名三步——debug 构建
+# 无需 keystore.properties。红线：不出 Release、不把产物 git push 回分支、
+# 不加 contents: write（默认权限）。
+# 退出码取法：管道后不许跟 || true（PIPESTATUS 会被右边命令覆盖成 0，失败被
+# 遮蔽），用 set +e 包住管道直接取 PIPESTATUS。gh 未登录读不到日志：构建输出
+# tee 成文件，失败时 ::error 注解带出错误区（换行 %0A、% 转义 %25、≤3000 字节）。
+
+on:
+  push:
+    branches: ["defect2-real-stop"]
+  workflow_dispatch:
+
+concurrency:
+  group: android-debug-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-debug-apk:
+    name: Build debug APK (aarch64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android NDK
+        run: |
+          sdkmanager "ndk;27.0.12077973"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - name: Set up Rust Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build debug APK (aarch64)
+        shell: bash
+        run: |
+          enc() { sed -e 's/%/%25/g' -e 's/\r/%0D/g' -e ':a;N;$!ba;s/\n/%0A/g' "$1"; }
+          set +e
+          pnpm tauri android build --debug --apk --target aarch64 2>&1 | tee build-out.txt
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "build rc=${rc}"
+          if [ "$rc" -ne 0 ]; then
+            # 失败区提取：错误行带行号，兜底附尾部原始输出；注解 ≤3000 字节
+            grep -nE "error(\[|:)|error TS|FAILED|FAILURE:|What went wrong|Compilation failed|panicked|Build failed|failed to" build-out.txt > err-lines.txt 2>/dev/null || true
+            { echo "--- error lines (grep) ---"; head -40 err-lines.txt; echo "--- raw tail ---"; tail -c 1200 build-out.txt; } > err-report.txt 2>/dev/null || true
+            head -c 3000 err-report.txt > err-trim.txt 2>/dev/null || { echo "no output captured" > err-trim.txt; }
+            echo "::error title=Build debug APK failed rc=${rc}::$(enc err-trim.txt)"
+          fi
+          exit "$rc"
+
+      # 出包硬闸（内置化）：对 runner 上刚产出的 lib/arm64-v8a/libpixie_lib.so
+      # 与 dist/assets 真源 grep 两个生产网关主机串，命中即 ::error + 作业失败
+      # （gate 在 upload 之前，命中则不出包）。基线 p2ps.1forgen.site 与
+      # api.anthropic.com 命中数打 ::notice 留档（预期各 1，不硬断言）。
+      # .so 从 shipping APK 里解（zip 条目 lib/arm64-v8a/libpixie_lib.so 实测存在），
+      # 找不到 APK/条目/dist 时 ::error 报实际布局。
+      - name: Outbound-host gate (.so + dist must be 0-hit)
+        shell: bash
+        run: |
+          # 注意：Actions 的 bash 隐含 -eo pipefail——零命中时 grep 退出码恰为 1，
+          # 计数管道必须 { grep || true; } 包住，否则闸步在预期通过的场景自杀。
+          FORBIDDEN="gateway.1forgen.site model-gateway.needle.workers.dev"
+          fail=0
+          report=""
+
+          APK="$(find src-tauri/gen/android/app/build/outputs -type f -name '*.apk' | head -1 || true)"
+          if [ -z "$APK" ]; then
+            echo "::error title=Gate: no APK found::find outputs -name *.apk empty; layout:%0A$(find src-tauri/gen/android/app/build -maxdepth 5 -type d | head -30 | tr '\n' ' ')"
+            exit 1
+          fi
+          echo "APK under gate: $APK"
+          rm -rf gate-so && mkdir -p gate-so
+          if ! unzip -o -q "$APK" 'lib/arm64-v8a/libpixie_lib.so' -d gate-so; then
+            echo "::error title=Gate: libpixie_lib.so missing from APK::entry lib/arm64-v8a/libpixie_lib.so not in $APK; so entries:%0A$(unzip -l "$APK" | grep -E 'lib/.*\.so' | head -10 | tr '\n' ';')"
+            exit 1
+          fi
+          SO=gate-so/lib/arm64-v8a/libpixie_lib.so
+          for host in $FORBIDDEN; do
+            n=$({ LC_ALL=C grep -a -o -F "$host" "$SO" || true; } | wc -l | tr -d ' ')
+            echo "gate .so ${host} => ${n}"
+            report="${report}%0A.so ${host}=${n}"
+            [ "$n" -ne 0 ] && fail=1
+          done
+          p2ps=$({ LC_ALL=C grep -a -o -F 'p2ps.1forgen.site' "$SO" || true; } | wc -l | tr -d ' ')
+          anth=$({ LC_ALL=C grep -a -o -F 'api.anthropic.com' "$SO" || true; } | wc -l | tr -d ' ')
+          echo "baseline .so p2ps.1forgen.site=${p2ps} api.anthropic.com=${anth}"
+          echo "::notice title=Gate baseline (.so)::p2ps.1forgen.site=${p2ps}%0Aapi.anthropic.com=${anth}"
+
+          if [ ! -d dist ]; then
+            echo "::error title=Gate: dist dir missing::repo-root dist/ not found (frontendDist=../dist); pwd layout:%0A$(ls -1 | head -30 | tr '\n' ' ')"
+            exit 1
+          fi
+          for host in $FORBIDDEN; do
+            n=$({ grep -r -o -F "$host" dist/assets/ 2>/dev/null || true; } | wc -l | tr -d ' ')
+            echo "gate dist ${host} => ${n}"
+            report="${report}%0Adist ${host}=${n}"
+            [ "$n" -ne 0 ] && fail=1
+          done
+
+          if [ "$fail" -ne 0 ]; then
+            echo "::error title=Gate FAILED: production gateway host in debug build::forbidden hits:${report}"
+            exit 1
+          fi
+          echo "::notice title=Gate PASSED::no production gateway host in shipped .so or dist${report}"
+          exit 0
+
+      - name: List APK outputs
+        run: find src-tauri/gen/android/app/build/outputs -type f -name '*.apk' -print -exec du -h {} \;
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pixie-android-debug-apk
+          path: src-tauri/gen/android/app/build/outputs/**/*.apk
+          if-no-files-found: error

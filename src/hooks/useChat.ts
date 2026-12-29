@@ -13,8 +13,6 @@ import type {
   ResponseUsage,
   ResponseThinking,
   ResponseThinkingText,
-  MessageUsage,
-  ToolStep,
   WorkspaceState,
   EngineModelConfigs,
   TaskRunRecord,
@@ -34,9 +32,18 @@ import {
   generationTracker,
   interruptedStatusFor,
   requestNotificationPermissionOnce,
+  terminalContentBackfillable,
   terminalEventPatchable,
 } from "../lib/generationTracking";
 import { settleInterruptedConversations } from "../lib/recovery";
+import {
+  applyStreamBatch,
+  emptyStreamBatch,
+  findWorkspaceForConversation,
+  patchConversation,
+  rebuildConversationIndex,
+  type StreamBatch,
+} from "../lib/streamBatch";
 import i18n from "../i18n";
 
 /** How long startup waits for the first key claim before reading the engine
@@ -129,14 +136,6 @@ function generateTitle(content: string): string {
   return firstLine.slice(0, 20) + "…";
 }
 
-function findWorkspaceForConversation(
-  _all: Record<string, Conversation[]>,
-  convId: string,
-  indexRef: React.RefObject<Map<string, string>>,
-): string | null {
-  return indexRef.current?.get(convId) ?? null;
-}
-
 /** Build a full markdown transcript from conversation messages.
  *  Includes text, images (as Obsidian ![[embeds]]), tool calls, and thinking.
  *  Skips system/empty messages. Optionally appends the final assistant text
@@ -191,174 +190,10 @@ function truncateStr(s: string, max: number): string {
   return s.slice(0, max) + "…";
 }
 
-function patchConversation(
-  prev: Record<string, Conversation[]>,
-  convId: string,
-  updater: (conv: Conversation) => Conversation,
-  indexRef: React.RefObject<Map<string, string>>,
-): Record<string, Conversation[]> {
-  const wsId = findWorkspaceForConversation(prev, convId, indexRef);
-  if (!wsId) return prev;
-  return {
-    ...prev,
-    [wsId]: (prev[wsId] ?? []).map((c) => (c.id === convId ? updater(c) : c)),
-  };
-}
-
-function rebuildConversationIndex(
-  all: Record<string, Conversation[]>,
-  index: Map<string, string>,
-): void {
-  index.clear();
-  for (const [wsId, convs] of Object.entries(all)) {
-    for (const c of convs) {
-      index.set(c.id, wsId);
-    }
-  }
-}
-
-/** Coalesce high-frequency stream events before touching React state. */
-interface StreamBatch {
-  textParts: { content: string; eventType: string }[];
-  tools: ResponseTool[];
-  thinkingTokens?: number;
-  thinkingText?: string;
-  usage?: ResponseUsage;
-}
-
-function appendStreamingText(current: string, content: string, eventType: string): string {
-  if (!content) return current;
-  if (eventType === "delta" || eventType === "block_start") {
-    return current + content;
-  }
-  if (eventType === "assistant") {
-    if (!current) return content;
-    if (content.startsWith(current) || content === current) return content;
-    if (current.endsWith(content)) return current;
-    return `${current}\n\n${content}`;
-  }
-  return current + content;
-}
-
-function applyToolEvent(tools: ToolStep[], tool: ResponseTool): ToolStep[] {
-  const next = [...tools];
-  if (tool.kind === "start") {
-    if (next.some((t) => t.id === tool.tool_use_id)) return next;
-    let parsedInput: unknown;
-    try {
-      parsedInput = tool.input ? JSON.parse(tool.input) : undefined;
-    } catch {
-      parsedInput = undefined;
-    }
-    next.push({
-      id: tool.tool_use_id,
-      name: tool.name ?? "tool",
-      status: "running",
-      input: parsedInput,
-      rawInput: tool.input,
-    });
-    return next;
-  }
-
-  const idx = next.findIndex((t) => t.id === tool.tool_use_id);
-  const status = tool.is_error ? "error" : "done";
-  if (idx >= 0) {
-    next[idx] = { ...next[idx], status, result: tool.content };
-  } else {
-    next.push({
-      id: tool.tool_use_id,
-      name: tool.name ?? "tool",
-      status,
-      result: tool.content,
-    });
-  }
-  return next;
-}
-
-function applyUsage(last: Message, usageEvent: ResponseUsage): MessageUsage {
-  if (usageEvent.kind === "final") {
-    return {
-      inputTokens: usageEvent.input_tokens,
-      outputTokens: usageEvent.output_tokens,
-      cacheReadTokens: usageEvent.cache_read_tokens,
-      cacheCreationTokens: usageEvent.cache_creation_tokens,
-      costUsd: usageEvent.cost_usd,
-      durationMs: usageEvent.duration_ms,
-      numTurns: usageEvent.num_turns,
-      model: usageEvent.model,
-      stopReason: usageEvent.stop_reason,
-      live: false,
-    };
-  }
-  const prevUsage = last.usage ?? {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheReadTokens: 0,
-    cacheCreationTokens: 0,
-  };
-  return {
-    inputTokens: prevUsage.inputTokens + usageEvent.input_tokens,
-    outputTokens: prevUsage.outputTokens + usageEvent.output_tokens,
-    cacheReadTokens: prevUsage.cacheReadTokens + usageEvent.cache_read_tokens,
-    cacheCreationTokens: prevUsage.cacheCreationTokens + usageEvent.cache_creation_tokens,
-    live: true,
-  };
-}
-
-function applyStreamBatch(
-  prev: Record<string, Conversation[]>,
-  convId: string,
-  batch: StreamBatch,
-  indexRef: React.RefObject<Map<string, string>>,
-): Record<string, Conversation[]> {
-  return patchConversation(prev, convId, (conv) => {
-    const msgs = [...conv.messages];
-    const last = msgs[msgs.length - 1];
-    if (!last || last.role !== "assistant") return conv;
-
-    let updated: Message = { ...last };
-
-    for (const { content, eventType } of batch.textParts) {
-      if (updated.status === "streaming") {
-        updated = {
-          ...updated,
-          content: appendStreamingText(updated.content, content, eventType),
-        };
-      }
-    }
-
-    if (batch.tools.length > 0) {
-      let tools = [...(updated.tools ?? [])];
-      for (const tool of batch.tools) {
-        tools = applyToolEvent(tools, tool);
-      }
-      updated = { ...updated, tools };
-    }
-
-    if (batch.thinkingTokens !== undefined) {
-      updated = { ...updated, thinkingTokens: batch.thinkingTokens };
-    }
-
-    if (batch.thinkingText) {
-      const prevText = updated.thinking ?? "";
-      updated = {
-        ...updated,
-        thinking: prevText ? `${prevText}\n\n${batch.thinkingText}` : batch.thinkingText,
-      };
-    }
-
-    if (batch.usage) {
-      updated = { ...updated, usage: applyUsage(updated, batch.usage) };
-    }
-
-    msgs[msgs.length - 1] = updated;
-    return { ...conv, messages: msgs, updatedAt: Date.now() };
-  }, indexRef);
-}
-
-function emptyStreamBatch(): StreamBatch {
-  return { textParts: [], tools: [] };
-}
+// 流式管线纯逻辑（patchConversation / rebuildConversationIndex / StreamBatch /
+// appendStreamingText / applyToolEvent / applyUsage / applyStreamBatch）已抽到
+// src/lib/streamBatch.ts —— 零依赖可直测，P0 排查（2026-12-28）的宿主复现
+// 用例依赖它。
 
 function flattenConversations(all: Record<string, Conversation[]>): ConversationEntry[] {
   const entries: ConversationEntry[] = [];
@@ -448,6 +283,15 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   // session has history, freezing the UI. Text is perfectly readable at 20fps.
   // agent-done/agent-error flushes bypass this throttle (immediate).
   const STREAM_FLUSH_MIN_MS = 50;
+  // rAF 链断线兜底（P0 排查 5b80aba，2026-12-28）：tick 挂在 requestAnimationFrame
+  // 上，而 rAF 回调在页面不可见的帧窗口里根本不执行（键盘收起/截屏遮挡/系统
+  // 冻结 WebView 渲染进程——QA logcat 实录 17:37:50 freezing sandboxed_process）。
+  // 一旦某个已调度的 tick 没跑成，streamFlushScheduledRef 永远卡在 true，此后
+  // 所有增量只入队不刷新，直到某个旁路的直接 flush（agent-done/invoke 终态）
+  // 才落字——正是「流中零正文、完成才见全文」的形态。定时器不依赖帧调度：
+  // 页面重新可见后 250ms 内强制走一次 tick，把链重建起来。
+  const STREAM_FLUSH_WATCHDOG_MS = 250;
+  const streamFlushWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const flushStreamBatches = useCallback((onlyConvId?: string) => {
@@ -484,6 +328,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
     if (streamFlushScheduledRef.current) return;
     streamFlushScheduledRef.current = true;
     const tick = () => {
+      if (!streamFlushScheduledRef.current) return; // watchdog 已代跑
       if (performance.now() - lastStreamFlushAtRef.current < STREAM_FLUSH_MIN_MS) {
         // Too soon since the last flush — wait one more frame to keep the
         // update rate capped, giving the main thread room to stay responsive.
@@ -491,10 +336,18 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         return;
       }
       streamFlushScheduledRef.current = false;
+      if (streamFlushWatchdogRef.current !== null) {
+        clearTimeout(streamFlushWatchdogRef.current);
+        streamFlushWatchdogRef.current = null;
+      }
       lastStreamFlushAtRef.current = performance.now();
       flushStreamBatches();
     };
     requestAnimationFrame(tick);
+    // 兜底链路：rAF 回调丢了（页面不可见/渲染进程冻结）也不至于永久卡死。
+    // 定时器走的是另一条调度路径，250ms 后无论 rAF 是否恢复都能把批刷出去。
+    if (streamFlushWatchdogRef.current !== null) clearTimeout(streamFlushWatchdogRef.current);
+    streamFlushWatchdogRef.current = setTimeout(tick, STREAM_FLUSH_WATCHDOG_MS);
   }, [flushStreamBatches]);
 
   const queueStreamUpdate = useCallback(
@@ -821,12 +674,22 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
             // 缺陷③终态守卫：已归位（interrupted）/已定终（done/error）的消息
             // 不被晚到的 agent-done 冲写——zombie turn 正常跑完也不得把
             // 「已中断」标成完成。只在途（sending/streaming）才结算。
-            if (last && last.role === "assistant" && terminalEventPatchable(last.status)) {
-              // Use full_text when available; fall back to the streaming-accumulated
-              // content when the backend sends an empty full_text (e.g. Android
-              // where the builtin engine may not capture the transcript).
-              const finalContent = done.full_text || last.content;
-              msgs[msgs.length - 1] = { ...last, content: finalContent, status: "done", timestamp: Date.now() };
+            if (last && last.role === "assistant") {
+              if (terminalEventPatchable(last.status)) {
+                // Use full_text when available; fall back to the streaming-accumulated
+                // content when the backend sends an empty full_text (e.g. Android
+                // where the builtin engine may not capture the transcript).
+                const finalContent = done.full_text || last.content;
+                msgs[msgs.length - 1] = { ...last, content: finalContent, status: "done", timestamp: Date.now() };
+              } else if (
+                terminalContentBackfillable(last.status, last.content) &&
+                done.full_text.trim().length > 0
+              ) {
+                // 停止竞态兜底（方向B）：手动停止已把消息乐观翻成 done，此时
+                // 流式缓冲未必刷进内容（5b80aba 实测只剩一个空格）；晚到的
+                // 权威全文只回填内容，状态保持 done——不升级、不翻案。
+                msgs[msgs.length - 1] = { ...last, content: done.full_text };
+              }
             }
             return { ...conv, messages: msgs, updatedAt: Date.now() };
           }, convIndexRef),
@@ -965,6 +828,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       unlistenRefs.current = [];
       batches.clear();
       streamFlushScheduledRef.current = false;
+      if (streamFlushWatchdogRef.current !== null) {
+        clearTimeout(streamFlushWatchdogRef.current);
+        streamFlushWatchdogRef.current = null;
+      }
     };
   }, [queueStreamUpdate, flushStreamBatches]);
 
@@ -1288,6 +1155,15 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
                   // content if result is empty (edge case).
                   const finalContent = result || last.content;
                   msgs[msgs.length - 1] = { ...last, content: finalContent, status: "done", timestamp: Date.now() };
+                } else if (
+                  last &&
+                  last.role === "assistant" &&
+                  terminalContentBackfillable(last.status, last.content) &&
+                  result.trim().length > 0
+                ) {
+                  // 停止竞态兜底（方向B）：与 agent-done 同口径——手动停止翻成
+                  // done 后，invoke 返回的部分全文只回填内容，状态保持 done。
+                  msgs[msgs.length - 1] = { ...last, content: result };
                 }
                 return { ...conv, messages: msgs, updatedAt: Date.now() };
               }, convIndexRef),
@@ -1339,6 +1215,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   const stopGeneration = useCallback(async (convId?: string) => {
     const targetId = convId ?? activeId;
     if (!targetId) return;
+    // 先把还没刷进消息的流式增量落进正文，再翻终态——flush 链可能因丢帧卡住
+    // （P0 排查 2026-12-28），而 applyStreamBatch 只往 streaming 消息里追加，
+    // 不先刷的话缓冲会在这条 done 翻转后整体丢失（5b80aba S1「一个空格」）。
+    flushStreamBatches(targetId);
     try {
       await invoke("stop_generation", { conversationId: targetId });
     } catch { /* ignore */ }
@@ -1359,7 +1239,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         return { ...conv, messages: msgs };
       }, convIndexRef),
     );
-  }, [activeId]);
+  }, [activeId, flushStreamBatches]);
 
   useEffect(() => {
     stopGenerationRef.current = stopGeneration;

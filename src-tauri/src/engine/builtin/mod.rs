@@ -15,7 +15,7 @@
 //! [`NormalizedEvent::ApiError`] — and, when a gateway key was rejected as
 //! expired / out of quota, silently swaps in a fresh key and retries once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,7 +26,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use pixie_pi::ai::stream::AssistantMessageEvent;
-use pixie_pi::ai::types::{Api, StopReason, ToolResultContent};
+use pixie_pi::ai::types::{Api, ContentBlock, StopReason, ToolResultContent};
 use pixie_pi::{AgentEvent, AgentSession, Message, Model, ThinkingLevel, UserMessage};
 
 use super::{EngineStatus, NormalizedEvent, ToolEvent, ToolEventKind, UsageInfo};
@@ -653,11 +653,58 @@ impl BuiltinSession {
         }
 
         if self.cancel_token.is_cancelled() {
+            self.repair_aborted_tail(final_text);
             RoundOutcome::Aborted
         } else if let Some(failure) = failure {
             RoundOutcome::Failed(failure)
         } else {
             RoundOutcome::Done
+        }
+    }
+
+    /// Put the transcript tail back into a shape the next turn can pick up
+    /// after a cancelled round. A manual stop counts as a normal completion,
+    /// so what streamed must stay usable as context — but the aborted agent
+    /// loop leaves two problems behind:
+    /// - tool calls whose execution never ran (the loop stops between tools),
+    ///   which the next request cannot serialize — every `tool_use` needs an
+    ///   answer — so they are dropped, keeping the answered ones;
+    /// - a trailing assistant slot emptied by pixie-pi on abort (it drops the
+    ///   partial text and returns an empty terminal message), which is
+    ///   refilled with what streamed so the model knows its reply was cut
+    ///   short instead of never having spoken.
+    ///
+    /// A turn that had already finished when the cancel arrived (all tool
+    /// calls answered, text in place) is left untouched.
+    fn repair_aborted_tail(&mut self, final_text: &str) {
+        // Tool calls that got an answer keep their block; the rest are dropped.
+        let answered: HashSet<String> = self
+            .session
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::ToolResult(t) => Some(t.tool_call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        for m in &mut self.session.messages {
+            if let Message::Assistant(a) = m {
+                a.content.retain(
+                    |c| !matches!(c, ContentBlock::ToolCall { id, .. } if !answered.contains(id)),
+                );
+            }
+        }
+        // Restore what streamed into an emptied trailing assistant slot. An
+        // empty slot with nothing streamed stays — it carries no blocks and is
+        // skipped when the next request is built.
+        if !final_text.is_empty() {
+            if let Some(Message::Assistant(a)) = self.session.messages.last_mut() {
+                if a.content.is_empty() {
+                    a.content = vec![ContentBlock::Text {
+                        text: final_text.to_string(),
+                    }];
+                }
+            }
         }
     }
 
@@ -722,11 +769,6 @@ impl BuiltinSession {
         if messages.len() == history_len + 1 && matches!(messages.last(), Some(Message::User(_))) {
             messages.truncate(history_len);
         }
-    }
-
-    /// Cancel the current turn.
-    pub fn cancel(&self) {
-        self.cancel_token.cancel();
     }
 }
 
@@ -954,6 +996,7 @@ mod tests {
     use super::*;
     use crate::engine::shared::set_engine_model_config;
     use crate::pixie_gateway::{self, test_support, StoredGatewayConfig};
+    use pixie_pi::ai::types::AssistantMessage;
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -1258,6 +1301,10 @@ mod tests {
         ToolCall(&'static str),
         /// A reply with this status and JSON body.
         Error(u16, &'static str),
+        /// 200: a text stream that delivers one delta and then never finishes —
+        /// the connection stays open with no further bytes, so the turn hangs
+        /// mid-stream until it is cancelled.
+        Stall(&'static str),
     }
 
     const REJECTED: Reply = Reply::Error(
@@ -1328,6 +1375,16 @@ mod tests {
             json!({"type":"content_block_stop","index":0}),
             json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
             json!({"type":"message_stop"}),
+        ]
+    }
+
+    /// A text stream that delivers one delta and stops mid-message — no block
+    /// stop, no message stop.
+    fn stall_events(text: &str) -> Vec<serde_json::Value> {
+        vec![
+            message_start(),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
         ]
     }
 
@@ -1412,6 +1469,18 @@ mod tests {
                         "HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     ),
+                    Reply::Stall(text) => {
+                        // Deliver the partial stream, then hold the connection
+                        // open without sending anything more (and without the
+                        // shutdown a finished reply does).
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+                            sse(&stall_events(text))
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        continue;
+                    }
                 };
                 let _ = socket.write_all(response.as_bytes()).await;
                 let _ = socket.shutdown().await;
@@ -2054,5 +2123,195 @@ mod tests {
                 force_adaptive: true,
             }
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Stop must really stop (defect 2): cancellation mid-stream
+    // -----------------------------------------------------------------------
+
+    /// A `tool_use` content block for transcript-tail tests.
+    fn tool_call(id: &str) -> ContentBlock {
+        ContentBlock::ToolCall {
+            id: id.to_string(),
+            name: "ls".to_string(),
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    /// The tool result answering [`tool_call`].
+    fn tool_result(id: &str) -> Message {
+        Message::ToolResult(pixie_pi::ai::types::ToolResultMessage {
+            tool_call_id: id.to_string(),
+            tool_name: "ls".to_string(),
+            content: Vec::new(),
+            is_error: false,
+            timestamp: 0,
+        })
+    }
+
+    /// Cancelling a running turn ends it promptly: what streamed stays as the
+    /// answer, the turn reports a normal (non-error) completion, and the
+    /// transcript is left in a shape the next turn can serialize.
+    #[test]
+    fn cancelling_mid_stream_stops_promptly_and_keeps_the_partial_text() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![Reply::Stall("partial an")], None).await;
+            let token = CancellationToken::new();
+
+            let streamed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let sink = streamed.clone();
+            let mut events = Vec::new();
+
+            // The future borrows the session, so it lives in this block and is
+            // gone before the transcript is read below.
+            let (final_text, had_error, cancel_lag) = {
+                let mut turn = std::pin::pin!(rig.session.run_turn_with_cancel_token(
+                    "hello",
+                    &[],
+                    token.clone(),
+                    |evt| {
+                        if let NormalizedEvent::TextDelta {
+                            text: delta,
+                            event_type,
+                        } = &evt
+                        {
+                            if *event_type == "delta" {
+                                sink.lock().unwrap().push_str(delta);
+                            }
+                        }
+                        events.push(evt);
+                    }
+                ));
+
+                // Cancel as soon as the first delta has streamed — the turn is
+                // then parked on the SSE read, mid-message.
+                let cancel_once = async {
+                    loop {
+                        if !streamed.lock().unwrap().is_empty() {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    let started = std::time::Instant::now();
+                    token.cancel();
+                    started
+                };
+
+                // Without a working cancel the turn never ends and this times
+                // out.
+                let (turn_result, cancel_at) = tokio::join!(
+                    tokio::time::timeout(std::time::Duration::from_secs(10), &mut turn),
+                    cancel_once
+                );
+                let Ok(Ok((final_text, had_error))) = turn_result else {
+                    panic!("turn did not end after cancel");
+                };
+                (final_text, had_error, cancel_at.elapsed())
+            };
+
+            assert!(
+                cancel_lag < std::time::Duration::from_secs(5),
+                "cancel returned promptly"
+            );
+
+            // Manual stop = normal completion (PO 口径 §6): partial text kept,
+            // no error flagged, the ordinary Final event emitted, no ApiError.
+            assert_eq!(streamed.lock().unwrap().as_str(), "partial an");
+            assert_eq!(final_text, "partial an");
+            assert!(!had_error);
+            assert!(is_final(&events), "the stopped turn finished normally");
+            assert!(api_error_of(&events).is_none(), "no error reached the UI");
+
+            // The transcript keeps the partial reply as the turn's answer, in
+            // a shape the next request can serialize.
+            let transcript = rig.transcript();
+            assert_eq!(transcript.len(), 2, "prompt + the partial reply");
+            assert!(matches!(transcript[0], Message::User(_)));
+            let Message::Assistant(a) = &transcript[1] else {
+                panic!("expected the partial reply as assistant message");
+            };
+            assert_eq!(a.text_content(), "partial an");
+            assert_ne!(a.stop_reason, StopReason::Error);
+
+            rig.cleanup();
+        });
+    }
+
+    /// Cancelled rounds repair the transcript tail — unit level.
+    #[test]
+    fn aborted_tail_repair_keeps_answered_tools_and_drops_dangling_ones() {
+        let (_guard, _clean) = fresh();
+        let mut session = BuiltinSession::new(None, None, ".", &resolve_config());
+        session.session.messages = vec![
+            Message::User(UserMessage::text("hello")),
+            Message::Assistant(AssistantMessage {
+                content: vec![
+                    ContentBlock::Text {
+                        text: "checking".into(),
+                    },
+                    tool_call("toolu_1"),
+                    tool_call("toolu_2"),
+                ],
+                ..AssistantMessage::empty()
+            }),
+            tool_result("toolu_1"),
+        ];
+        session.repair_aborted_tail("");
+        assert_eq!(session.session.messages.len(), 3);
+        let Message::Assistant(a) = &session.session.messages[1] else {
+            panic!("assistant message must stay");
+        };
+        assert_eq!(a.content.len(), 2, "text + the answered tool call only");
+        assert!(matches!(&a.content[1], ContentBlock::ToolCall { id, .. } if id == "toolu_1"));
+        assert!(matches!(
+            session.session.messages[2],
+            Message::ToolResult(_)
+        ));
+    }
+
+    #[test]
+    fn aborted_tail_repair_restores_the_partial_text() {
+        let (_guard, _clean) = fresh();
+        let mut session = BuiltinSession::new(None, None, ".", &resolve_config());
+        session.session.messages = vec![
+            Message::User(UserMessage::text("hello")),
+            // pixie-pi replaces the slot with an empty terminal message on abort.
+            Message::Assistant(AssistantMessage::empty()),
+        ];
+        session.repair_aborted_tail("partial an");
+        assert_eq!(session.session.messages.len(), 2);
+        let Message::Assistant(a) = &session.session.messages[1] else {
+            panic!("expected assistant message");
+        };
+        assert_eq!(a.text_content(), "partial an");
+        assert_ne!(a.stop_reason, StopReason::Error);
+    }
+
+    #[test]
+    fn aborted_tail_repair_leaves_a_finished_turn_untouched() {
+        // A cancel that raced in after the turn had already completed must not
+        // rewrite the completed reply.
+        let (_guard, _clean) = fresh();
+        let mut session = BuiltinSession::new(None, None, ".", &resolve_config());
+        session.session.messages = vec![
+            Message::User(UserMessage::text("hello")),
+            Message::Assistant(AssistantMessage {
+                content: vec![ContentBlock::Text {
+                    text: "all done".into(),
+                }],
+                ..AssistantMessage::empty()
+            }),
+        ];
+        session.repair_aborted_tail("all done");
+        assert_eq!(session.session.messages.len(), 2);
+        let Message::Assistant(a) = &session.session.messages[1] else {
+            panic!("expected assistant message");
+        };
+        assert_eq!(a.text_content(), "all done");
     }
 }
