@@ -37,3 +37,20 @@ test(".dockchips 不声明任何 overflow——上弹下拉不被双轴裁剪", 
       `auto，裁掉向上弹出的模型下拉）：${m?.[0] ?? ""}`,
   );
 });
+
+test(".dchip-label 截断规则存在（160px＋省略号，设计稿 v1.3 §5.1）", () => {
+  const body = ruleBody(css, ".dchip-label");
+  assert.ok(body !== null, "找不到 .dchip-label 规则块");
+  assert.match(body, /max-width:\s*160px/, "标签 maxWidth 应为 160px");
+  assert.match(body, /overflow:\s*hidden/, "截断需要 overflow:hidden（也清 flex 最小宽）");
+  assert.match(body, /text-overflow:\s*ellipsis/, "超宽应省略号截断");
+  assert.match(body, /white-space:\s*nowrap/, "标签不换行");
+});
+
+test(".dchip-menu-label 下拉项截断规则存在（170px＋省略号，E6）", () => {
+  const body = ruleBody(css, ".dchip-menu-label");
+  assert.ok(body !== null, "找不到 .dchip-menu-label 规则块");
+  assert.match(body, /max-width:\s*170px/, "下拉项文本宽应为 170px");
+  assert.match(body, /text-overflow:\s*ellipsis/, "超宽应省略号截断");
+  assert.match(body, /white-space:\s*nowrap/, "项文本不换行");
+});

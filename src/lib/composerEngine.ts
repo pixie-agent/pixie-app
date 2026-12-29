@@ -32,3 +32,26 @@ export function planModelChange(
   }
   return model ? { kind: "createConversation", model } : { kind: "noop" };
 }
+
+/** Move the empty-session draft into a freshly created conversation. Typing
+ *  in the empty session stores text under the `"new"` key; picking a model
+ *  there materializes a conversation and switches the composer to its own
+ *  draft slot — without this move the typed text would look lost (E 验收
+ *  缺陷③, #29 自带). Move semantics: the text now belongs to the session,
+ *  so the `"new"` slot is cleared. Drafts are text-only (`Record<string,
+ *  string>`); attachments live in InputBar-local component state, are not
+ *  keyed by conversation, and are never touched here — switching activeId
+ *  leaves them in place, so nothing can be silently dropped at this step.
+ *  Returns the same object unchanged when there is nothing to move (empty
+ *  `"new"` slot, or createConversation failed and `newConversationId` is
+ *  empty). */
+export function migrateEmptySessionDraft(
+  drafts: Record<string, string>,
+  newConversationId: string,
+): Record<string, string> {
+  const seed = drafts["new"] ?? "";
+  if (!newConversationId || !seed) return drafts;
+  const next = { ...drafts, [newConversationId]: seed };
+  delete next["new"];
+  return next;
+}

@@ -30,7 +30,7 @@ import type {
   TaskRunRecord,
 } from "./types";
 import { bootstrap, getConfig, updateConfig } from "./lib/storage";
-import { planModelChange, resolveComposerEngine } from "./lib/composerEngine";
+import { migrateEmptySessionDraft, planModelChange, resolveComposerEngine } from "./lib/composerEngine";
 import { LANGUAGE_NAMES, SUPPORTED_LANGUAGES } from "./i18n";
 
 // Brand mark — same art as the app/README icon.
@@ -261,7 +261,9 @@ function AppShell() {
     } else if (plan.kind === "createConversation") {
       // 空会话冷启：chip 挂在默认引擎上，但会话对象不存在，选择没有落点——
       // 按默认引擎建会话并带上所选模型（E 验收缺陷①）。
-      createConversation(undefined, defaultEngine, plan.model);
+      const newId = createConversation(undefined, defaultEngine, plan.model);
+      // 空会话里已打的字跟到新会话的草稿格，不然看起来像丢了（缺陷③）。
+      if (newId) setDrafts((prev) => migrateEmptySessionDraft(prev, newId));
     }
   }, [activeConversation, setConversationModel, createConversation, defaultEngine]);
 
