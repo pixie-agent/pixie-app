@@ -232,11 +232,20 @@ class GenerationForegroundService : Service() {
       .build()
   }
 
-  /** API 26+ 必须先建渠道再发通知；IMPORTANCE_LOW：静默、无横幅、无声音（spec §4）。 */
+  /** API 26+ 必须先建渠道再发通知；IMPORTANCE_LOW：静默、无横幅、无声音（spec §4）。
+   *  渠道创建后名字不可再由系统改，但 name/description 允许应用重设——每次确保
+   *  渠道时用当前语言文案再设一遍，否则首次创建时的语言被永久固定（spec v1.2）。 */
   private fun ensureChannel() {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
     val nm = getSystemService(NotificationManager::class.java) ?: return
-    if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+    val existing = nm.getNotificationChannel(CHANNEL_ID)
+    if (existing != null) {
+      if (existing.name?.toString() != notifChannelName) {
+        existing.name = notifChannelName
+        nm.createNotificationChannel(existing)
+      }
+      return
+    }
     val channel = NotificationChannel(CHANNEL_ID, notifChannelName, NotificationManager.IMPORTANCE_LOW)
     channel.setShowBadge(false)
     nm.createNotificationChannel(channel)
