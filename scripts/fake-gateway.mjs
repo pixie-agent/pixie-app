@@ -13,7 +13,9 @@
 // 场景也可用环境变量：SEARCH_SCENARIO=<name>（--scenario 优先）；
 // 挂起时长 SEARCH_HANG_SECONDS（--hang-seconds 优先，默认 30）。
 //
-// 模拟器/设备把调试包（PIXIE_GATEWAY_* 编译期假服务指向的包）指到
+// 模拟器/设备把调试包（cfg!(debug_assertions) 假服务档——网关地址是本地
+// 占位符、webfetch 额外放行 10.0.2.2；PIXIE_GATEWAY_* 只是 release 档编译期
+// 覆盖，见 docs/local-gateway-test-build.md）指到
 // http://<宿主机IP>:8787；模拟器内用 http://10.0.2.2:8787。
 // webfetch 的网页失败场景不在这里——另起 scripts/fetch-fake-site.mjs
 // （假站，默认 8098），两个进程可同跑、端口不同。
@@ -282,7 +284,7 @@ function findDirective(text, names) {
 
 function findDirectiveArg(text, name) {
   const m = text.match(new RegExp(`\\[${name}[:：]([^\\]]*)\\]`));
-  return m ? m[2].trim() : "";
+  return m ? m[1].trim() : "";
 }
 
 function declaredTools(body) {
@@ -293,7 +295,7 @@ function declaredTools(body) {
 
 function streamReply(res, body, { text, toolUse }) {
   const paceMs = (() => {
-    const t = textOfBlocks(lastMessageOf(body.messages ?? [], "user"));
+    const t = textOfBlocks(lastMessageOf(body.messages ?? [], "user").content);
     const m = t.match(/\[pace=(\d+)\]/);
     return m ? Math.min(Number(m[1]) || 0, 5000) : 150;
   })();
@@ -383,7 +385,7 @@ async function handleMessages(req, res) {
   }
 
   // 2) 指令轮：按最后一条用户消息的第一条指令决定动作。
-  const userText = textOfBlocks(lastMessageOf(messages, "user"));
+  const userText = textOfBlocks(lastMessageOf(messages, "user").content);
   const tools = declaredTools(body);
   const directive = findDirective(userText, ["websearch", "webfetch", "text"]);
 
