@@ -20,6 +20,13 @@ import type {
 import { AGENT_ENGINES } from "../types";
 import { getConfig, getHistory, setHistory, updateConfig } from "../lib/storage";
 import {
+  historySaveInit,
+  historySaveStep,
+  historySnapshot,
+  withSentTurn,
+  type HistorySaveState,
+} from "../lib/historySave";
+import {
   ensureGatewayModel,
   fetchGatewayStatus,
   gatewayStatus,
@@ -205,17 +212,6 @@ function truncateStr(s: string, max: number): string {
 // src/lib/streamBatch.ts —— 零依赖可直测，P0 排查（2026-12-28）的宿主复现
 // 用例依赖它。
 
-function flattenConversations(all: Record<string, Conversation[]>): ConversationEntry[] {
-  const entries: ConversationEntry[] = [];
-  for (const [workspaceId, convs] of Object.entries(all)) {
-    for (const conversation of convs) {
-      entries.push({ conversation, workspaceId });
-    }
-  }
-  entries.sort((a, b) => b.conversation.updatedAt - a.conversation.updatedAt);
-  return entries;
-}
-
 function workspaceActivity(
   wsId: string,
   allConversations: Record<string, Conversation[]>,
@@ -316,7 +312,9 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   // 页面重新可见后 250ms 内强制走一次 tick，把链重建起来。
   const STREAM_FLUSH_WATCHDOG_MS = 250;
   const streamFlushWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const saveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 落盘调度（historySave.ts 的纯状态机）：脏轮起点 + 尾随定时器句柄。 */
+  const historySaveStateRef = useRef<HistorySaveState>(historySaveInit());
+  const historySaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const flushStreamBatches = useCallback((onlyConvId?: string) => {
     const pending = streamBatchesRef.current;
@@ -421,7 +419,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   );
 
   const unifiedConversations = useMemo(
-    () => flattenConversations(allConversations),
+    () => historySnapshot(allConversations),
     [allConversations],
   );
 
@@ -567,7 +565,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       if (convs.length > 0) {
         setActiveId(convs[0].id);
       } else {
-        const flat = flattenConversations(conversations);
+        const flat = historySnapshot(conversations);
         if (flat.length > 0) {
           setActiveId(flat[0].conversation.id);
           setActiveWorkspaceId(flat[0].workspaceId);
@@ -580,36 +578,54 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
 
   // Persist history to disk. Reacts only to conversation changes (not workspace
   // selection) so switching the active session never rewrites the whole file.
-  // Debounced while an agent is streaming; immediate when idle. The storage
-  // module then coalesces and serializes the actual invoke.
+  // While a turn is streaming, writes are trailing-debounced (2s) but capped
+  // (故事 H 第一步): every stream change restarts the trailing timer, so a busy
+  // stream would otherwise never be written until the turn ends, and a process
+  // killed in between would lose everything not yet on disk. historySaveStep
+  // forces a write every HISTORY_SAVE_MAX_WAIT_MS no matter how many resets.
+  // Idle changes persist immediately. The storage module then coalesces and
+  // serializes the actual invoke.
   useEffect(() => {
     if (!loaded) return;
 
-    if (saveDebounceRef.current) {
-      clearTimeout(saveDebounceRef.current);
-      saveDebounceRef.current = null;
-    }
-
-    const persist = () => {
-      setHistory(
-        flattenConversations(allConversations).map(
-          ({ workspaceId, conversation }) => ({ workspaceId, conversation }),
-        ),
-      );
-    };
-
-    if (generatingIds.size > 0) {
-      saveDebounceRef.current = setTimeout(persist, 2000);
-    } else {
-      persist();
-    }
-
-    return () => {
-      if (saveDebounceRef.current) {
-        clearTimeout(saveDebounceRef.current);
-        saveDebounceRef.current = null;
+    const clearTimer = () => {
+      if (historySaveTimerRef.current) {
+        clearTimeout(historySaveTimerRef.current);
+        historySaveTimerRef.current = null;
       }
     };
+    const persistNow = () => setHistory(historySnapshot(allConversationsRef.current));
+
+    if (generatingIds.size === 0) {
+      // Idle (or a turn just ended): write immediately and start a fresh streak.
+      clearTimer();
+      historySaveStateRef.current = historySaveStep(historySaveStateRef.current, {
+        type: "flush",
+      }).state;
+      persistNow();
+      return;
+    }
+
+    // Streaming: feed the change into the scheduler and re-arm its timer. The
+    // streak start (dirtySince) survives the clear/re-arm cycle, so the cap
+    // counts from the first dirty change, not from the latest one.
+    clearTimer();
+    const step = historySaveStep(historySaveStateRef.current, { type: "change", at: Date.now() });
+    historySaveStateRef.current = step.state;
+    if (step.action === "persist") {
+      // Dirty streak past the cap: write right now instead of postponing again.
+      persistNow();
+      return;
+    }
+    if (step.timerMs !== null) {
+      historySaveTimerRef.current = setTimeout(() => {
+        historySaveTimerRef.current = null;
+        const tick = historySaveStep(historySaveStateRef.current, { type: "tick" });
+        historySaveStateRef.current = tick.state;
+        if (tick.action === "persist") persistNow();
+      }, step.timerMs);
+    }
+    return clearTimer;
   }, [loaded, allConversations, generatingIds]);
 
   useEffect(() => {
@@ -1220,29 +1236,38 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       }
       if (!wsId) return;
 
+      const sendAt = Date.now();
       const userMsg: Message = {
         id: generateId(), role: "user", content,
-        timestamp: Date.now(), status: "done",
+        timestamp: sendAt, status: "done",
         images: images && images.length > 0 ? images : undefined,
       };
       const assistantMsg: Message = {
         id: generateId(), role: "assistant", content: "",
-        timestamp: Date.now(), status: "streaming",
+        timestamp: sendAt, status: "streaming",
       };
 
-      setAllConversations((prev) => ({
-        ...prev,
-        [wsId!]: (prev[wsId!] ?? []).map((conv) => {
-          if (conv.id !== convId) return conv;
-          const isFirst = conv.messages.length === 0;
-          return {
-            ...conv,
-            title: isFirst ? generateTitle(content) : conv.title,
-            messages: [...conv.messages, userMsg, assistantMsg],
-            updatedAt: Date.now(),
-          };
-        }),
-      }));
+      // First round names the conversation (same rule as before, decided up
+      // front so the immediate disk snapshot below can share it).
+      const prevConv = allConversationsRef.current[wsId]?.find((c) => c.id === convId);
+      const newTitle = !prevConv || prevConv.messages.length === 0 ? generateTitle(content) : null;
+
+      setAllConversations((prev) =>
+        withSentTurn(prev, wsId!, convId!, userMsg, assistantMsg, newTitle),
+      );
+
+      // 故事 H 第一步「发送即落盘」: the round placeholder (question + empty
+      // streaming reply) hits disk NOW, before the reply produces anything.
+      // The debounced save only sees committed React state and — while the
+      // reply streams — keeps postponing its trailing timer, so without this
+      // write a process killed right after sending loses the whole round,
+      // question included. Written straight from a local snapshot; React state
+      // has not committed yet (the storage module coalesces the invoke).
+      setHistory(
+        historySnapshot(
+          withSentTurn(allConversationsRef.current, wsId!, convId!, userMsg, assistantMsg, newTitle),
+        ),
+      );
 
       setGeneratingIds((prev) => new Set(prev).add(convId!));
       // Fresh turn: drop any error marker left over from an earlier turn in
