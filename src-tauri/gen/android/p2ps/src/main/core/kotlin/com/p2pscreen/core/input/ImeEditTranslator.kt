@@ -504,6 +504,10 @@ class ImeEditTranslator(
      * 直通路径上调用它的两个口（[pressEnter]、[performEditorAction]）只可能来自输入法
      * （`InputConnection` 只接输入法，物理键盘走 [onExternalEvent]），所以 `fromIme` 恒为 true。
      * internal 是给回放测试用的：剧本按它识别「守卫有意与系统规则不同」的那一步。
+     *
+     * 给以后要把这条通道接回界面的人：直通输入（app 模块 ImeBridge 那条路）自 0.2.3 起没有接到界面上，
+     * 现在也没有——接回界面等于恢复一个被移除的输入方式，要主人批准；批准之后、发布以前，
+     * 要补做设备上的验证：组字中的回车不得让电脑侧提交或换行（G4 的三条验收）。
      */
     internal fun wouldBlockImeEnter(): Boolean =
         ImeEnterGuard.shouldBlockImeEnter(composing(), msSinceCompositionEnd(), fromIme = true)

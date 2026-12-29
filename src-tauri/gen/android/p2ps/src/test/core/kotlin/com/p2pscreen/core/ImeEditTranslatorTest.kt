@@ -992,14 +992,18 @@ class ImeEditTranslatorTest {
 
     // ------------------------------------------------------------------ 回车、动作键、收起输入法
 
+    // 回车守卫（故事 G 入口 8，产品确认的格子）：输入法转发的回车是「组字确认」——组字还在、或组字提交后
+    // 150 毫秒内都拦下（只把定稿文字发出去，回车不转发：电脑上不换行、不提交）；提交 300 毫秒后、或从来没
+    // 组过字的，和守卫加入前完全一样地转发（对照组逐项比）。四格 × 两个回车进口各一条，名字对得上格子；
+    // 150 毫秒两侧各一条。两个进口：sendKeyEvent 进来走 [ImeEditTranslator.pressEnter]（接入层
+    // RemoteInputConnection.sendKeyEvent），performEditorAction 进来走 [ImeEditTranslator.performEditorAction]。
+    // 物理键盘不走这两个口（onExternalEvent），单独一条，永远不拦。
+
     @Test
-    fun `the enter key during composition only flushes the text and is blocked`() {
+    fun `sendKeyEvent 组字中的回车拦下——定稿文字照发，回车不发`() {
         ime.setComposingText("你好")
         ime.pressEnter()
-        // 故事 G 守卫：组字中的回车是组字确认——文字照常发出，回车本身不转发（电脑上不换行、不提交）。
-        assertEquals(listOf("你好"), sent)
-        assertTrue(keys.isEmpty())
-        assertTrue(rig.messages.none { it.startsWith("k:") })
+        assertEquals(listOf("t:你好"), rig.messages)
         assertEquals(-1, ime.composingStart)
         assertEquals("你好", rig.host.toString())
         ime.commitText("世界")
@@ -1007,93 +1011,158 @@ class ImeEditTranslatorTest {
     }
 
     @Test
-    fun `an editor action during composition only flushes the text and is blocked`() {
+    fun `editorAction 组字中的动作键拦下——定稿文字照发，回车不发`() {
         ime.setComposingText("今天天气")
         ime.performEditorAction()
-        // 动作键与回车同判（故事 G）：组字中只定稿、不转发。
-        assertEquals(listOf("今天天气"), sent)
-        assertTrue(keys.isEmpty())
-        assertTrue(rig.messages.none { it.startsWith("k:") })
+        assertEquals(listOf("t:今天天气"), rig.messages)
+        assertEquals(-1, ime.composingStart)
         assertEquals("今天天气", rig.host.toString())
         ime.commitText("再见")
         assertEquals("今天天气再见", rig.host.toString())
     }
 
-    // ------------------------------------------------------------------ 回车守卫的窗口（故事 G：组字刚结束 150 毫秒内也拦）
+    // ---- 格子一：提交后 0 毫秒——拦（只发定稿文字）
 
     @Test
-    fun `enter committed then pressed immediately is blocked (0ms)`() {
+    fun `sendKeyEvent 提交后 0 毫秒回车拦下（格子一）`() {
         ime.setComposingText("你")
         ime.commitText("好")
         ime.pressEnter()
-        assertEquals(listOf("好"), sent)
-        assertTrue(keys.isEmpty())
+        assertEquals(listOf("t:好"), rig.messages)
         assertEquals("好", rig.host.toString())
     }
 
     @Test
-    fun `enter 50ms after composition ends is still blocked`() {
+    fun `editorAction 提交后 0 毫秒动作键拦下（格子一）`() {
+        ime.setComposingText("你")
+        ime.commitText("好")
+        ime.performEditorAction()
+        assertEquals(listOf("t:好"), rig.messages)
+        assertEquals("好", rig.host.toString())
+    }
+
+    // ---- 格子二：提交后 50 毫秒——拦（只发定稿文字）
+
+    @Test
+    fun `sendKeyEvent 提交后 50 毫秒回车拦下（格子二）`() {
         ime.setComposingText("你")
         ime.commitText("好")
         rig.clock += 50
         ime.pressEnter()
-        assertEquals(listOf("好"), sent)
-        assertTrue(keys.isEmpty())
+        assertEquals(listOf("t:好"), rig.messages)
         assertEquals("好", rig.host.toString())
     }
 
     @Test
-    fun `editor action 149ms after composition ends is still blocked`() {
+    fun `editorAction 提交后 50 毫秒动作键拦下（格子二）`() {
+        ime.setComposingText("你")
+        ime.commitText("好")
+        rig.clock += 50
+        ime.performEditorAction()
+        assertEquals(listOf("t:好"), rig.messages)
+        assertEquals("好", rig.host.toString())
+    }
+
+    // ---- 150 毫秒边界两侧
+
+    @Test
+    fun `sendKeyEvent 提交后 149 毫秒回车仍拦（边界内侧）`() {
+        ime.setComposingText("你")
+        ime.commitText("好")
+        rig.clock += 149
+        ime.pressEnter()
+        assertEquals(listOf("t:好"), rig.messages)
+        assertEquals("好", rig.host.toString())
+    }
+
+    @Test
+    fun `editorAction 提交后 149 毫秒动作键仍拦（边界内侧）`() {
         ime.setComposingText("你")
         ime.commitText("好")
         rig.clock += 149
         ime.performEditorAction()
-        assertEquals(listOf("好"), sent)
-        assertTrue(keys.isEmpty())
+        assertEquals(listOf("t:好"), rig.messages)
         assertEquals("好", rig.host.toString())
     }
 
     @Test
-    fun `enter 150ms after composition ends forwards like before the guard`() {
+    fun `sendKeyEvent 提交后 150 毫秒回车不再拦（边界外侧）`() {
         ime.setComposingText("你")
         ime.commitText("好")
         rig.clock += 150
         ime.pressEnter()
+        assertEquals(listOf("t:好", "k:ENTER"), rig.messages)
+        assertEquals("好\n", rig.host.toString())
+    }
+
+    @Test
+    fun `editorAction 提交后 150 毫秒动作键不再拦（边界外侧）`() {
+        ime.setComposingText("你")
+        ime.commitText("好")
+        rig.clock += 150
+        ime.performEditorAction()
+        assertEquals(listOf("t:好", "k:ENTER"), rig.messages)
+        assertEquals("好\n", rig.host.toString())
+    }
+
+    // ---- 格子三：提交后 300 毫秒——和守卫加入前完全一样地转发（对照组，逐项比）
+
+    @Test
+    fun `sendKeyEvent 提交后 300 毫秒回车照旧转发（格子三，对照组）`() {
+        ime.setComposingText("你")
+        ime.commitText("好")
+        rig.clock += 300
+        ime.pressEnter()
+        assertEquals(listOf("t:好", "k:ENTER"), rig.messages)
         assertEquals(listOf("好"), sent)
         assertEquals(listOf(Key.ENTER), keys)
         assertEquals("好\n", rig.host.toString())
     }
 
     @Test
-    fun `editor action 300ms after composition ends forwards like before the guard`() {
+    fun `editorAction 提交后 300 毫秒动作键照旧转发（格子三，对照组）`() {
         ime.setComposingText("你")
         ime.commitText("好")
         rig.clock += 300
         ime.performEditorAction()
+        assertEquals(listOf("t:好", "k:ENTER"), rig.messages)
         assertEquals(listOf("好"), sent)
         assertEquals(listOf(Key.ENTER), keys)
         assertEquals("好\n", rig.host.toString())
     }
 
+    // ---- 格子四：不组字直接回车——和守卫加入前完全一样地转发（对照组，逐项比）
+
     @Test
-    fun `enter with no composition ever forwards like before the guard`() {
+    fun `sendKeyEvent 不组字直接回车照旧转发（格子四，对照组）`() {
         ime.commitText("字")
         ime.pressEnter()
+        assertEquals(listOf("t:字", "k:ENTER"), rig.messages)
         assertEquals(listOf("字"), sent)
         assertEquals(listOf(Key.ENTER), keys)
         assertEquals("字\n", rig.host.toString())
     }
 
     @Test
-    fun `a physical keyboard enter is never blocked`() {
+    fun `editorAction 不组字直接动作键照旧转发（格子四，对照组）`() {
+        ime.commitText("字")
+        ime.performEditorAction()
+        assertEquals(listOf("t:字", "k:ENTER"), rig.messages)
+        assertEquals(listOf("字"), sent)
+        assertEquals(listOf(Key.ENTER), keys)
+        assertEquals("字\n", rig.host.toString())
+    }
+
+    // ---- 物理键盘：不走输入法的两个进口（onExternalEvent），守卫不管它
+
+    @Test
+    fun `物理键盘的回车永远不拦（不走输入法进口）`() {
         ime.setComposingText("e")
         ime.commitText("e")
         rig.external(InputEvent.KeyDown(Key.ENTER, emptySet()))
-        // 物理键盘不走输入法通道（接入层只把输入法的调用接进翻译器），守卫不管它：回车照常转发。
-        assertEquals(listOf("e"), sent)
+        assertEquals(listOf("t:e", "k:ENTER"), rig.messages)
         assertTrue(keys.isEmpty())
         assertEquals("e\n", rig.host.toString())
-        assertTrue(rig.messages.contains("k:ENTER"))
     }
 
     @Test
