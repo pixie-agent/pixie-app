@@ -36,6 +36,11 @@ import {
 } from "../lib/gateway";
 import { describeModelFailure, modelNotConfigured, type ModelFailure } from "../lib/modelErrors";
 import {
+  buildHistoryPayload,
+  toolsForBackend,
+  type ReportedMessage,
+} from "../lib/historyPayload";
+import {
   generationTracker,
   interruptedStatusFor,
   lateErrorIsSettleEcho,
@@ -1203,7 +1208,12 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
   /** Retry from a user message: drop that message and everything after it,
    *  then send its content again as a fresh turn. */
   const sendMessage = useCallback(
-    async (content: string, convIdOverride?: string, images?: string[]) => {
+    async (
+      content: string,
+      convIdOverride?: string,
+      images?: string[],
+      historyOverride?: ReportedMessage[],
+    ) => {
       if (!content.trim() && !(images && images.length > 0)) return;
 
       let convId = convIdOverride ?? activeId;
@@ -1235,6 +1245,18 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         wsId = findWorkspaceForConversation(allConversationsRef.current, convId, convIndexRef);
       }
       if (!wsId) return;
+
+      // 故事 S「重启后上下文续上」: the history report is built from the
+      // snapshot BEFORE this turn's own messages are appended — the request's
+      // history must end where the new question begins. `historyOverride`
+      // (retry 重新回答) wins: the caller truncates the UI list and the ref
+      // snapshot may still hold the round it dropped. Built ahead of any
+      // state update so React effects cannot sneak the new round in.
+      const historyReport =
+        historyOverride ??
+        buildHistoryPayload(
+          allConversationsRef.current[wsId]?.find((c) => c.id === convId)?.messages,
+        );
 
       const sendAt = Date.now();
       const userMsg: Message = {
@@ -1338,6 +1360,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
           engine,
           model: convModel,
           ...(images && images.length > 0 ? { images } : {}),
+          ...(historyReport ? { history: historyReport } : {}),
         });
         // The backend now returns the full response text directly (no
         // longer fire-and-forget via tokio::spawn). Use the result to set
@@ -1420,7 +1443,10 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
           updatedAt: Date.now(),
         }), convIndexRef),
       );
-      await sendMessage(content, convId);
+      // 故事 S: the history report is everything before the retried round
+      // (= the UI list after truncation). Passed explicitly — the ref
+      // snapshot may still hold the round being dropped.
+      await sendMessage(content, convId, undefined, buildHistoryPayload(kept));
     },
     [sendMessage, setResumeTarget],
   );
@@ -1450,14 +1476,22 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       // 续写语境的用户提问:目标之前最近的一条 user 消息(剥 KB wrapper,
       // 与重试同口径)。
       let prompt = "";
+      let promptIdx = -1;
       for (let i = idx - 1; i >= 0; i--) {
         const m = conv.messages[i];
         if (m.role === "user") {
           prompt = m.content.replace(/^<details\b[\s\S]*?<\/details>\n*/, "").trim();
+          promptIdx = i;
           break;
         }
       }
       if (!prompt) return;
+
+      // 故事 S: the history report is everything before this round's question
+      // — the round itself (question, partial reply, finished tool steps) is
+      // reconstructed by the backend's continue seed from the fields below,
+      // exactly as it would have been in a live session.
+      const historyReport = buildHistoryPayload(conv.messages.slice(0, promptIdx));
 
       // 种子前缀 = 已流出的正文。运行任务卡的占位文案不是正文:以空串续写,
       // 模型从头回答这一问(否则占位文案会被当成已写出的回答)。
@@ -1465,15 +1499,8 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
 
       // 已完成的工具步骤连同答案一起入上下文(后端不重跑也不重发请求);
       // 悬空/在途步骤不上报,是否重新发起由模型在续写时自行决定。
-      const tools = (targetMsg.tools ?? [])
-        .filter((t) => (t.status === "done" || t.status === "error") && t.result !== undefined)
-        .map((t) => ({
-          id: t.id,
-          name: t.name,
-          input: t.rawInput ?? null,
-          result: t.result ?? null,
-          is_error: t.status === "error",
-        }));
+      // (映射与故事 S 的历史上报同形,提取公用 toolsForBackend。)
+      const tools = toolsForBackend(targetMsg.tools);
 
       setResumeTarget(convId, { messageId, prefix });
       turnErroredConvIds.delete(convId);
@@ -1535,6 +1562,7 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
           prompt,
           prefix,
           tools,
+          ...(historyReport ? { history: historyReport } : {}),
           model: conv.model || null,
         });
         // agent-done 事件已定向结算过时(target 已注销),这里不再覆写;

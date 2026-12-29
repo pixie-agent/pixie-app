@@ -5,7 +5,9 @@ mod search;
 mod summarizer;
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
-use engine::builtin::{init_builtin_sessions, BuiltinSession, BuiltinSessionMap, ContinuedTool};
+use engine::builtin::{
+    init_builtin_sessions, BuiltinSession, BuiltinSessionMap, ContinuedTool, HistoryMessage,
+};
 use engine::{
     bind_conversation_engine, check_all_engines, conversation_engine_id,
     init_conversation_engine_map, normalize_engine_id, set_conversation_model,
@@ -152,6 +154,33 @@ impl From<&ContinuedToolPayload> for ContinuedTool {
             input: p.input.clone(),
             result: p.result.clone(),
             is_error: p.is_error,
+        }
+    }
+}
+
+/// One message of the conversation history the UI reports on send / retry /
+/// continue (story S「重启后上下文续上」), assembled from the in-memory message
+/// list. The backend uses it ONLY when its transcript holds nothing (process
+/// restart) — sending it on every invoke is safe: warm paths ignore it. This
+/// is a per-invoke parameter; the history.jsonl file format is untouched.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryMessagePayload {
+    /// "user" | "assistant"; other roles are skipped by the backend's assembly.
+    pub role: String,
+    #[serde(default)]
+    pub content: String,
+    /// Completed tool steps of an assistant bubble (same shape as the B2
+    /// continue's report — dangling/in-flight steps are left out).
+    #[serde(default)]
+    pub tools: Vec<ContinuedToolPayload>,
+}
+
+impl From<&HistoryMessagePayload> for HistoryMessage {
+    fn from(p: &HistoryMessagePayload) -> Self {
+        HistoryMessage {
+            role: p.role.clone(),
+            content: p.content.clone(),
+            tools: p.tools.iter().map(ContinuedTool::from).collect(),
         }
     }
 }
@@ -427,6 +456,7 @@ async fn send_message(
     engine: Option<String>,
     model: Option<String>,
     images: Option<Vec<String>>,
+    history: Option<Vec<HistoryMessagePayload>>,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<String>, String> {
@@ -491,6 +521,22 @@ async fn send_message(
         // Apply what is in effect now — a custom ↔ automatic switch, a renewed
         // gateway key, a changed per-conversation model — to this conversation.
         session.refresh_config(model.as_deref());
+        // Story S: a transcript that holds nothing of its own (a cold session
+        // after a process restart, or one fully rolled back after a failed
+        // turn) is seeded from the UI-reported history, so the request carries
+        // the conversation's past. A non-empty transcript is the authority —
+        // the warm path ignores the report (unchanged behavior). Assembly
+        // never fails the send: unusable entries are skipped and logged.
+        if let Some(history) = history.as_deref() {
+            let report: Vec<HistoryMessage> = history.iter().map(HistoryMessage::from).collect();
+            let seeded = session.seed_history_if_empty(&report);
+            if seeded > 0 {
+                log::info!(
+                    "[send_message] seeded {} transcript messages from UI history",
+                    seeded
+                );
+            }
+        }
         let app_h = app.clone();
         let conv_c = conversation_id.clone();
 
@@ -574,6 +620,7 @@ async fn continue_message(
     prompt: String,
     prefix: String,
     tools: Option<Vec<ContinuedToolPayload>>,
+    history: Option<Vec<HistoryMessagePayload>>,
     model: Option<String>,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
@@ -617,7 +664,10 @@ async fn continue_message(
     let mut sessions = builtin_sessions.lock().await;
 
     // A missing session (process restart, cleared map) is created cold: the
-    // seed builder then reconstructs the turn from what the UI reports.
+    // seed builder then reconstructs the turn from what the UI reports. The
+    // UI-reported conversation history (story S) goes along: run_turn_continue
+    // seeds it into the empty transcript (and rolls it back on failure, so a
+    // retry re-seeds from the fresh report).
     if !sessions.contains_key(&conversation_id) {
         let cwd = workspace.clone().unwrap_or_else(|| {
             get_data_dir(&app)
@@ -643,10 +693,22 @@ async fn continue_message(
         .insert(conversation_id.clone(), cancel_token.clone());
 
     let continued: Vec<ContinuedTool> = tools.iter().map(ContinuedTool::from).collect();
+    let history_report: Vec<HistoryMessage> = history
+        .unwrap_or_default()
+        .iter()
+        .map(HistoryMessage::from)
+        .collect();
     let result = session
-        .run_turn_continue(&prompt, &prefix, &continued, cancel_token, |evt| {
-            emit_agent_events(&app_h, &conv_c, &[evt]);
-        })
+        .run_turn_continue(
+            &prompt,
+            &prefix,
+            &continued,
+            &history_report,
+            cancel_token,
+            |evt| {
+                emit_agent_events(&app_h, &conv_c, &[evt]);
+            },
+        )
         .await;
 
     state
