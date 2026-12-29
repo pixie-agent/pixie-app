@@ -54,6 +54,9 @@
   "process": {
     "running": "正在处理…",
     "done": "已完成 · {{n}} 步",
+    "interrupted": "处理中断了",
+    "stepInterrupted": "已中断",
+    "interruptedDone": "已完成 {{n}} 步",
     "files": "涉及 {{n}} 个文件",
     "seconds": "{{s}} 秒",
     "details": "查看详情",
@@ -212,7 +215,7 @@
     "httpError": "模型服务返回了错误。",
     "network": "连不上模型服务，请检查网络后重试。",
     "timeout": "模型服务没有及时回应，请稍后重试。",
-    "interrupted": "回答中途断了，请重试。",
+    "interrupted": "回答中途断了，点「继续」接着写。",
     "suffixBoth": "（HTTP {{status}}：{{detail}}）",
     "suffixStatus": "（HTTP {{status}}）",
     "suffixDetail": "（{{detail}}）",

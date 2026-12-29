@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { Conversation, PreviewRequest } from "../types";
+import type { Conversation, Message, PreviewRequest } from "../types";
 import MessageBubble from "./MessageBubble";
 
 interface ChatViewProps {
@@ -12,6 +12,11 @@ interface ChatViewProps {
   onOpenPreview: (req: PreviewRequest) => void;
   onRetryMessage: (convId: string, userMsgId: string) => void;
   onDeleteMessage: (convId: string, messageId: string) => void;
+  /** B2 一键继续: resume an interrupted / failed-empty assistant bubble. */
+  onContinueMessage?: (convId: string, messageId: string) => void;
+  /** B2: convId → the bubble currently being resumed (id + seed prefix), so
+   *  that bubble can show its own「正在接着写…」strip. */
+  resumeMap?: Record<string, { messageId: string; prefix: string }>;
   onSuggestion: (text: string) => void;
 }
 
@@ -31,6 +36,8 @@ export default function ChatView({
   onOpenPreview,
   onRetryMessage,
   onDeleteMessage,
+  onContinueMessage,
+  resumeMap,
   onSuggestion,
 }: ChatViewProps) {
   const { t } = useTranslation();
@@ -42,7 +49,7 @@ export default function ChatView({
 
   const messages = useMemo(() => conversation?.messages ?? [], [conversation]);
 
-  // Design spec §2 (v1.1): among interrupted messages in one conversation,
+  // Design spec §2 (v1.2): among interrupted messages in one conversation,
   // only the MOST RECENT one shows the「内容已保留…」hint line; earlier ones
   // show the title only, to reduce noise.
   const lastInterruptedIdx = useMemo(
@@ -52,6 +59,16 @@ export default function ChatView({
       ),
     [messages],
   );
+
+  // B2: the「继续」entry hangs on interrupted bubbles and on failure blocks
+  // with no body — but only while this conversation is not already generating
+  // (one turn at a time; the entry reappears as soon as the turn settles).
+  const convId = conversation?.id ?? "";
+  const resumeTarget = resumeMap?.[convId];
+  const continuable = (m: Message): boolean =>
+    !isGenerating &&
+    m.role === "assistant" &&
+    (m.status === "interrupted" || (m.status === "error" && !m.content.trim()));
 
   const scrollToBottom = useCallback((smooth = false) => {
     const el = scrollRef.current;
@@ -141,6 +158,14 @@ export default function ChatView({
                           : undefined
                     }
                     onDelete={() => onDeleteMessage(conversation?.id ?? "", m.id)}
+                    onContinue={
+                      continuable(m)
+                        ? () => onContinueMessage?.(conversation?.id ?? "", m.id)
+                        : undefined
+                    }
+                    resumePrefix={
+                      resumeTarget?.messageId === m.id ? resumeTarget.prefix : undefined
+                    }
                   />
                 </div>
               );

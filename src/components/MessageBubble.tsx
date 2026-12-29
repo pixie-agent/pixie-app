@@ -32,6 +32,13 @@ interface MessageBubbleProps {
    *  passes true for the first interrupted message on screen (design spec §2:
    *  later ones show the title only, to reduce noise). */
   showHint?: boolean;
+  /** B2 一键继续: resume this interrupted / failed-empty bubble in place.
+   *  Provided only when the conversation is not already generating. */
+  onContinue?: () => void;
+  /** B2: present while THIS bubble is being resumed — content still equals
+   *  the seed prefix (no first token yet), showing the「正在接着写…」strip;
+   *  it disappears on the first streamed token. */
+  resumePrefix?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -284,6 +291,14 @@ function ProcessCard({
   const { t } = useTranslation();
   const tools = useMemo(() => message.tools ?? [], [message.tools]);
   const running = tools.some((s) => s.status === "running");
+  // B2 (spec §3.1): the turn broke off with steps still open. The head goes
+  // neutral-interrupted with the completed count; the open steps themselves
+  // freeze as「已中断」rows (no spinner, no red), and stay that way unless the
+  // model re-issues the work on resume — re-issued steps arrive as fresh
+  // running rows below and follow the normal flow.
+  const hasInterrupted = tools.some((s) => s.status === "interrupted");
+  const doneCount = tools.filter((s) => s.status === "done" || s.status === "error").length;
+  const interruptedHead = !running && hasInterrupted && message.status === "interrupted";
   const files = useMemo(() => filesTouched(tools), [tools]);
 
   // Steps start expanded so the user can follow along; collapse automatically
@@ -306,9 +321,11 @@ function ProcessCard({
   return (
     <div className="proc">
       <button className="proc-head" onClick={() => setOpen((v) => !v)}>
-        <span className={`pi${running ? "" : " done"}`}>
+        <span className={`pi${running ? "" : interruptedHead ? " interrupted" : " done"}`}>
           {running ? (
             <span className="st-spin" style={{ borderTopColor: "var(--accent)" }} />
+          ) : interruptedHead ? (
+            <InterruptedIcon />
           ) : (
             "✓"
           )}
@@ -316,7 +333,9 @@ function ProcessCard({
         <span className="proc-title">
           {running
             ? t("process.running")
-            : `${t("process.done", { n: tools.length })}${meta.length ? " · " + meta.join(" · ") : ""}`}
+            : interruptedHead
+              ? `${t("process.interrupted")} · ${t("process.interruptedDone", { n: doneCount })}`
+              : `${t("process.done", { n: tools.length })}${meta.length ? " · " + meta.join(" · ") : ""}`}
         </span>
         <span className="proc-chev">{open ? "▾" : "▸"}</span>
       </button>
@@ -358,6 +377,9 @@ function ProcessCard({
                 )}
                 {s.status === "error" && (
                   <span style={{ color: "var(--danger)", fontSize: 11, flexShrink: 0 }}>✕</span>
+                )}
+                {s.status === "interrupted" && (
+                  <span className="st-int">{t("process.stepInterrupted")}</span>
                 )}
               </div>
             ))}
@@ -490,17 +512,29 @@ function InterruptedIcon() {
   );
 }
 
-function MessageBubbleImpl({ message, basePath, onOpenPreview, onRetry, onDelete, showHint }: MessageBubbleProps) {
+function MessageBubbleImpl({ message, basePath, onOpenPreview, onRetry, onDelete, showHint, onContinue, resumePrefix }: MessageBubbleProps) {
   const { t } = useTranslation();
   const isUser = message.role === "user";
   const isStreaming = !isUser && message.status === "streaming";
   const isInterrupted = !isUser && message.status === "interrupted";
+  // B2: this bubble is being resumed and the first token has not landed yet —
+  // the fixed-height「正在接着写…」strip shows in place of the content change;
+  // it hides itself as soon as content grows past the seed prefix.
+  const isResuming =
+    !isUser &&
+    isStreaming &&
+    resumePrefix !== undefined &&
+    message.content === resumePrefix;
   // PO 口径 (2026-12-28 决议 #4): an interrupted reply with no body at all
   // uses the existing red error block — no「已中断（无内容）」variant. Load
   // settlement (lib/recovery.ts) already routes those to "error"; this keeps
   // the rule true at render time as well.
   const isError =
     message.status === "error" || (isInterrupted && !message.content);
+  // B2 (v1.2 追加①): the no-body failure block no longer falls back to the
+  // generic service-down wording — it says the reply broke off and points at
+  // 「继续」, whether it came from an interruption or a one-token failure.
+  const failureLine = message.failureText ?? t("modelError.interrupted");
   const codeTheme = useCodeTheme();
 
   const markdownComponents = useMemo(
@@ -638,7 +672,14 @@ function MessageBubbleImpl({ message, basePath, onOpenPreview, onRetry, onDelete
           {message.content ? (
             <span style={{ whiteSpace: "pre-wrap" }}>{message.content}</span>
           ) : (
-            t("errors.serviceDown")
+            <>
+              <span style={{ whiteSpace: "pre-wrap" }}>{failureLine}</span>
+              {onContinue && (
+                <button className="btn-continue" onClick={onContinue}>
+                  {t("recovery.continue")}
+                </button>
+              )}
+            </>
           )}
         </div>
       ) : (
@@ -653,6 +694,13 @@ function MessageBubbleImpl({ message, basePath, onOpenPreview, onRetry, onDelete
             </ReactMarkdown>
           </div>
 
+          {isResuming && (
+            <div className="resuming-strip">
+              <span className="st-spin" style={{ borderTopColor: "var(--accent)" }} />
+              <span>{t("recovery.resuming")}</span>
+            </div>
+          )}
+
           {isInterrupted && (
             <div className="interrupt-strip">
               <span className="ic"><InterruptedIcon /></span>
@@ -660,6 +708,11 @@ function MessageBubbleImpl({ message, basePath, onOpenPreview, onRetry, onDelete
                 {t("recovery.interruptedTitle")}
                 {showHint && <small>{t("recovery.interruptedHint")}</small>}
               </span>
+              {onContinue && (
+                <button className="btn-continue" onClick={onContinue}>
+                  {t("recovery.continue")}
+                </button>
+              )}
             </div>
           )}
         </>

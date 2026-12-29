@@ -54,6 +54,9 @@
   "process": {
     "running": "作業中…",
     "done": "完了 · {{n}}ステップ",
+    "interrupted": "処理が中断されました",
+    "stepInterrupted": "中断",
+    "interruptedDone": "{{n}}ステップ完了",
     "files": "関連ファイル {{n}}件",
     "seconds": "{{s}}秒",
     "details": "詳細を見る",
@@ -212,7 +215,7 @@
     "httpError": "モデルサービスがエラーを返しました。",
     "network": "モデルサービスに接続できません。ネットワークを確認して再試行してください。",
     "timeout": "モデルサービスが時間内に応答しませんでした。後でお試しください。",
-    "interrupted": "回答の途中で切断されました。再試行してください。",
+    "interrupted": "回答が途中で途切れました。「続き」で再開できます。",
     "suffixBoth": "（HTTP {{status}}：{{detail}}）",
     "suffixStatus": "（HTTP {{status}}）",
     "suffixDetail": "（{{detail}}）",

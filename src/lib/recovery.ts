@@ -13,19 +13,35 @@
 // all goes to the EXISTING "error" state (red error block) instead — no
 // separate「已中断（无内容）」presentation.
 
-import type { Conversation, Message } from "../types";
+import type { Conversation, Message, ToolStep } from "../types";
+
+/**
+ * Tool steps that were still "running" when the turn broke off can never
+ * finish: they stay visible but frozen, with the row-end「已中断」marker and
+ * no spinner (design spec §3.1, story B2). Completed steps are untouched.
+ */
+export function settleRunningTools(tools: ToolStep[] | undefined): ToolStep[] | undefined {
+  if (!tools?.some((t) => t.status === "running")) return tools;
+  return tools.map((t) => (t.status === "running" ? { ...t, status: "interrupted" } : t));
+}
 
 /**
  * Settle one conversation's messages: assistant messages still marked
  * "streaming"/"sending" become "interrupted" when they have partial content,
  * or "error" when nothing ever arrived (existing error-block presentation).
+ * Their still-running tool steps are settled too.
  */
 export function settleInterruptedMessages(messages: Message[]): Message[] {
   return messages.map((m) => {
     if (m.role !== "assistant" || (m.status !== "streaming" && m.status !== "sending")) {
       return m;
     }
-    return { ...m, status: m.content.trim() ? "interrupted" : "error" };
+    const tools = settleRunningTools(m.tools);
+    return {
+      ...m,
+      status: m.content.trim() ? "interrupted" : "error",
+      ...(tools !== m.tools ? { tools } : {}),
+    };
   });
 }
 

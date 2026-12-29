@@ -150,16 +150,27 @@ export function applyUsage(last: Message, usageEvent: ResponseUsage): MessageUsa
 
 /** 把一批流式增量打到目标会话最后一条 assistant 消息上。
  *  正文只在消息仍在途（status === "streaming"）时追加——终态后的批次内容
- *  会被丢弃，所以翻终态前必须先 flush（见 useChat stopGeneration）。 */
+ *  会被丢弃，所以翻终态前必须先 flush（见 useChat stopGeneration）。
+ *
+ *  `targetMessageId`（B2 续写）：续写期间流式事件必须落到被打断的原气泡上，
+ *  而不是最后一条消息——后面可能有更新的消息。找不到目标时批次被丢弃
+ *  （与「终态后到达」同一处理），绝不落到错误的消息上。 */
 export function applyStreamBatch(
   prev: Record<string, Conversation[]>,
   convId: string,
   batch: StreamBatch,
   indexRef: ConvIndexRef,
+  targetMessageId?: string,
 ): Record<string, Conversation[]> {
   return patchConversation(prev, convId, (conv) => {
     const msgs = [...conv.messages];
-    const last = msgs[msgs.length - 1];
+    let idx = msgs.length - 1;
+    if (targetMessageId !== undefined) {
+      const found = msgs.findIndex((m) => m.id === targetMessageId);
+      if (found < 0) return conv;
+      idx = found;
+    }
+    const last = msgs[idx];
     if (!last || last.role !== "assistant") return conv;
 
     let updated: Message = { ...last };
@@ -197,7 +208,7 @@ export function applyStreamBatch(
       updated = { ...updated, usage: applyUsage(updated, batch.usage) };
     }
 
-    msgs[msgs.length - 1] = updated;
+    msgs[idx] = updated;
     return { ...conv, messages: msgs, updatedAt: Date.now() };
   }, indexRef);
 }

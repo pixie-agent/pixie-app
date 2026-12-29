@@ -54,6 +54,9 @@
   "process": {
     "running": "Working…",
     "done": "Done · {{n}} steps",
+    "interrupted": "Processing interrupted",
+    "stepInterrupted": "Interrupted",
+    "interruptedDone": "{{n}} steps completed",
     "files": "{{n}} files involved",
     "seconds": "{{s}}s",
     "details": "View details",
@@ -212,7 +215,7 @@
     "httpError": "The model service returned an error.",
     "network": "Can't reach the model service — check your network and retry.",
     "timeout": "The model service didn't respond in time — try again later.",
-    "interrupted": "The reply was cut off mid-stream — please retry.",
+    "interrupted": "The reply was cut off — tap Continue to pick up.",
     "suffixBoth": " (HTTP {{status}}: {{detail}})",
     "suffixStatus": " (HTTP {{status}})",
     "suffixDetail": " ({{detail}})",

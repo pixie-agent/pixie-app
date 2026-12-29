@@ -768,6 +768,12 @@ select {
   font-weight: 600;
   cursor: pointer;
 }
+/* B2: the same button inside the red failure block — block layout there, so
+   it takes its own line, right-aligned. */
+.msg-err .btn-continue {
+  display: block;
+  margin: 10px 0 0 auto;
+}
 .btn-continue:active {
   background: var(--accent-strong);
 }
@@ -815,6 +821,11 @@ select {
   background: var(--success-weak);
   color: var(--success);
 }
+/* B2 (spec §3.1): the interrupted head — neutral, not red, no spinner. */
+.proc-head .pi.interrupted {
+  background: var(--surface-2);
+  color: var(--text-2);
+}
 .proc-head .proc-title {
   flex: 1;
   color: var(--text);
@@ -856,6 +867,17 @@ select {
 }
 .proc-step.error .si {
   color: var(--danger);
+}
+/* B2 (spec §3.1): a step the turn never finished freezes as「已中断」— same
+   neutral icon tile as done rows, no animation, no red. */
+.proc-step.interrupted .si {
+  color: var(--text-2);
+}
+.proc-step .st-int {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-3);
 }
 .proc-step.running {
   color: var(--text);
