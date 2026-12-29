@@ -23,7 +23,7 @@
   "welcome": {
     "title": "Pixie",
     "tagline": "Your AI workbench",
-    "sub": "Chat, edit files, run tasks — your AI service is set up automatically, so just start.",
+    "sub": "Chat, edit files, run tasks — just say what's on your mind.",
     "start": "Get started",
     "preparing": "Setting up AI service…"
   },
