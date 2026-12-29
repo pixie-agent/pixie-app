@@ -67,7 +67,7 @@ export function settleInterruptedConversations(
  * message is discarded), so an older failure with newer turns after it must
  * not offer the entry — that would delete the later conversation, the hidden
  * destruction the spec refuses to expose. Earlier failures keep only
- * copy/delete (plus B2's「继续」).
+ * copy/delete (story X likewise took「继续」off them).
  *
  * Returns the assistant message id to hang the entry on, or null when there
  * is no eligible target. The caller additionally gates on "the conversation
@@ -77,6 +77,37 @@ export function restartTargetMessage(messages: Message[]): string | null {
   const last = messages[messages.length - 1];
   if (!last || last.role !== "assistant") return null;
   if (last.status !== "interrupted" && last.status !== "error") return null;
+  return last.id;
+}
+
+/**
+ * B2 一键继续 (story X, 2026-12-30 PO 裁定): the「继续」entry hangs ONLY on
+ * an interrupted / failed-empty reply that is still the conversation's last
+ * message, and only while the conversation is not generating. Continuing an
+ * older bubble would silently cut the newer turns after it out of the
+ * engine's transcript (the engine's continue seed drops everything past the
+ * target turn; the UI keeps showing them), so the entry must not be offered
+ * there — earlier interrupted replies keep only copy/delete. The same
+ * "target must be last" shape the backend guards (run_turn_continue rejects
+ * such continues outright).
+ *
+ * Unlike [`restartTargetMessage`] the generating gate is a parameter: all
+ * three render conditions (last / nothing after it / not generating) live in
+ * this one pure function, so the render decision is testable end to end.
+ *
+ * Returns the assistant message id to hang the entry on, or null when there
+ * is no eligible target.
+ */
+export function continueTargetMessage(
+  messages: Message[],
+  isGenerating: boolean,
+): string | null {
+  if (isGenerating) return null;
+  const last = messages[messages.length - 1];
+  if (!last || last.role !== "assistant") return null;
+  if (last.status !== "interrupted" && !(last.status === "error" && !last.content.trim())) {
+    return null;
+  }
   return last.id;
 }
 

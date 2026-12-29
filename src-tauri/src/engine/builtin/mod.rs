@@ -954,11 +954,12 @@ impl BuiltinSession {
     ///
     /// Two shapes, depending on whether this session still holds the turn:
     /// - **Live session** (`base` found): the prompt is located in the
-    ///   transcript; everything after it is dropped except assistant messages
-    ///   that carried tool calls and their answers — the turn's real work —
-    ///   stopping at the first text-only assistant. Dangling tool calls are
-    ///   then dropped, and the streamed text is appended as a fresh
-    ///   assistant prefix.
+    ///   transcript; the transcript is cut at the end of the target turn —
+    ///   its completed tool work is kept, its own text tail is dropped (the
+    ///   fresh prefix replaces it), and dangling tool calls go. Everything
+    ///   past the turn goes with it: the UI deletes messages in its own view
+    ///   only and never tells the backend, so a continue re-aligns the
+    ///   transcript to what the user sees (story X).
     /// - **Cold session** (prompt not found — e.g. the process restarted and
     ///   the transcript was rebuilt empty): the turn is reconstructed from
     ///   what the frontend reports — the prompt, one assistant message with
@@ -980,38 +981,17 @@ impl BuiltinSession {
     ) -> usize {
         let history_len = self.session.messages.len();
 
-        let base = self.session.messages[search_from..]
-            .iter()
-            .rposition(|m| matches!(m, Message::User(u) if u.text_content() == prompt))
-            .map(|i| i + search_from);
-
-        if let Some(base) = base {
-            // Live session: walk forward from the prompt and keep only the
-            // turn's completed tool work — assistant messages that carried
-            // tool calls plus their answers — cutting at the first text-only
-            // assistant (its text is replaced by the fresh prefix, so a
-            // second continue after a failed one cannot stack the prefix
-            // twice) and dropping everything after it (e.g. newer turns).
+        if let Some(turn_end) = continue_turn_end(&self.session.messages, prompt, search_from) {
+            // Live session: cut the transcript at the end of the target turn.
+            // Only the turn's own tail goes — the text-only assistant whose
+            // text the fresh prefix replaces (so a second continue after a
+            // failed one cannot stack the prefix twice) — plus dangling tool
+            // calls. Everything past the turn goes with it: the UI deletes
+            // messages in its own view only (the backend is never told), so
+            // the continue re-aligns the transcript to the UI's view (story
+            // X) — turns the user no longer sees must not linger as context.
             let messages = &mut self.session.messages;
-            let mut idx = base + 1;
-            while idx < messages.len() {
-                match &messages[idx] {
-                    Message::Assistant(a)
-                        if a.content
-                            .iter()
-                            .any(|c| matches!(c, ContentBlock::ToolCall { .. })) =>
-                    {
-                        idx += 1;
-                        while idx < messages.len()
-                            && matches!(messages[idx], Message::ToolResult(_))
-                        {
-                            idx += 1;
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            messages.truncate(idx);
+            messages.truncate(turn_end);
             drop_dangling_tool_calls(messages);
         } else {
             // Cold session: reconstruct the turn from the frontend's report.
@@ -1026,6 +1006,41 @@ impl BuiltinSession {
 
         history_len
     }
+}
+
+/// Where a continue's target turn ends in the transcript, without touching
+/// it (the walk the live seed cut applies, extracted so the cut reads as one
+/// named step). The prompt is located from `search_from` up (an older
+/// turn may repeat the exact same prompt text), then the walk moves forward
+/// over the turn's completed tool work — assistant messages that carried
+/// tool calls plus their answers — and stops at the first text-only
+/// assistant: the turn's own reply, whose text a fresh prefix replaces.
+/// Returns that message's index (equal to the transcript length when the
+/// turn broke off before any text streamed), or `None` when the prompt is
+/// not in the transcript (cold shape: the turn is reconstructed from the
+/// frontend's report instead).
+fn continue_turn_end(messages: &[Message], prompt: &str, search_from: usize) -> Option<usize> {
+    let base = messages[search_from..]
+        .iter()
+        .rposition(|m| matches!(m, Message::User(u) if u.text_content() == prompt))
+        .map(|i| i + search_from)?;
+    let mut idx = base + 1;
+    while idx < messages.len() {
+        match &messages[idx] {
+            Message::Assistant(a)
+                if a.content
+                    .iter()
+                    .any(|c| matches!(c, ContentBlock::ToolCall { .. })) =>
+            {
+                idx += 1;
+                while idx < messages.len() && matches!(messages[idx], Message::ToolResult(_)) {
+                    idx += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    Some(idx)
 }
 
 /// Append the transcript pair completed tool steps map to: one assistant
@@ -3302,12 +3317,13 @@ mod tests {
     }
 
     /// Dangling tool calls (started, never answered) must not reach the
-    /// request, and everything after the partial reply — a later turn in this
-    /// test — is cut so the resume continues the interrupted turn, not the
-    /// newest one. A second continue cannot stack the prefix twice: the old
-    /// prefix text is replaced, not repeated.
+    /// request: the walk keeps only the turn's answered work. A second
+    /// continue cannot stack the prefix twice: the old prefix text is
+    /// replaced, not repeated. (Turns past the target are cut too — the
+    /// delete-alignment pin lives in
+    /// `continue_with_newer_turns_cuts_back_to_the_target_turn_and_succeeds`.)
     #[test]
-    fn continue_drops_dangling_calls_and_everything_after_the_partial_reply() {
+    fn continue_drops_dangling_calls_from_the_interrupted_turn() {
         let (_guard, _clean) = fresh();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -3315,16 +3331,8 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let mut rig = on_gateway_key(vec![Reply::Text(" again")], None).await;
-            let mut messages = interrupted_transcript(&["t1", "t2"], &["t1"], "partial");
-            // A later turn that must not leak into the resume request.
-            messages.push(Message::User(UserMessage::text("next q")));
-            messages.push(Message::Assistant(AssistantMessage {
-                content: vec![ContentBlock::Text {
-                    text: "next a".into(),
-                }],
-                ..AssistantMessage::empty()
-            }));
-            rig.session.session.messages = messages;
+            rig.session.session.messages =
+                interrupted_transcript(&["t1", "t2"], &["t1"], "partial");
 
             let (final_text, had_error, _events, _streamed) = rig
                 .continue_turn(
@@ -3351,6 +3359,65 @@ mod tests {
                 .filter(|b| b["type"] == "tool_use")
                 .count();
             assert_eq!(tool_uses, 1, "dangling tool call must be dropped");
+            assert_eq!(request_text(&seen.messages[3]), "partial");
+
+            rig.cleanup();
+        });
+    }
+
+    /// Story X (PO 裁定 2026-12-30 03:58): the UI deletes messages in its own
+    /// view only — the backend is never told, so the transcript keeps turns
+    /// the user no longer sees. A continue whose target has newer turns in
+    /// the transcript cuts them away and SUCCEEDS: the transcript ends up
+    /// aligned with the UI again. This pins the delete-alignment path — do
+    /// not re-add a rejection guard here (a guard turned this legitimate
+    /// continue into an error that only a process restart cleared).
+    #[test]
+    fn continue_with_newer_turns_cuts_back_to_the_target_turn_and_succeeds() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![Reply::Text(" again")], None).await;
+            let mut messages = interrupted_transcript(&["t1", "t2"], &["t1"], "partial");
+            // Turns the UI deleted while the backend transcript kept them.
+            messages.push(Message::User(UserMessage::text("next q")));
+            messages.push(Message::Assistant(AssistantMessage {
+                content: vec![ContentBlock::Text {
+                    text: "next a".into(),
+                }],
+                ..AssistantMessage::empty()
+            }));
+            rig.session.session.messages = messages;
+
+            let (final_text, had_error, _events, _streamed) = rig
+                .continue_turn(
+                    "hello",
+                    "partial",
+                    &[continued("t1", "{}", "a.txt", false)],
+                    &[],
+                )
+                .await;
+
+            assert_eq!(final_text, " again");
+            assert!(!had_error);
+
+            let seen = rig.next_request();
+            assert_eq!(
+                roles(&seen.messages),
+                vec!["user", "assistant", "user", "assistant"]
+            );
+            // The deleted turns never reach the request, and only the
+            // answered call stays — the dangling `t2` is dropped.
+            let tool_uses = seen.messages[1]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|b| b["type"] == "tool_use")
+                .count();
+            assert_eq!(tool_uses, 1, "dangling tool call must be dropped");
             let all_text = seen
                 .messages
                 .iter()
@@ -3359,13 +3426,26 @@ mod tests {
                 .join("|");
             assert!(
                 !all_text.contains("next q"),
-                "later turn leaked: {all_text}"
+                "deleted turn leaked: {all_text}"
             );
             assert!(
                 !all_text.contains("next a"),
-                "later turn leaked: {all_text}"
+                "deleted turn leaked: {all_text}"
             );
             assert_eq!(request_text(&seen.messages[3]), "partial");
+
+            // The transcript is re-aligned with the UI: prompt, answered tool
+            // work, the merged reply — the deleted turns are gone from the
+            // context too, not just from the request.
+            let transcript = rig.transcript();
+            assert_eq!(transcript.len(), 4);
+            assert!(matches!(&transcript[0], Message::User(u) if u.text_content() == "hello"));
+            assert!(matches!(&transcript[1], Message::Assistant(_)));
+            assert!(matches!(&transcript[2], Message::ToolResult(_)));
+            let Message::Assistant(a) = &transcript[3] else {
+                panic!("expected merged assistant message");
+            };
+            assert_eq!(a.text_content(), "partial again");
 
             rig.cleanup();
         });

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { Conversation, Message, PreviewRequest } from "../types";
-import { nearestUserBefore, restartTargetMessage } from "../lib/recovery";
+import type { Conversation, PreviewRequest } from "../types";
+import { nearestUserBefore, restartTargetMessage, continueTargetMessage } from "../lib/recovery";
 import MessageBubble from "./MessageBubble";
 
 interface ChatViewProps {
@@ -64,12 +64,13 @@ export default function ChatView({
   // B2: the「继续」entry hangs on interrupted bubbles and on failure blocks
   // with no body — but only while this conversation is not already generating
   // (one turn at a time; the entry reappears as soon as the turn settles).
+  // Story X (2026-12-30): ONLY the conversation's last message qualifies —
+  // continuing an older bubble would silently cut the newer turns after it
+  // out of the engine's transcript (the UI keeps showing them), so the entry
+  // is not offered there.「重新回答」keeps its own rules (restartTargetMessage).
   const convId = conversation?.id ?? "";
   const resumeTarget = resumeMap?.[convId];
-  const continuable = (m: Message): boolean =>
-    !isGenerating &&
-    m.role === "assistant" &&
-    (m.status === "interrupted" || (m.status === "error" && !m.content.trim()));
+  const continueId = continueTargetMessage(messages, isGenerating);
 
   // B3 重新回答 (design spec §2.1, PO decision e448): the degraded regenerate
   // entry hangs only on the most recent failed reply, and only while it is
@@ -172,7 +173,7 @@ export default function ChatView({
                     }
                     onDelete={() => onDeleteMessage(conversation?.id ?? "", m.id)}
                     onContinue={
-                      continuable(m)
+                      m.id === continueId
                         ? () => onContinueMessage?.(conversation?.id ?? "", m.id)
                         : undefined
                     }

@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import {
   settleInterruptedMessages,
   settleInterruptedConversations,
+  continueTargetMessage,
 } from "../src/lib/recovery.ts";
 
 const msg = (over) => ({
@@ -116,4 +117,88 @@ test("运行中占位消息（process.running 文案 + streaming）按口径同�
     msg({ content: "正在处理…", status: "streaming" }),
   ]);
   assert.equal(out[0].status, "interrupted");
+});
+
+// -------------------------------------------------------------------------
+// 故事 X（2026-12-30）：「继续」只挂在仍是最后一条的已中断回复上。
+// 缺陷机理：引擎续写 seed 从目标轮次往后截断（丢掉其后全部轮次），对非末条
+// 气泡点「继续」会让引擎转录与 UI 静默分叉——UI 还显示那些轮次，下次请求
+// 却缺了这段上下文。渲染条件整体收进 continueTargetMessage 纯函数：
+// 最后一条 + 无后续轮次 + 非生成中，三格各一测。
+// -------------------------------------------------------------------------
+
+test("X① 最后一条是已中断回复 → 给「继续」（返回它的 id）", () => {
+  const messages = [
+    msg({ role: "user", content: "帮我整理这份纪要", status: "done" }),
+    msg({ content: "好的，第一章……", status: "interrupted" }),
+  ];
+  assert.equal(continueTargetMessage(messages, false), messages[1].id);
+});
+
+test("X② 已中断回复后面还有任意轮次 → 不给「继续」（null）", () => {
+  // 后面是用户追问
+  const withUserAfter = [
+    msg({ role: "user", content: "第一问", status: "done" }),
+    msg({ content: "半截回答", status: "interrupted" }),
+    msg({ role: "user", content: "第二问", status: "done" }),
+  ];
+  assert.equal(continueTargetMessage(withUserAfter, false), null);
+  // 后面是另一轮 assistant 回复（含 done 的）
+  const withAssistantAfter = [
+    msg({ role: "user", content: "第一问", status: "done" }),
+    msg({ content: "半截回答", status: "interrupted" }),
+    msg({ role: "user", content: "第二问", status: "done" }),
+    msg({ content: "完整回答", status: "done" }),
+  ];
+  assert.equal(continueTargetMessage(withAssistantAfter, false), null);
+  // 两个已中断回复：入口只挂最新的那个——渲染按 id 等值匹配、最多命中一个
+  // 气泡，更早的自动失去「继续」（这正是故事 X 的行为收窄）
+  const earlierInterrupted = [
+    msg({ role: "user", content: "第一问", status: "done" }),
+    msg({ content: "第一答半截", status: "interrupted" }),
+    msg({ role: "user", content: "第二问", status: "done" }),
+    msg({ content: "第二答半截", status: "interrupted" }),
+  ];
+  assert.equal(continueTargetMessage(earlierInterrupted, false), earlierInterrupted[3].id);
+});
+
+test("X③ 生成中 → 不给「继续」（null）", () => {
+  const messages = [
+    msg({ role: "user", content: "问", status: "done" }),
+    msg({ content: "半截回答", status: "interrupted" }),
+  ];
+  assert.equal(continueTargetMessage(messages, true), null);
+});
+
+test("X 边界：空正文 error 收尾仍是最后一条 → 给「继续」；带正文 error 不给", () => {
+  const emptyError = [
+    msg({ role: "user", content: "问", status: "done" }),
+    msg({ content: "", status: "error" }),
+  ];
+  assert.equal(continueTargetMessage(emptyError, false), emptyError[1].id);
+  const failedWithError = [
+    msg({ role: "user", content: "问", status: "done" }),
+    msg({ content: "有一段正文", status: "error" }),
+  ];
+  assert.equal(continueTargetMessage(failedWithError, false), null);
+});
+
+test("X 边界：最后一条不是可续写形状（done/error带正文/user/空会话）→ null", () => {
+  assert.equal(
+    continueTargetMessage([msg({ role: "user", content: "问", status: "done" })], false),
+    null,
+    "最后一条是用户消息",
+  );
+  assert.equal(
+    continueTargetMessage(
+      [
+        msg({ role: "user", content: "问", status: "done" }),
+        msg({ content: "答完了", status: "done" }),
+      ],
+      false,
+    ),
+    null,
+    "最后一条已完成",
+  );
+  assert.equal(continueTargetMessage([], false), null, "空会话");
 });
