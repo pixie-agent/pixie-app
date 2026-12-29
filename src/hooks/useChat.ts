@@ -31,6 +31,7 @@ import { describeModelFailure, modelNotConfigured, type ModelFailure } from "../
 import {
   generationTracker,
   interruptedStatusFor,
+  lateErrorIsSettleEcho,
   requestNotificationPermissionOnce,
   terminalContentBackfillable,
   terminalEventPatchable,
@@ -752,9 +753,24 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
         // turn that into a "done" message (partial text shown as complete).
         turnErroredConvIds.add(err.conversation_id);
         flushStreamBatches(err.conversation_id);
-        // Worded here rather than by the backend, so it is in the user's
-        // language and says what they can do about it.
-        setError(describeModelFailure(err));
+        // 归位来源分类（settle-banner-fix，R1）：归位（看门狗/预算/划任务）切流
+        // 后的晚到 agent-error 是归位的必然回声，不是真失败——不再弹「回答中途
+        // 断了，请重试。」红横幅（QA R6b/R6c/A-10a 实测：它与消息框「内容已保留，
+        // 点继续接着写」语义相反，横幅重试还会引导用户丢掉已生成内容）。判据与
+        // 下面缺陷③的消息状态守卫同源：最后一条消息已被终态收口（非在途）即为
+        // 回声；在途仍是真失败，照常弹横幅（R3：不吞真错误）。
+        const echoWsId = findWorkspaceForConversation(
+          allConversationsRef.current, err.conversation_id, convIndexRef,
+        );
+        const echoConv = echoWsId
+          ? allConversationsRef.current[echoWsId]?.find((c) => c.id === err.conversation_id)
+          : undefined;
+        const echoLast = echoConv?.messages[echoConv.messages.length - 1];
+        if (!lateErrorIsSettleEcho(echoLast?.role, echoLast?.status)) {
+          // Worded here rather than by the backend, so it is in the user's
+          // language and says what they can do about it.
+          setError(describeModelFailure(err));
+        }
         setAllConversations((prev) =>
           patchConversation(prev, err.conversation_id, (conv) => {
             const msgs = [...conv.messages];
