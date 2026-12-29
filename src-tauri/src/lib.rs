@@ -2089,7 +2089,13 @@ mod tests {
         assert_eq!(entries[0].workspace_id, "/ws");
         assert_eq!(entries[1].workspace_id, "/ws");
         assert_eq!(entries[0].conversation["title"], "conv a");
-        assert_eq!(entries[0].conversation["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            entries[0].conversation["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     // ---- S4 缺陷②：形状不对的会话整行丢弃 ----
@@ -2102,7 +2108,10 @@ mod tests {
             "\"messages\":\"nope\",\"x\":[{\"id\":\"m1\"",
         );
         let entries = parse_history_content(&line);
-        assert!(entries.is_empty(), "messages must be an array or the session drops");
+        assert!(
+            entries.is_empty(),
+            "messages must be an array or the session drops"
+        );
     }
 
     #[test]
