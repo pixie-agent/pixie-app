@@ -90,39 +90,30 @@ corepack pnpm tauri android build --apk --target aarch64
 
 - **出包只走 Tauri CLI 的标准流程**（`pnpm tauri android build …`）。
 - **为跑单测打的桩文件，出包前必须撤掉**：出包前 `git status` 必须干净。
-- **新 worktree 的 `gen/android` 缺不入库的生成文件，出包前要让 tauri 的构建脚本重新生成**：
-  `generated/` 下的 Kotlin 文件全部不入库。`TauriActivity.kt` 由 tauri crate 的 build.rs
-  在 **Rust 编译期**从模板渲染写入（`…/tauri-2.11.5/build.rs:292-320`，模板在
-  `…/tauri-2.11.5/mobile/android-codegen/TauriActivity.kt`，输出目录 =
-  `WRY_ANDROID_KOTLIN_FILES_OUT_DIR`）；同一段脚本还会把官方 keep 规则渲染成
-  `app/proguard-tauri.pro`（build.rs:324-333，`app/.gitignore` 本来就列了它，由
-  `app/build.gradle.kts` 的 `fileTree(".") { include("**/*.pro") }` 自动吃进）。两段都
-  有环境变量门控（`WRY_ANDROID_KOTLIN_FILES_OUT_DIR` / `TAURI_ANDROID_PROJECT_PATH`），
-  变量缺失时**静默跳过**。干净 worktree 直接出包会在 `:app:compileUniversalReleaseKotlin`
-  死于 `Unresolved reference 'TauriActivity'`（2026-12-29 实测，1m24s 即败）。
-- **release 包一启动就崩，R8 删了 `getPluginManager`——根因已查清（2026-12-29 实测）**。
-  特征链：装上启动秒退无 UI；logcat `PluginInitialization(…, "jni error: Java exception
-  was thrown")` panic + `NoSuchMethodError: … getPluginManager` + SIGABRT "crashed
-  quickly"。官方本来为这个方法专门写了 keep 规则（`tauri-2.11.5/mobile/proguard-tauri.pro`
-  模板，`-keep class <包名>.TauriActivity { public app.tauri.plugin.PluginManager
-  getPluginManager(); }`，由 build.rs 在构建期渲染成 `app/proguard-tauri.pro`）——**本地
-  出的包缺了这个文件，R8 才删的方法**。根因（全部量到，文件/行号见括号）：
-  共享 `CARGO_TARGET_DIR`（指向另一工作区的热 target）→ tauri 的 build script 指纹已
-  满足不再重跑（指纹声明的两个监视路径：registry 的 android-codegen 目录
-  build.rs:304、**上一个工作区**的 `generated/TauriActivity.kt` build.rs:320——实锤在
-  `target/aarch64-linux-android/release/build/tauri/*/run/stdout` 第 8-9 行，脚本运行
-  目录 mtime 12-28 10:48 vs 库指纹 mtime 12-29 09:38）→ `app/proguard-tauri.pro` 与
-  `generated/TauriActivity.kt` 都没写进新工作区 → 前者缺失导致 R8 删方法（崩溃），后者
-  缺失导致 Kotlin 编译失败（1m24s 那次）。wry 的 build.rs 没这个问题：它声明了
-  `rerun-if-env-changed`（wry-0.55.1/build.rs:20-22），环境变量一换就重跑，所以 wry 的
-  9 个文件每次都补。CI/GitHub 永不崩：全新检出的 `generated/` 不存在 → 指纹声明的路径
-  缺失 → 脚本必重跑 → 两个文件每次都重新生成（诊断 run 52438630345 的包无任何 keep
-  规则、dex 里有该方法）。手抄进工作区的那份 `TauriActivity.kt` 内容与模板渲染结果
-  逐字节相同（已 diff），**内容无罪；`cp` 掩盖了缺文件的表象，没解决 `proguard-tauri.pro`
-  缺失**。本地要出这类包必须让脚本重跑（不共享 target，或清 tauri 的 build-script
-  指纹），出包前核验 `app/proguard-tauri.pro` 存在且含 `getPluginManager` 规则、
-  `usage.txt` 里没有该方法。e542189 的 `-keep class com.pixie.app.** { *; }` 是绕过，
-  标准构建不需要，不往上并。
-- **在本地出包流程按上述修复并复测通过之前，测试包只从 GitHub 标准流程出**（照
-  `story-g-gh-testbuild` 分支上诊断 workflow 的做法）；这些 worktree 本地出的 release
-  包不发给任何人，包括主人。
+- **worktree 之间不要共用 `CARGO_TARGET_DIR`（2026-12-29 实测）**。`gen/android` 下有
+  两样文件不入库，由 tauri crate 的 `build.rs` 在编 Rust 时生成
+  （`tauri-2.11.5/build.rs:292-333`）：`app/src/main/java/<包>/generated/TauriActivity.kt`，
+  和 `app/proguard-tauri.pro`。后者的正文是一条官方 keep 规则，
+  `-keep class <包>.TauriActivity { public app.tauri.plugin.PluginManager getPluginManager(); }`；
+  `app/build.gradle.kts` 会把 app 目录下所有 `.pro` 收进去，`app/.gitignore` 里列了它。
+  这个脚本只把两个路径登记为输入（模板目录，和上次写出的那个 `TauriActivity.kt` 的
+  绝对路径），没有登记 `WRY_ANDROID_KOTLIN_FILES_OUT_DIR` 和
+  `TAURI_ANDROID_PROJECT_PATH`。所以一个新 worktree 借用另一个工作区的 target 时，
+  cargo 认为脚本不用重跑，这两个文件都不会写到新 worktree 里：Kotlin 编译先报
+  `Unresolved reference 'TauriActivity'`（实测，1 分 24 秒即败）；只补 Kotlin 文件的话
+  编译能过，但 release 包缺这条 keep 规则，R8 把只被 JNI 按名字调用的
+  `getPluginManager` 删掉，一启动就崩（`NoSuchMethodError`，`usage.txt` 里有这个方法；
+  崩溃特征：装上启动秒退无 UI，logcat 有 `PluginInitialization(…, "jni error: Java
+  exception was thrown")` panic 和 SIGABRT "crashed quickly"）。wry 写的同类文件没有
+  这个问题，它声明了 `rerun-if-env-changed`（`wry-0.55.1/build.rs:20-22`）。用自己
+  target 的干净 worktree 不会出这个问题。GitHub 的全新检出也不会：被登记的那个文件
+  不存在，按 cargo 的处理规则脚本每次都重跑（这一条是按规则推断的，和两次 GitHub 出的
+  包里这个方法都在一致）。
+- **本地出包前核两样**：`src-tauri/gen/android/app/src/main/java/<包>/generated/TauriActivity.kt`
+  在；`src-tauri/gen/android/app/proguard-tauri.pro` 在且含 `getPluginManager`。缺了就
+  停下，查 target 是不是共用的；不要只补 Kotlin 文件，也不要往 `proguard-rules.pro` 加
+  `-keep` 兜底，标准构建不需要它。
+- **本地出包流程按上面修好、重新出一次包验证通过之前，测试包只从 GitHub 的标准流程出**：
+  照 `.github/workflows/android-release.yml` 的构建步骤，只在构建那一步设这两个变量，
+  产物只作为 Actions 产物取用，不打标签、不发 Release。这些 worktree 在本地出的
+  release 包不发给任何人。
