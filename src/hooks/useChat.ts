@@ -892,8 +892,18 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
             const last = msgs[msgs.length - 1];
             // 缺陷③终态守卫：归位（interrupted）后的晚到 agent-error（如断流）
             // 不把「已中断+内容保留」冲成错误块；在途消息照常结算为失败。
+            // B3（spec §5 第 1 行）：普通发送的失败按正文分流——有部分正文
+            // 按「已中断」呈现（中断条+「继续」），没正文才落错误块；在跑的
+            // 工具步骤一并冻结，失败原因写进 failureText（与 B2 续写失败路
+            // 同口径）。
             if (last && last.role === "assistant" && terminalEventPatchable(last.status)) {
-              msgs[msgs.length - 1] = { ...last, status: "error" };
+              const tools = settleRunningTools(last.tools);
+              msgs[msgs.length - 1] = {
+                ...last,
+                status: interruptedStatusFor(last.content),
+                failureText: describeModelFailure(err).text,
+                ...(tools !== last.tools ? { tools } : {}),
+              };
             }
             return { ...conv, messages: msgs };
           }, convIndexRef),
@@ -1265,8 +1275,17 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
             const last = msgs[msgs.length - 1];
             // 缺陷③终态守卫：归位（interrupted）后 invoke 才失败的情况不再把
             // 消息翻成错误块；在途消息（发起失败的 sending）照常结算。
+            // B3（spec §5 第 1/2 行）：按正文分流——有部分正文按「已中断」
+            // 呈现，没正文落错误块且块内写明具体原因（此前只上顶部横幅）；
+            // 在跑的工具步骤一并冻结（与 agent-error 路同口径）。
             if (last && last.role === "assistant" && terminalEventPatchable(last.status)) {
-              msgs[msgs.length - 1] = { ...last, status: "error" };
+              const tools = settleRunningTools(last.tools);
+              msgs[msgs.length - 1] = {
+                ...last,
+                status: interruptedStatusFor(last.content),
+                failureText: failure.text,
+                ...(tools !== last.tools ? { tools } : {}),
+              };
             }
             return { ...conv, messages: msgs };
           }, convIndexRef),
