@@ -81,6 +81,12 @@ class GenerationForegroundService : Service() {
 
     /** 服务 → WebView 事件（归位/通知停止）经 MainActivity 持有的 WebView 转发。 */
     private var instance: GenerationForegroundService? = null
+
+    /** 故事 R：当前是否有生成中的回合。直接读运行中服务实例的生成计数（companion 可读同类
+     *  实例私有成员）——该计数即前端 begin/finish 的跟踪态（generationTracking → 本服务
+     *  ACTION_START/STOP），不引入新的状态源。服务未运行（instance 为 null）视为无生成。 */
+    val isGenerating: Boolean
+      get() = (instance?.generations?.get() ?: 0) > 0
   }
 
   private val generations = AtomicInteger(0)

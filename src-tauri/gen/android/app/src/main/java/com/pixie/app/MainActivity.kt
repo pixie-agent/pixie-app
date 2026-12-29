@@ -38,7 +38,7 @@ import java.io.File
  * 返回键：在 onWebViewCreate 里注册自己的 OnBackPressedCallback——注册晚于 wry 的（wry 在 setWebView
  * 里注册），同一次派发里 dispatcher 只调最后注册的那个。先问网页（window.__pixieRemoteBackHook，
  * 远程办公覆盖层挂的）：返回 true 表示已处理（先退全屏、再关远程层）；没处理才按 wry 的默认行为
- * （能后退就后退，否则退出 Activity）。
+ * （能后退就后退；不能后退时，生成中回桌面保活（故事 R），否则退出 Activity）。
  */
 class MainActivity : TauriActivity() {
   companion object {
@@ -136,6 +136,7 @@ class MainActivity : TauriActivity() {
       override fun handleOnBackPressed() {
         val w = webView
         if (w == null) {
+          // WebView 未建成的退化路径（极罕见）：维持原样退出——故事 R 的生成中保活不覆盖此分支。
           finish()
           return
         }
@@ -143,9 +144,17 @@ class MainActivity : TauriActivity() {
           "(function(){ try { if (typeof window.__pixieRemoteBackHook === 'function' && window.__pixieRemoteBackHook()) return 'handled'; } catch (e) {} return 'default'; })()"
         ) { result ->
           if (result != null && result.contains("handled")) return@evaluateJavascript
-          // 默认行为（与 wry 的 WryActivity 相同）：能后退就后退，否则退出。
+          // 默认行为（与 wry 的 WryActivity 相同）：能后退就后退。
           runOnUiThread {
-            if (w.canGoBack()) w.goBack() else finish()
+            if (w.canGoBack()) {
+              w.goBack()
+            } else if (GenerationForegroundService.isGenerating) {
+              // 故事 R：生成中回桌面而不退出——与 HOME 同落点（onStop 不 finish，进程存活、
+              // 回复续流）；onStop → 服务 onMainActivityStopped 会自动重挂通知并启动看门狗。
+              moveTaskToBack(true)
+            } else {
+              finish()
+            }
           }
         }
       }
