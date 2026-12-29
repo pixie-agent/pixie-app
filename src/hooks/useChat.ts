@@ -49,6 +49,7 @@ import {
   terminalEventPatchable,
 } from "../lib/generationTracking";
 import { settleInterruptedConversations, settleRunningTools } from "../lib/recovery";
+import { mergeScheduledRun } from "../lib/scheduledRunMerge";
 import {
   applyStreamBatch,
   emptyStreamBatch,
@@ -1696,10 +1697,23 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
       ],
     };
     const wsId = run.workspace;
+    // 故事 T：替换判定提纯到 lib/scheduledRunMerge——同 id 会话只有「未动
+    // 过的占位卡」（≤2 条、assistant 停在 streaming/interrupted、标题没改）
+    // 才整体替换或前插；用户续聊过或改过标题的一律原样保留（不替换、不
+    // 置顶、不改标题）。启动重浮每次都会对每条历史 run 走到这里（投影
+    // effect 首轮在空数组上 prime seenRunIds），保留路径是 T2 的主体。
+    const snapshot = mergeScheduledRun(allConversationsRef.current[wsId] ?? [], conv);
+    if (!snapshot.merged) {
+      // 保留路径：一个 state 写都不发（含生成游标——此刻该会话若真有在途
+      // 生成，游标属于用户的发送，不能被投影清掉）。updater 里的重算是
+      // 防双读滞后的保险：ref 只会滞后成更旧的占位卡形态，偏差方向只可能
+      // 是「今天也会清游标」的那边，无回归。
+      return;
+    }
     setAllConversations((prev) => {
-      const list = prev[wsId] ?? [];
-      const without = list.filter((c) => c.id !== conv.id);
-      return { ...prev, [wsId]: [conv, ...without] };
+      const merged = mergeScheduledRun(prev[wsId] ?? [], conv);
+      if (!merged.merged) return prev;
+      return { ...prev, [wsId]: merged.list };
     });
     setGeneratingIds((prev) => {
       const next = new Set(prev);
