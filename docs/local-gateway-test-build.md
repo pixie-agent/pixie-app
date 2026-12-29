@@ -102,5 +102,7 @@ corepack pnpm tauri android build --apk --target aarch64
   panic + `NoSuchMethodError: … getPluginManager` + SIGABRT "crashed quickly"。该方法
   只被 Rust 侧 JNI 按名调用、Kotlin/Java 零引用，release 的 R8（minify 开）视作死代码删——
   铁证在 `app/build/outputs/mapping/universalRelease/usage.txt` 里 grep 方法名。为什么同
-  模板 CI 出的 v0.1.7 没删：**原因待查**（标准构建是否同样删除在用 GitHub 诊断构建实证；
-  实证前不要给 `gen/android/app/proguard-rules.pro` 加 `-keep` 兜底并往上游并）。
+  模板 CI 出的 v0.1.7 没删、本地删：**原因待查**——与仓库内容无关（tracked gen 文件与
+  原版 CLI 输出字节同），分歧在本地构建环境。2026-12-29 GitHub 标准流程诊断包实证：
+  **标准构建不删该方法**（不带任何 keep 规则的 release 包，解包 dex 里有它），所以不要给
+  `gen/android/app/proguard-rules.pro` 加 `-keep` 兜底并往上游并。
