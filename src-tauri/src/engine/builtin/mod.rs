@@ -3263,11 +3263,27 @@ mod tests {
             assert!(api_error_of(&events).is_some());
             assert!(!is_final(&events));
 
-            // The transcript is byte-for-byte what it was before the attempt.
+            // The rollback restores the transcript's shape — the same
+            // messages by role and content — but not the same message
+            // objects: the live path replaces the partial prefix with a
+            // freshly pushed assistant, and the rollback truncate keeps it
+            // (seeding never grows the transcript past its pre-attempt
+            // length). That object's timestamp is wall-clock metadata taken
+            // at push time and never reaches the model, so byte-for-byte
+            // equality races the millisecond clock and flakes whenever the
+            // fixture build and the prefix push straddle a boundary (seen on
+            // CI run 52576541469). Compare with the volatile timestamp
+            // ignored; everything else (role, content, tool ids, usage,
+            // stop reason) still matches exactly.
             assert_eq!(rig.transcript().len(), before.len());
             for (got, want) in rig.transcript().iter().zip(&before) {
-                let got = serde_json::to_value(got).unwrap();
-                let want = serde_json::to_value(want).unwrap();
+                let mut got = serde_json::to_value(got).unwrap();
+                let mut want = serde_json::to_value(want).unwrap();
+                for value in [&mut got, &mut want] {
+                    if let serde_json::Value::Object(fields) = value {
+                        fields.remove("timestamp");
+                    }
+                }
                 assert_eq!(got, want);
             }
 
