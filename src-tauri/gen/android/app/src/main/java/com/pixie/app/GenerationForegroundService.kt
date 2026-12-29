@@ -204,7 +204,13 @@ class GenerationForegroundService : Service() {
 
   private fun updateNotificationText() {
     if (!notificationShowing) return
-    NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, buildNotification())
+    // 厂商 ROM 通知异常不拖垮前台服务：降级与 startForeground 失败同一条路——
+    // 服务照常跑，这一条通知放弃；不重试、不提示用户。
+    try {
+      NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, buildNotification())
+    } catch (e: Exception) {
+      android.util.Log.w("GenerationFGS", "notify failed: ${e.javaClass.simpleName}: ${e.message}")
+    }
   }
 
   private fun buildNotification(): Notification {
