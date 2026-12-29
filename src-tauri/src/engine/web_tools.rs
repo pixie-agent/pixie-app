@@ -332,15 +332,12 @@ static FETCH_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 /// Run `fut` under the tool's cancellation token and a deadline. Timing out
 /// is a mapped failure (the caller words it); cancellation stays a plain
 /// "aborted" like every other tool.
-async fn with_deadline<F>(
+async fn with_deadline<T>(
     cancel: CancellationToken,
     secs: u64,
-    fut: F,
+    fut: impl Future<Output = anyhow::Result<T>>,
     timeout_error: impl FnOnce() -> anyhow::Error,
-) -> anyhow::Result<F::Output>
-where
-    F: Future,
-{
+) -> anyhow::Result<T> {
     tokio::select! {
         _ = cancel.cancelled() => Err(anyhow::anyhow!("tool call aborted")),
         res = fut => res,
