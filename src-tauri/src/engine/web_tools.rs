@@ -233,9 +233,10 @@ fn is_private_ip(ip: IpAddr) -> bool {
 
 /// Whether a concrete IP may be fetched. Split from [`is_private_ip`] so the
 /// debug-hook logic is testable in both builds (see the tripwire note in the
-/// tests).
+/// tests). The hook lifts the deny list for exactly one address (10.0.2.2,
+/// debug builds only); everything else must clear the deny list on its own.
 fn host_ip_allowed(ip: IpAddr) -> bool {
-    !emulator_debug_allow(FAKE_GATEWAY_BUILD, ip) && !is_private_ip(ip)
+    emulator_debug_allow(FAKE_GATEWAY_BUILD, ip) || !is_private_ip(ip)
 }
 
 /// Outcome of screening a fetch target's host string (no DNS involved yet).
