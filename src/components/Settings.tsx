@@ -18,10 +18,14 @@ import {
   readGatewayKeyForCopy,
   reissueGatewayModel,
   subscribeGateway,
-  GATEWAY_PORTAL_URL,
   type GatewayQuota,
 } from "../lib/gateway";
 import type { ThemeSetting } from "../lib/storage";
+import {
+  androidGenerationBridge,
+  isNotificationPermissionGranted,
+  openNotificationSettings,
+} from "../lib/generationTracking";
 import { SUPPORTED_LANGUAGES, LANGUAGE_NAMES } from "../i18n";
 import i18n from "../i18n";
 
@@ -118,6 +122,18 @@ export default function Settings({
   const [customExpanded, setCustomExpanded] = useState(false);
   const [lang, setLang] = useState(() => (localStorage.getItem("i18nextLng") ? i18n.language : "system"));
 
+  // --- 故事 A：生成期间的通知（Android 专用行，其余平台不渲染） ---
+  const [notifRowVisible] = useState(() => androidGenerationBridge() != null);
+  const [notifGranted, setNotifGranted] = useState(() => isNotificationPermissionGranted());
+  useEffect(() => {
+    if (!notifRowVisible) return;
+    const refresh = () => setNotifGranted(isNotificationPermissionGranted());
+    refresh();
+    // 从系统设置页返回时刷新授权状态（WebView 重新可见即触发）
+    document.addEventListener("visibilitychange", refresh);
+    return () => document.removeEventListener("visibilitychange", refresh);
+  }, [notifRowVisible]);
+
   useEffect(() => {
     getVersion().then(setAppVersion).catch(() => setAppVersion(""));
   }, []);
@@ -210,7 +226,9 @@ export default function Settings({
   };
 
   const handleOpenPortal = () => {
-    const url = gateway?.portalUrl || GATEWAY_PORTAL_URL;
+    // portal 地址只来自后端状态（debug 包内是占位地址，不内置生产常量）。
+    const url = gateway?.portalUrl;
+    if (!url) return;
     void open(url).catch(() => {
       window.open(url, "_blank", "noopener,noreferrer");
     });
@@ -560,6 +578,25 @@ export default function Settings({
             ))}
           </select>
         </div>
+        {notifRowVisible && (
+          <button
+            className="srow"
+            style={{ alignItems: "center" }}
+            onClick={openNotificationSettings}
+          >
+            <span className="si">🔔</span>
+            <span
+              className="slabel"
+              style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 2 }}
+            >
+              {t("settings.notifRowTitle")}
+              <span style={{ fontSize: 12, color: notifGranted ? "var(--text-3)" : "var(--warning)", fontWeight: 400, textAlign: "left" }}>
+                {notifGranted ? t("settings.notifRowSub") : t("settings.notifRowSubOff")}
+              </span>
+            </span>
+            <span className="chevron">▸</span>
+          </button>
+        )}
       </div>
 
       <div className="seclabel">{t("settings.groupAbout")}</div>

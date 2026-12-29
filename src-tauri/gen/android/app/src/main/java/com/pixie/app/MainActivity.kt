@@ -3,6 +3,8 @@ package com.pixie.app
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -39,6 +41,20 @@ import java.io.File
  * （能后退就后退，否则退出 Activity）。
  */
 class MainActivity : TauriActivity() {
+  companion object {
+    private const val NOTIF_PERMISSION_REQUEST_CODE = 4201
+
+    /** 故事 A：服务 → WebView 的事件通道。GenerationForegroundService 需要把
+     *  归位/通知停止事件递给前端时经这里 evaluateJavascript（调用方须已在主线程，
+     *  服务侧已先经 mainHandler.post）。WebView 销毁后置 null，事件自然丢弃。 */
+    @Volatile
+    private var currentWebView: WebView? = null
+
+    fun dispatchToWebView(js: String) {
+      currentWebView?.evaluateJavascript(js, null)
+    }
+  }
+
   private var webView: WebView? = null
   private var backCallback: OnBackPressedCallback? = null
 
@@ -72,8 +88,24 @@ class MainActivity : TauriActivity() {
 
   override fun onWebViewCreate(webView: WebView) {
     this.webView = webView
+    currentWebView = webView
     webView.addJavascriptInterface(PixieBridge(this), "PixieAndroid")
     installBackHandler()
+  }
+
+  override fun onStart() {
+    super.onStart()
+    GenerationForegroundService.onMainActivityStarted()
+  }
+
+  override fun onStop() {
+    super.onStop()
+    GenerationForegroundService.onMainActivityStopped()
+  }
+
+  override fun onDestroy() {
+    currentWebView = null
+    super.onDestroy()
   }
 
   override fun onResume() {
@@ -278,6 +310,84 @@ class MainActivity : TauriActivity() {
     fun exitImmersive() {
       mainHandler.post {
         activity.immersiveController()?.show(WindowInsetsCompat.Type.systemBars())
+      }
+    }
+
+    // ---- 故事 A：生成期间后台保活（GenerationForegroundService）+ 通知权限 ----
+    //
+    // startGenerationTracking 由前端在发起回复时调用（此时应用必在前台，满足 FGS 后台启动限制）；
+    // stopGenerationTracking 在回复结束（done/error/手动停止）时调用。服务内部按计数器支持并发生成。
+    // payload 为 JSON：{ channelName, title, text, stopLabel }——文案由前端按当前 i18n 语言给出，
+    // 服务在缺省时用中文兜底。
+
+    @JavascriptInterface
+    fun startGenerationTracking(payload: String) {
+      val intent = Intent(activity, GenerationForegroundService::class.java)
+        .setAction(GenerationForegroundService.ACTION_START)
+      intent.putExtra("payload", payload)
+      androidx.core.content.ContextCompat.startForegroundService(activity, intent)
+    }
+
+    @JavascriptInterface
+    fun stopGenerationTracking() {
+      try {
+        // 保活服务运行期间应用不属于后台状态，startService 不会触发后台限制；
+        // 时序缝隙里失败也无妨（看门狗/预算兜底会收摊），静默即可。
+        activity.startService(
+          Intent(activity, GenerationForegroundService::class.java)
+            .setAction(GenerationForegroundService.ACTION_STOP),
+        )
+      } catch (ignored: Exception) {
+      }
+    }
+
+    /** Android 13+ 首次发起回复时请求通知权限（系统弹窗，无自定义前置说明层）。 */
+    @JavascriptInterface
+    fun requestNotificationPermission() {
+      mainHandler.post {
+        if (Build.VERSION.SDK_INT >= 33) {
+          androidx.core.app.ActivityCompat.requestPermissions(
+            activity,
+            arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+            NOTIF_PERMISSION_REQUEST_CODE,
+          )
+        }
+        // < 13 无此运行时权限：无需请求（通知开关在系统设置里，isNotificationPermissionGranted 已覆盖）。
+      }
+    }
+
+    /** 通知权限是否已授权（Android 13+ 查运行时权限；更低版本查系统通知开关）。 */
+    @JavascriptInterface
+    fun isNotificationPermissionGranted(): Boolean {
+      return if (Build.VERSION.SDK_INT >= 33) {
+        androidx.core.content.ContextCompat.checkSelfPermission(
+          activity, android.Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+      } else {
+        androidx.core.app.NotificationManagerCompat.from(activity).areNotificationsEnabled()
+      }
+    }
+
+    /** 「生成期间的通知」设置行被拒后的入口：跳系统应用通知设置页。 */
+    @JavascriptInterface
+    fun openNotificationSettings() {
+      mainHandler.post {
+        try {
+          val intent = if (Build.VERSION.SDK_INT >= 26) {
+            Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+              .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, activity.packageName)
+          } else {
+            Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+              .setData(android.net.Uri.fromParts("package", activity.packageName, null))
+          }
+          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          activity.startActivity(intent)
+        } catch (e: Exception) {
+          // 个别 ROM 没有通知面板：退回应用信息页（与 openAppSettings 同款兜底），再不行静默放弃。
+          try {
+            activity.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_SETTINGS))
+          } catch (ignored: Exception) {}
+        }
       }
     }
 

@@ -29,9 +29,11 @@ export interface Message {
    *  as thumbnails in the bubble; sent to the engine as image content blocks. */
   images?: string[];
   timestamp: number;
-  /** "interrupted" = the reply was cut off mid-stream (e.g. the app process
-   *  was killed while generating) and its partial content is kept. Settled
-   *  from "streaming"/"sending" on history load — see lib/recovery.ts. */
+  /** "interrupted" = the reply was cut off and its partial content is kept.
+   *  Two producers: B1 settles stale "streaming"/"sending" leftovers on history
+   *  load (lib/recovery.ts, e.g. after a process kill); story A's native归位
+   *  event marks background timeouts mid-session (design spec §4.2, 「继续」
+   *  entry comes with story B2). */
   status?: "sending" | "streaming" | "done" | "error" | "interrupted";
   tools?: ToolStep[];
   usage?: MessageUsage;

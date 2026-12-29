@@ -101,9 +101,18 @@
     "themeDark": "深色",
     "themeLight": "浅色",
     "language": "语言",
+    "notifRowTitle": "生成期间的通知",
+    "notifRowSub": "后台回复时显示「正在工作」提示",
+    "notifRowSubOff": "通知权限已在系统设置里关闭，点这里去开启",
     "about": "关于",
     "version": "版本",
     "builtWith": "基于 Tauri v2 + React + TypeScript 构建"
+  },
+  "notification": {
+    "channelName": "回复进行中",
+    "title": "Pixie 正在工作",
+    "text": "正在回复你的消息…",
+    "stop": "停止"
   },
   "ai": {
     "service": "AI 服务",
