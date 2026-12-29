@@ -29,7 +29,9 @@ object ImeEnterGuard {
      * @param composingNow          输入框此刻有没有组字（`SPAN_COMPOSING` span 还挂着）。
      * @param msSinceCompositionEnd 组字结束（下划线消失）距现在多少毫秒；从没组过字传 [NEVER_COMPOSED]。
      * @param fromIme               这条回车是不是输入法转发来的（`performEditorAction`、`InputConnection.sendKeyEvent`，
-     *   或者带 `KeyEvent.FLAG_EDITOR_ACTION` / `KeyEvent.FLAG_SOFT_KEYBOARD` 的编辑框动作）。物理键盘的回车传 false。
+     *   或者带 `KeyEvent.FLAG_EDITOR_ACTION` / `KeyEvent.FLAG_SOFT_KEYBOARD`、设备号是
+     *   `KeyCharacterMap.VIRTUAL_KEYBOARD` 的编辑框动作——三样认一样就算，因为有的输入法自己 new 事件
+     *   再 `sendKeyEvent`、不打软键盘标记，但设备号仍是虚拟键盘）。物理键盘的回车传 false。
      * @return true = 拦下（不当提交处理）；false = 照常走原有逻辑。
      */
     fun shouldBlockImeEnter(
