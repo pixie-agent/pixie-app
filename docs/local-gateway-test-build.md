@@ -90,19 +90,39 @@ corepack pnpm tauri android build --apk --target aarch64
 
 - **出包只走 Tauri CLI 的标准流程**（`pnpm tauri android build …`）。
 - **为跑单测打的桩文件，出包前必须撤掉**：出包前 `git status` 必须干净。
-- **新 worktree 的 `gen/android` 里缺 Tauri CLI 生成、不入库的文件，出包前要按标准流程
-  让 CLI 生成/补齐**：`gen/android` 只提交 CLI 生成的骨架，`app/src/main/java/…/generated/`
-  下的 Kotlin 文件不入库——构建时 wry 会补写其中 9 个，但 `TauriActivity.kt` 没有谁会补
-  （实测 `tauri android init`（CLI 2.11.2）不写 generated/ 下任何文件；现有 worktree 里的
-  这一个文件是老工具链留下的）。干净 worktree 直接出包会在
-  `:app:compileUniversalReleaseKotlin` 死于 `Unresolved reference 'TauriActivity'`
-  （2026-12-29 实测，1m24s 即败）。修法：从任一有该文件的 worktree `cp` 这一个文件过来。
-- **release 包一启动就崩，R8 删了 `getPluginManager`（2026-12-29 实测）**：特征链——装上
-  启动秒退无 UI；logcat `PluginInitialization(…, "jni error: Java exception was thrown")`
-  panic + `NoSuchMethodError: … getPluginManager` + SIGABRT "crashed quickly"。该方法
-  只被 Rust 侧 JNI 按名调用、Kotlin/Java 零引用，release 的 R8（minify 开）视作死代码删——
-  铁证在 `app/build/outputs/mapping/universalRelease/usage.txt` 里 grep 方法名。为什么同
-  模板 CI 出的 v0.1.7 没删、本地删：**原因待查**——与仓库内容无关（tracked gen 文件与
-  原版 CLI 输出字节同），分歧在本地构建环境。2026-12-29 GitHub 标准流程诊断包实证：
-  **标准构建不删该方法**（不带任何 keep 规则的 release 包，解包 dex 里有它），所以不要给
-  `gen/android/app/proguard-rules.pro` 加 `-keep` 兜底并往上游并。
+- **新 worktree 的 `gen/android` 缺不入库的生成文件，出包前要让 tauri 的构建脚本重新生成**：
+  `generated/` 下的 Kotlin 文件全部不入库。`TauriActivity.kt` 由 tauri crate 的 build.rs
+  在 **Rust 编译期**从模板渲染写入（`…/tauri-2.11.5/build.rs:292-320`，模板在
+  `…/tauri-2.11.5/mobile/android-codegen/TauriActivity.kt`，输出目录 =
+  `WRY_ANDROID_KOTLIN_FILES_OUT_DIR`）；同一段脚本还会把官方 keep 规则渲染成
+  `app/proguard-tauri.pro`（build.rs:324-333，`app/.gitignore` 本来就列了它，由
+  `app/build.gradle.kts` 的 `fileTree(".") { include("**/*.pro") }` 自动吃进）。两段都
+  有环境变量门控（`WRY_ANDROID_KOTLIN_FILES_OUT_DIR` / `TAURI_ANDROID_PROJECT_PATH`），
+  变量缺失时**静默跳过**。干净 worktree 直接出包会在 `:app:compileUniversalReleaseKotlin`
+  死于 `Unresolved reference 'TauriActivity'`（2026-12-29 实测，1m24s 即败）。
+- **release 包一启动就崩，R8 删了 `getPluginManager`——根因已查清（2026-12-29 实测）**。
+  特征链：装上启动秒退无 UI；logcat `PluginInitialization(…, "jni error: Java exception
+  was thrown")` panic + `NoSuchMethodError: … getPluginManager` + SIGABRT "crashed
+  quickly"。官方本来为这个方法专门写了 keep 规则（`tauri-2.11.5/mobile/proguard-tauri.pro`
+  模板，`-keep class <包名>.TauriActivity { public app.tauri.plugin.PluginManager
+  getPluginManager(); }`，由 build.rs 在构建期渲染成 `app/proguard-tauri.pro`）——**本地
+  出的包缺了这个文件，R8 才删的方法**。根因（全部量到，文件/行号见括号）：
+  共享 `CARGO_TARGET_DIR`（指向另一工作区的热 target）→ tauri 的 build script 指纹已
+  满足不再重跑（指纹声明的两个监视路径：registry 的 android-codegen 目录
+  build.rs:304、**上一个工作区**的 `generated/TauriActivity.kt` build.rs:320——实锤在
+  `target/aarch64-linux-android/release/build/tauri/*/run/stdout` 第 8-9 行，脚本运行
+  目录 mtime 12-28 10:48 vs 库指纹 mtime 12-29 09:38）→ `app/proguard-tauri.pro` 与
+  `generated/TauriActivity.kt` 都没写进新工作区 → 前者缺失导致 R8 删方法（崩溃），后者
+  缺失导致 Kotlin 编译失败（1m24s 那次）。wry 的 build.rs 没这个问题：它声明了
+  `rerun-if-env-changed`（wry-0.55.1/build.rs:20-22），环境变量一换就重跑，所以 wry 的
+  9 个文件每次都补。CI/GitHub 永不崩：全新检出的 `generated/` 不存在 → 指纹声明的路径
+  缺失 → 脚本必重跑 → 两个文件每次都重新生成（诊断 run 52438630345 的包无任何 keep
+  规则、dex 里有该方法）。手抄进工作区的那份 `TauriActivity.kt` 内容与模板渲染结果
+  逐字节相同（已 diff），**内容无罪；`cp` 掩盖了缺文件的表象，没解决 `proguard-tauri.pro`
+  缺失**。本地要出这类包必须让脚本重跑（不共享 target，或清 tauri 的 build-script
+  指纹），出包前核验 `app/proguard-tauri.pro` 存在且含 `getPluginManager` 规则、
+  `usage.txt` 里没有该方法。e542189 的 `-keep class com.pixie.app.** { *; }` 是绕过，
+  标准构建不需要，不往上并。
+- **在本地出包流程按上述修复并复测通过之前，测试包只从 GitHub 标准流程出**（照
+  `story-g-gh-testbuild` 分支上诊断 workflow 的做法）；这些 worktree 本地出的 release
+  包不发给任何人，包括主人。
