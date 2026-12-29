@@ -241,12 +241,21 @@ class ImeEditTranslator(
         return deleteAround(0, 1, codePoints = false, aroundComposing = false)
     }
 
-    /** 输入法发来的回车键：先把待发的组字发出去，再发回车。模型里和多行编辑框一样插入一个换行。 */
+    /**
+     * 输入法发来的回车键：先把待发的组字发出去，再发回车。模型里和多行编辑框一样插入一个换行。
+     * 组字还在、或刚结束 150 毫秒内（故事 G，[ImeEnterGuard]）：这条回车是输入法的组字确认——
+     * 组字文字照常定稿发出（走现有的文字通道），回车本身不转发（电脑上不换行、不提交）。
+     */
     @Synchronized
     fun pressEnter(): Boolean {
         enter()
         if (!canSend()) return true
         trace?.invoke("key enter composing=${composing()}")
+        if (wouldBlockImeEnter()) {
+            trace?.invoke("key enter blocked by guard composing=${composing()} sinceEnd=${msSinceCompositionEnd()}")
+            if (composing()) finishComposingText()
+            return true
+        }
         dropped = null
         if (composing()) finishComposingText()
         revertable = null
@@ -262,12 +271,18 @@ class ImeEditTranslator(
         return true
     }
 
-    /** 输入法的「完成 / 发送 / 搜索」等动作键：先把待发的组字发出去，再发回车。模型里不插入换行。 */
+    /** 输入法的「完成 / 发送 / 搜索」等动作键：先把待发的组字发出去，再发回车。模型里不插入换行。
+     *  组字还在、或刚结束 150 毫秒内（故事 G）：这是组字确认——组字文字照常定稿发出，回车键不发给电脑。 */
     @Synchronized
     fun performEditorAction(): Boolean {
         enter()
         if (!canSend()) return true
         trace?.invoke("editor action composing=${composing()}")
+        if (wouldBlockImeEnter()) {
+            trace?.invoke("editor action blocked by guard composing=${composing()} sinceEnd=${msSinceCompositionEnd()}")
+            if (composing()) finishComposingText()
+            return true
+        }
         dropped = null
         if (composing()) finishComposingText()
         revertable = null
@@ -433,6 +448,8 @@ class ImeEditTranslator(
         caretValid = false
         revertable = null
         dropped = null
+        // 全新编辑框：连「组字刚结束」的记忆也清掉，守卫从「从没组过字」开始（故事 G）。
+        lastCompositionEndAtMs = ImeEnterGuard.NEVER_COMPOSED
     }
 
     // ------------------------------------------------------------------ 给接入点读的状态（输入法靠它回答「光标前面是什么」）
@@ -450,6 +467,9 @@ class ImeEditTranslator(
     private var selEnd = PADDING.length
     private var compStart = -1
     private var compEnd = -1
+
+    /** 组字最近一次消失的时刻（[now] 时钟的毫秒）；[ImeEnterGuard.NEVER_COMPOSED] = 从没组过字。回车守卫用（故事 G）。 */
+    private var lastCompositionEndAtMs = ImeEnterGuard.NEVER_COMPOSED
 
     /** 当前的组字文字已经在电脑上了（被补发过，输入法还在组合它）。 */
     private var composingOnHost = false
@@ -471,6 +491,23 @@ class ImeEditTranslator(
 
     private fun composing() = compStart >= 0 && compEnd > compStart
 
+    /** 组字结束距现在多少毫秒；从没组过字时是 [ImeEnterGuard.NEVER_COMPOSED]（守卫的哨兵）。 */
+    private fun msSinceCompositionEnd(): Long {
+        val at = lastCompositionEndAtMs
+        if (at < 0) return ImeEnterGuard.NEVER_COMPOSED
+        return now() - at
+    }
+
+    /**
+     * 这条输入法转发的回车/动作键要不要按组字确认拦下（故事 G）。判定与入口 1/5 用的是同一个
+     * [ImeEnterGuard]：组字还在 → 拦；组字刚结束 150 毫秒内 → 拦；其余放行。
+     * 直通路径上调用它的两个口（[pressEnter]、[performEditorAction]）只可能来自输入法
+     * （`InputConnection` 只接输入法，物理键盘走 [onExternalEvent]），所以 `fromIme` 恒为 true。
+     * internal 是给回放测试用的：剧本按它识别「守卫有意与系统规则不同」的那一步。
+     */
+    internal fun wouldBlockImeEnter(): Boolean =
+        ImeEnterGuard.shouldBlockImeEnter(composing(), msSinceCompositionEnd(), fromIme = true)
+
     private fun setComposing(start: Int, value: CharSequence?, end: Int) {
         compStart = start
         compEnd = if (value == null || value.isEmpty()) start else end
@@ -479,6 +516,8 @@ class ImeEditTranslator(
     }
 
     private fun clearComposing() {
+        // 组字从有到无的这一刻要记下（回车守卫的 150 毫秒窗从这儿起算）；本来就没组字时不动它。
+        if (composing()) lastCompositionEndAtMs = now()
         compStart = -1
         compEnd = -1
         composingPending = false
