@@ -25,11 +25,11 @@ use futures_util::StreamExt;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use pixie_pi::ai::now_ms;
 use pixie_pi::ai::stream::AssistantMessageEvent;
 use pixie_pi::ai::types::{
     Api, AssistantMessage, ContentBlock, StopReason, ToolResultContent, ToolResultMessage,
 };
-use pixie_pi::ai::now_ms;
 use pixie_pi::{AgentEvent, AgentSession, Message, Model, ThinkingLevel, UserMessage};
 
 use super::{EngineStatus, NormalizedEvent, ToolEvent, ToolEventKind, UsageInfo};
@@ -668,11 +668,7 @@ impl BuiltinSession {
         &mut self,
         prompts: Vec<Message>,
         emit: &mut impl FnMut(NormalizedEvent),
-    ) -> (
-        String,
-        bool,
-        Option<(ApiFailure, Option<String>)>,
-    ) {
+    ) -> (String, bool, Option<(ApiFailure, Option<String>)>) {
         let mut final_text = String::new();
         let mut had_error = false;
         let mut renew_error: Option<GatewayFailure> = None;
@@ -703,7 +699,11 @@ impl BuiltinSession {
             }
         };
 
-        (final_text, had_error, failure.map(|f| (f, renew_error.map(|e| e.message))))
+        (
+            final_text,
+            had_error,
+            failure.map(|f| (f, renew_error.map(|e| e.message))),
+        )
     }
 
     /// One pass of the agent loop for the current turn. `prompts` is the user's
@@ -876,9 +876,11 @@ impl BuiltinSession {
     fn seed_continue_turn(&mut self, prompt: &str, prefix: &str, tools: &[ContinuedTool]) -> usize {
         let history_len = self.session.messages.len();
 
-        let base = self.session.messages.iter().rposition(
-            |m| matches!(m, Message::User(u) if u.text_content() == prompt),
-        );
+        let base = self
+            .session
+            .messages
+            .iter()
+            .rposition(|m| matches!(m, Message::User(u) if u.text_content() == prompt));
 
         if let Some(base) = base {
             // Live session: walk forward from the prompt and keep only the
@@ -944,12 +946,14 @@ impl BuiltinSession {
         }
 
         if !prefix.is_empty() {
-            self.session.messages.push(Message::Assistant(AssistantMessage {
-                content: vec![ContentBlock::Text {
-                    text: prefix.to_string(),
-                }],
-                ..AssistantMessage::empty()
-            }));
+            self.session
+                .messages
+                .push(Message::Assistant(AssistantMessage {
+                    content: vec![ContentBlock::Text {
+                        text: prefix.to_string(),
+                    }],
+                    ..AssistantMessage::empty()
+                }));
         }
 
         history_len
@@ -1004,9 +1008,12 @@ fn merge_consecutive_assistants(messages: &mut Vec<Message>) {
                 unreachable!("both slots checked as assistants above");
             };
             let mut content = std::mem::take(&mut prev.content);
-            content.extend(next.content.iter().filter(|c| {
-                !matches!(c, ContentBlock::Thinking { .. })
-            }).cloned());
+            content.extend(
+                next.content
+                    .iter()
+                    .filter(|c| !matches!(c, ContentBlock::Thinking { .. }))
+                    .cloned(),
+            );
             prev.content = content;
             prev.stop_reason = next.stop_reason;
             prev.error_message = next.error_message.clone();
@@ -3080,7 +3087,11 @@ mod tests {
                 interrupted_transcript(&["toolu_1"], &["toolu_1"], "partial re");
 
             let (final_text, had_error, events, streamed) = rig
-                .continue_turn("hello", "partial re", &[continued("toolu_1", "{}", "a.txt", false)])
+                .continue_turn(
+                    "hello",
+                    "partial re",
+                    &[continued("toolu_1", "{}", "a.txt", false)],
+                )
                 .await;
 
             assert_eq!(final_text, " continuation");
@@ -3167,8 +3178,14 @@ mod tests {
                 .map(request_text)
                 .collect::<Vec<_>>()
                 .join("|");
-            assert!(!all_text.contains("next q"), "later turn leaked: {all_text}");
-            assert!(!all_text.contains("next a"), "later turn leaked: {all_text}");
+            assert!(
+                !all_text.contains("next q"),
+                "later turn leaked: {all_text}"
+            );
+            assert!(
+                !all_text.contains("next a"),
+                "later turn leaked: {all_text}"
+            );
             assert_eq!(request_text(&seen.messages[3]), "partial");
 
             rig.cleanup();

@@ -5,9 +5,7 @@ mod search;
 mod summarizer;
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
-use engine::builtin::{
-    init_builtin_sessions, BuiltinSession, BuiltinSessionMap, ContinuedTool,
-};
+use engine::builtin::{init_builtin_sessions, BuiltinSession, BuiltinSessionMap, ContinuedTool};
 use engine::{
     bind_conversation_engine, check_all_engines, conversation_engine_id,
     init_conversation_engine_map, normalize_engine_id, set_conversation_model,
@@ -582,12 +580,11 @@ async fn continue_message(
 ) -> Result<Option<String>, String> {
     // Continuing is a builtin-engine concept (its transcript lives here, in
     // the session map); an external-CLI conversation cannot resume in place.
-    let engine_id = match conversation_engine_id(&state.conversation_engines, &conversation_id)
-        .await
-    {
-        Some(e) => e,
-        None => "builtin".to_string(),
-    };
+    let engine_id =
+        match conversation_engine_id(&state.conversation_engines, &conversation_id).await {
+            Some(e) => e,
+            None => "builtin".to_string(),
+        };
     if engine_id != "builtin" {
         return Err(format!(
             "continue is not supported for the '{}' engine",
