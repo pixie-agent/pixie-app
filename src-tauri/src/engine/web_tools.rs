@@ -106,10 +106,13 @@ const S_QUOTA_DAILY: Sentence = Sentence {
     en: "Today's web search quota has been used up. You can search again tomorrow.",
     ja: "本日のWeb検索枠を使い切りました。明日また利用できます。",
 };
-/// Category 7 (websearch only): no key configured locally — the request never
-/// leaves the app. A key the gateway rejects (disabled/expired) arrives as a
-/// bare 401 with no envelope code and falls back to category 5 like any
-/// other uncoded reply (PO 定稿：不在 APP 按状态码开例外).
+/// Category 7 (websearch only): search stops with the key — no key configured
+/// locally (the request never leaves the app), the gateway's search route
+/// rejecting the key (`search_key_rejected`, 乙案码：缺/非 gw_/无效/停用/
+/// 过期合一), or the key's model token quota gone
+/// (`search_model_quota_exhausted`). An *uncoded* 401/429 is proxy/CDN or
+/// old-gateway noise and falls back to category 5 like any other uncoded
+/// reply (PO 定稿：不在 APP 按状态码开例外).
 const S_NO_GATEWAY_KEY: Sentence = Sentence {
     zh: "联网需要网关钥匙，当前不可用。可改回网关模型、续期钥匙或等额度恢复后再试",
     en: "Web access needs a gateway key and is currently unavailable. Switch back \
@@ -518,18 +521,25 @@ fn quota_variant_is_daily(body: &str) -> bool {
 ///
 /// PO 定稿原则（2026-12-30）：分类只认网关封套里的 `error.code`（经
 /// [`wire_error_code`] 归一化）。封套解析不出、码不认识、HTML 错误页、裸状
-/// 态码——一律第 5 类兜底；HTTP 状态码不进本函数（签名里没有），网关给每
-/// 类搜索失败都配了码（feat-search-endpoint `src/search.js`），无码即代理/
-/// CDN 杂音，按状态码猜类只会把杂音钉进错误的说法。第 1 类因此收缩为「我
-/// 们确定不可用」：封套认码说不可用；本地没配钥匙走第 7 类（请求前拦截）。
-/// 码表不收 `search_invalid_params`：请求形状由本文件固定，出现即 app bug，
-/// 按原则落第 5 类。
+/// 态码——一律第 5 类兜底；HTTP 状态码不进本函数（签名里没有），无码即代
+/// 理/CDN 杂音或旧版网关，按状态码猜类只会把杂音钉进错误的说法。
+///
+/// 码表 8 收 1 不收。六个既有码来自 feat-search-endpoint `src/search.js`；
+/// 三个新码是 PO 13:10 乙案（网关侧在 feat-search-endpoint 之上另行补码，
+/// 两步走互不卡）——`search_key_rejected`（搜索路由鉴权失败合一码，缺/
+/// 非 gw_/无效/停用/过期）、`search_route_not_found`（总开关关或路由未部
+/// 署的 404 带的码）、`search_model_quota_exhausted`（钥匙模型额度尽的 429
+/// 带的码）。网关补码落地前，这些失败仍以裸形态到达、落第 5 类；落地后
+/// 即按码归第 7/1/7 类——APP 本版先认，设备正造（C3-1/C3-7b/C3-7c）照原
+/// 类表预期。码表不收 `search_invalid_params`：请求形状由本文件固定，出现
+/// 即 app bug，按原则落第 5 类。
 fn classify_search_failure(body: &str) -> anyhow::Error {
     match wire_error_code(body) {
-        // Category 1: the gateway says search itself is unavailable —
-        // provider not configured, or its stored provider credential was
-        // rejected (the gateway wires both to this same code).
+        // Category 1: we can be certain search is unavailable — the gateway
+        // says so by code, either "provider not configured / credential
+        // rejected" or "route absent" (master switch off / not deployed).
         Some("provider_not_configured") => bail_failure(SEARCH_UNAVAILABLE, &S_SEARCH_UNAVAILABLE),
+        Some("route_not_found") => bail_failure(SEARCH_UNAVAILABLE, &S_SEARCH_UNAVAILABLE),
         // Category 3: the search provider is rate limited.
         Some("provider_rate_limited") => bail_failure(SEARCH_RATE_LIMITED, &S_SEARCH_RETRY_LATER),
         // Category 4: search quota exhausted — monthly budget vs per-key
@@ -546,13 +556,20 @@ fn classify_search_failure(body: &str) -> anyhow::Error {
         // Category 5 (explicit row): upstream trouble — same code and
         // sentence as the fallback below; kept in the table for legibility.
         Some("upstream_error") => bail_failure(SEARCH_UPSTREAM_ERROR, &S_SEARCH_RETRY_LATER),
+        // Category 7: search stops with the key — either the gateway
+        // rejected the key on the search route (missing / not gw_ / invalid
+        // / disabled / expired all wire this one code) or the key's model
+        // token quota is gone.
+        Some("key_rejected") | Some("model_quota_exhausted") => {
+            bail_failure(SEARCH_NO_GATEWAY_KEY, &S_NO_GATEWAY_KEY)
+        }
         // The fallback IS category 5: unparseable envelope, unrecognized
         // code (incl. `search_invalid_params`), HTML error pages, bare
-        // status codes (404 route/switch off, 401 key rejected, plain 429
-        // model-quota, 432/433 middle-layer noise — the gateway translates
-        // Tavily's 432/433 into a coded 429 before they leave, so bare
-        // 432/433 here is never a real quota event). No status-code
-        // exceptions.
+        // status codes (404 route/switch off on an older gateway, 401 key
+        // rejected uncoded, plain 429 model-quota uncoded, 432/433
+        // middle-layer noise — the gateway translates Tavily's 432/433 into
+        // a coded 429 before they leave, so bare 432/433 here is never a
+        // real quota event). No status-code exceptions.
         _ => bail_failure(SEARCH_UPSTREAM_ERROR, &S_SEARCH_RETRY_LATER),
     }
 }
@@ -1357,14 +1374,37 @@ mod tests {
     fn search_envelope_codes_map_to_frozen_classes() {
         // PO 定稿原则：分类只认封套码，HTTP 状态码不进签名（状态码优先的
         // 旧表已删）。每类一行钉码。
-        // Category 1's only network trigger: the provider-not-configured
+        // Category 1's two network triggers: the provider-not-configured
         // code (gateway 503, and its provider-credential-rejected case —
-        // the gateway wires both to this one code).
+        // the gateway wires both to this one code) and, per PO 乙案, the
+        // code the gateway will put on the route-absent 404 (master switch
+        // off / endpoint not deployed). C3-1/C7-a 正造照原类表预期.
         assert_code(
             classify_search_failure(
                 r#"{"error":{"code":"SEARCH_PROVIDER_NOT_CONFIGURED","message":"Search provider is not configured"}}"#,
             ),
             SEARCH_UNAVAILABLE,
+        );
+        assert_code(
+            classify_search_failure(
+                r#"{"error":{"code":"SEARCH_ROUTE_NOT_FOUND","message":"Not found: POST /v1/search"}}"#,
+            ),
+            SEARCH_UNAVAILABLE,
+        );
+        // Category 7 正造（乙案码）：搜索路由鉴权失败合一码（缺/非 gw_/无效/
+        // 停用/过期）与模型额度尽的 429 码都停在第 7 类钥匙说法. C3-7b/C3-7c
+        // 照原类表预期.
+        assert_code(
+            classify_search_failure(
+                r#"{"error":{"code":"SEARCH_KEY_REJECTED","message":"Invalid or disabled API key"}}"#,
+            ),
+            SEARCH_NO_GATEWAY_KEY,
+        );
+        assert_code(
+            classify_search_failure(
+                r#"{"error":{"code":"SEARCH_MODEL_QUOTA_EXHAUSTED","message":"这把钥匙的额度用完了"}}"#,
+            ),
+            SEARCH_NO_GATEWAY_KEY,
         );
         // Category 3.
         assert_code(
@@ -1469,9 +1509,9 @@ mod tests {
     #[test]
     fn error_pages_and_bare_statuses_fall_back_to_upstream_error() {
         // PO 定稿：封套解析不出、码不认识、错误页、裸状态码——一律第 5 类
-        // 兜底。Cloudflare 风格 403 页、429 无码页、网关钥匙被拒的裸 401、
-        // 路由/总开关关闭的裸 404：都不再按状态码开例外（PO：例外一开，
-        // 403/429 明天都会来要）。
+        // 兜底。没码的 401/404/429 各钉一造（带码的正造在码表测试里，乙案
+        // 两步走：网关补码前设备上见到的就是这些裸形态）；403 无码照清单第
+        // 5 类。例外一开，403/429 明天都会来要。
         assert_code(
             classify_search_failure(
                 "<html><head><title>403 Forbidden</title></head>\
@@ -1483,16 +1523,28 @@ mod tests {
             classify_search_failure("<html><body>429 Too Many Requests</body></html>"),
             SEARCH_UPSTREAM_ERROR,
         );
-        // A key the gateway rejects arrives with `authentication_error` but
-        // no code — category 5, not a key sentence invented from the status.
+        // 401 无码（旧网关鉴权形态）：第 5 类，不按状态码编钥匙说法。
         assert_code(
             classify_search_failure(
                 r#"{"error":{"type":"authentication_error","message":"Invalid or disabled API key"}}"#,
             ),
             SEARCH_UPSTREAM_ERROR,
         );
-        // No envelope at all (bare 404 from the gateway's unknown-route
-        // handler, or an empty body).
+        // 404 无码（旧网关 unknown-route 形态，总开关关/未部署补码前的样子）。
+        assert_code(
+            classify_search_failure(
+                r#"{"type":"error","error":{"type":"not_found_error","message":"Not found: POST /v1/search"}}"#,
+            ),
+            SEARCH_UPSTREAM_ERROR,
+        );
+        // 429 无码（旧网关模型额度形态）。
+        assert_code(
+            classify_search_failure(
+                r#"{"error":{"type":"rate_limit_error","message":"这把钥匙的额度用完了"}}"#,
+            ),
+            SEARCH_UPSTREAM_ERROR,
+        );
+        // No envelope at all (empty body, plain text noise).
         assert_code(classify_search_failure(""), SEARCH_UPSTREAM_ERROR);
         assert_code(classify_search_failure(" Gateway Timeout "), SEARCH_UPSTREAM_ERROR);
     }

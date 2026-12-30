@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // fake-gateway.mjs — QA 用假网关：一个进程同时服务「模型端点」和「/v1/search
-// 14 场景封套」（story C / PR-A 增补三，事项 114；封套规格来自 model-gateway
-// PR #1 的 scripts/mock-search-gateway.mjs，逐字节同形）。
+// 17 场景封套」（story C / PR-A 增补三，事项 114；封套规格来自 model-gateway
+// PR #1 的 scripts/mock-search-gateway.mjs，逐字节同形；三码+三裸造为 PO
+// 13:10 乙案增补）。
 //
 // 零依赖，Node 18+。只监听不外连，不会产生任何真实搜索/抓取。
 //
@@ -22,26 +23,38 @@
 //
 // ---------------------------------------------------------------------------
 // /v1/search 场景 → APP 侧预期（冻结码表；句子只列中文，工具载荷里三语齐备）
-//   ok              200 正常 2 条结果            → 成功：模型转述结果
-//   ok-empty        200 正常但 results 空       → 成功：诚实说没搜到（非失败）
-//   not-found        404 无 code（路由未部署）   → search_unavailable「联网功能当前不可用」
-//   not-configured   503 search_provider_not_configured → 同上
-//   rate-limited     429 search_provider_rate_limited   → search_rate_limited「本次搜索失败，稍后可重试」
-//   quota-monthly    429 search_quota_exhausted detail=monthly → 「本月联网搜索额度已用完」
-//   quota-daily      429 search_quota_exhausted detail=daily   → 「今日联网搜索额度已用完，明天可再用」
-//   upstream         502 search_upstream_error   → search_upstream_error「本次搜索失败，稍后可重试」
-//   timeout          504 search_timeout          → search_timeout「本次搜索失败，稍后可重试」
-//   unauthorized     401 无 code                 → search_no_gateway_key「联网需要网关钥匙…」
-//   forbidden        403 无 code（真网关不会对 /v1/search 回 403，仅演练 APP 呈现）→ 同上
-//   model-quota      429 无 code（模型 token 额度尽）→ 同上（第 7 类）
-//   bad-json         200 非 JSON HTML            → search_upstream_error「本次搜索失败，稍后可重试」
-//   hang             挂起 --hang-seconds（默认 30）后回 200 ok
-//                    → APP 侧 websearch 预算是 15000ms，到点本地 abort，归
-//                    search_timeout「本次搜索失败，稍后可重试」。默认 30 秒
-//                    保证 APP 的 15s 定时器必定先到，避免两个定时器同时到点
-//                    导致的时过时不过；要演练网关侧 504 就用 timeout 场景。
+//   ok                200 正常 2 条结果            → 成功：模型转述结果
+//   ok-empty          200 正常但 results 空       → 成功：诚实说没搜到（非失败）
+//   not-found         404 search_route_not_found（总开关关/路由未部署）
+//                     → search_unavailable「联网功能当前不可用」（C3-1/C7-a 正造）
+//   not-found-bare    404 无 code（旧网关形态）    → search_upstream_error「本次搜索失败，稍后可重试」（兜底造）
+//   not-configured    503 search_provider_not_configured → search_unavailable「联网功能当前不可用」
+//   rate-limited      429 search_provider_rate_limited   → search_rate_limited「本次搜索失败，稍后可重试」
+//   quota-monthly     429 search_quota_exhausted detail=monthly → 「本月联网搜索额度已用完」
+//   quota-daily       429 search_quota_exhausted detail=daily   → 「今日联网搜索额度已用完，明天可再用」
+//   upstream          502 search_upstream_error   → search_upstream_error「本次搜索失败，稍后可重试」
+//   timeout           504 search_timeout          → search_timeout「本次搜索失败，稍后可重试」
+//   unauthorized      401 search_key_rejected（鉴权失败合一码：缺/非 gw_/无效/停用/过期）
+//                     → search_no_gateway_key「联网需要网关钥匙…」（C3-7b 正造）
+//   unauthorized-bare 401 无 code（代理/CDN 杂音） → search_upstream_error「本次搜索失败，稍后可重试」（兜底造）
+//   forbidden         403 无 code（真网关不会对 /v1/search 回 403，仅演练兜底呈现）→ search_upstream_error「本次搜索失败，稍后可重试」
+//   model-quota       429 search_model_quota_exhausted（模型 token 额度尽）
+//                     → search_no_gateway_key「联网需要网关钥匙…」（C3-7c 正造）
+//   model-quota-bare  429 无 code（旧网关形态）    → search_upstream_error「本次搜索失败，稍后可重试」（兜底造）
+//   bad-json          200 非 JSON HTML            → search_upstream_error「本次搜索失败，稍后可重试」
+//   hang              挂起 --hang-seconds（默认 30）后回 200 ok
+//                     → APP 侧 websearch 预算是 15000ms，到点本地 abort，归
+//                     search_timeout「本次搜索失败，稍后可重试」。默认 30 秒
+//                     保证 APP 的 15s 定时器必定先到，避免两个定时器同时到点
+//                     导致的时过时不过；要演练网关侧 504 就用 timeout 场景。
 //
-// 每个场景一个进程；换场景 = 换参数重启进程。
+// 三个新码（search_route_not_found / search_key_rejected /
+// search_model_quota_exhausted）是 PO 13:10 乙案：网关侧在
+// feat-search-endpoint 之上另行补码（另一仓库），APP 本版先认，两步走互
+// 不卡。网关补码落地前，设备上见到的将是 *-bare 形态（第 5 类兜底）。
+//
+// 每个场景一个进程；换场景 = 换参数重启进程（--scenario <name> 或环境变量
+// SEARCH_SCENARIO=<name>；上表左列即启动参数取值）。
 // ---------------------------------------------------------------------------
 //
 // 其余端点沿用既有假服务行为（不变）：
@@ -99,7 +112,7 @@ function log(message) {
   console.log(`[fake-gw] ${message}`);
 }
 
-// ---- /v1/search 14 场景封套（逐字节同 PR-G 规格）---------------------------
+// ---- /v1/search 17 场景封套（六码造逐字节同 PR-G 规格；三新码为乙案）-------
 
 // 与真实网关成功响应同形（无包装层——见网关 normalizeSearchResults）。
 const OK_BODY = {
@@ -137,16 +150,19 @@ function searchError(status, type, code, message, opts = {}) {
 const SCENARIOS = {
   ok: { status: 200, body: OK_BODY },
   "ok-empty": { status: 200, body: { ...OK_BODY, results: [] } },
-  "not-found": searchError(404, "not_found_error", null, "Not found: POST /v1/search"),
+  "not-found": searchError(404, "not_found_error", "search_route_not_found", "Not found: POST /v1/search"),
+  "not-found-bare": searchError(404, "not_found_error", null, "Not found: POST /v1/search"),
   "not-configured": searchError(503, "api_error", "search_provider_not_configured", "Search provider is not configured", { retryable: false }),
   "rate-limited": searchError(429, "rate_limit_error", "search_provider_rate_limited", "Search provider is rate limited; retry later", { retryable: true }),
   "quota-monthly": searchError(429, "rate_limit_error", "search_quota_exhausted", "Monthly search budget exhausted; availability restores after a gateway-side budget increase or the month rolls over", { retryable: false, detail: "monthly" }),
   "quota-daily": searchError(429, "rate_limit_error", "search_quota_exhausted", "This key reached its daily search limit", { retryable: false, detail: "daily" }),
   upstream: searchError(502, "api_error", "search_upstream_error", "Search upstream error (HTTP 503)", { retryable: true }),
   timeout: searchError(504, "api_error", "search_timeout", "Search upstream timed out; retry later", { retryable: true }),
-  unauthorized: searchError(401, "authentication_error", null, "Missing API key"),
+  unauthorized: searchError(401, "authentication_error", "search_key_rejected", "Invalid, disabled or expired API key"),
+  "unauthorized-bare": searchError(401, "authentication_error", null, "Invalid, disabled or expired API key"),
   forbidden: searchError(403, "permission_error", null, "Forbidden"),
-  "model-quota": searchError(429, "rate_limit_error", null, "这把钥匙的额度用完了"),
+  "model-quota": searchError(429, "rate_limit_error", "search_model_quota_exhausted", "这把钥匙的额度用完了"),
+  "model-quota-bare": searchError(429, "rate_limit_error", null, "这把钥匙的额度用完了"),
   "bad-json": { status: 200, raw: "<html><body>this is not json</body></html>", contentType: "text/html; charset=utf-8" },
   hang: { hangMs: Math.max(0, Math.round(hangSeconds * 1000)), then: { status: 200, body: OK_BODY } },
 };
@@ -425,7 +441,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // 14 场景封套：只挂在 /v1/search 上，其余端点行为不变。
+  // 17 场景封套：只挂在 /v1/search 上，其余端点行为不变。
   if (path === "/v1/search") {
     log(`${req.method} /v1/search -> scenario "${scenario}"`);
     const body = await readBody(req);
