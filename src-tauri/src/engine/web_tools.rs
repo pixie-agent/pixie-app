@@ -534,7 +534,7 @@ fn quota_variant_is_daily(body: &str) -> bool {
 /// 类表预期。码表不收 `search_invalid_params`：请求形状由本文件固定，出现
 /// 即 app bug，按原则落第 5 类。
 fn classify_search_failure(body: &str) -> anyhow::Error {
-    match wire_error_code(body) {
+    match wire_error_code(body).as_deref() {
         // Category 1: we can be certain search is unavailable — the gateway
         // says so by code, either "provider not configured / credential
         // rejected" or "route absent" (master switch off / not deployed).
