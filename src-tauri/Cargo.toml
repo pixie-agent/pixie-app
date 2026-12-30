@@ -43,7 +43,12 @@ jieba-rs = "0.10"
 regex = "1"
 # HTTP client for builtin engine (Anthropic Messages API SSE streaming).
 # rustls-tls so the app cross-compiles to Android without a system OpenSSL.
-reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "rustls-tls", "http2"] }
+# gzip/brotli/deflate: servers may compress without being asked (e.g.
+# www.163.com); these both advertise Accept-Encoding and transparently
+# decompress, stripping the Content-Encoding header when handled.
+reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "rustls-tls", "http2", "gzip", "brotli", "deflate"] }
+# Charset decoding for webfetch (page-declared encodings, e.g. GBK pages).
+encoding_rs = "0.8"
 futures-util = "0.3"
 async-trait = "0.1"
 tokio-util = "0.7"

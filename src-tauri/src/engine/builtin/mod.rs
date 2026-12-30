@@ -463,7 +463,7 @@ impl BuiltinSession {
 
         // No bash/shell tool: it can't run in the Android sandbox. The agent can
         // still read/write/edit/grep/find/ls files rooted at the workspace cwd.
-        let tools = pixie_pi::tools::select_tools(
+        let mut tools = pixie_pi::tools::select_tools(
             PathBuf::from(cwd),
             &[
                 "read".to_string(),
@@ -474,6 +474,12 @@ impl BuiltinSession {
                 "ls".to_string(),
             ],
         );
+        // Story C: websearch/webfetch (事项 114). Both look the gateway config
+        // up at execution time, so a renewed key takes effect at once; the
+        // tool names carry no underscore (the frontend's verb/icon map and
+        // the i18n vSearch key already reserve exactly these names).
+        tools.push(Arc::new(super::web_tools::WebSearchTool));
+        tools.push(Arc::new(super::web_tools::WebFetchTool));
         let system = system_prompt
             .unwrap_or(
                 "You are a helpful coding assistant. Use the provided tools to read, \

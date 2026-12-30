@@ -1,5 +1,6 @@
 pub mod builtin;
 pub(crate) mod shared;
+pub mod web_tools;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
