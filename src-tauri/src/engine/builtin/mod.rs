@@ -632,13 +632,24 @@ impl BuiltinSession {
     /// - thinking is never re-sent: the seeded prefix is plain text, and the
     ///   model decides afresh whether to think or call tools again.
     ///
-    /// `history` is the conversation history the UI reports (story S). A
-    /// transcript that holds nothing of its own — a cold session after a
-    /// process restart, or one whose previous continue failed and rolled all
-    /// the way back — is seeded from it first, so the resumed request carries
-    /// the conversation's past. A transcript that already holds anything is
-    /// the authority (its turns are the session's own; live resume, B2
-    /// semantics) and the report is ignored there.
+    /// `history` is the conversation history the UI reports (story S). It
+    /// re-aligns the transcript with what the user sees (story X: deletions
+    /// are UI-view-only and never reach the backend). A transcript that holds
+    /// nothing of its own — a cold session after a process restart, or one
+    /// whose previous continue failed and rolled all the way back — is seeded
+    /// from it, so the resumed request carries the conversation's past. A
+    /// transcript that has drifted from the view — the turn to continue is
+    /// not in it (D1: the interrupted question was dropped as unanswered
+    /// while the record was seeded) — is rebuilt from the report: the report
+    /// becomes the new baseline and later requests run on what the UI shows.
+    /// A live transcript that still holds the turn keeps its turns as the
+    /// authority (its turns are the session's own; live resume, B2
+    /// semantics) — the report only trims its front down to where the view
+    /// starts, so rounds the UI deleted before the turn stop riding along as
+    /// context. A report that is absent, empty, or assembles to nothing all
+    /// mean the same thing: ahead of the turn the UI shows nothing, so the
+    /// baseline ahead of it is empty too (a first-message continue has no
+    /// rounds to report).
     ///
     /// Returns only the continuation's text (the prefix is not repeated).
     pub async fn run_turn_continue(
@@ -657,24 +668,69 @@ impl BuiltinSession {
         // Where the seeded history ends: the prompt search must not reach into
         // it (an older turn may repeat the exact same prompt text).
         let mut search_from = 0usize;
-        if pre_len == 0 && !history.is_empty() {
-            let (seeded, skipped) = assemble_history(history);
-            if skipped > 0 {
-                log::warn!(
-                    "[builtin] continue history seed: skipped {} unusable entries",
-                    skipped
-                );
+        // Does the transcript still hold the turn to continue?
+        let turn_found = continue_turn_end(&self.session.messages, prompt, 0).is_some();
+        // The view ahead of the turn, assembled from the report. An absent or
+        // empty report — or one that assembles to nothing — all mean the same
+        // thing: ahead of the turn the UI shows nothing, so the baseline
+        // ahead of it is empty.
+        let (view, skipped) = assemble_history(history);
+        if skipped > 0 {
+            log::warn!(
+                "[builtin] continue history seed: skipped {} unusable entries",
+                skipped
+            );
+        }
+        if turn_found {
+            // Live resume (B2): the record keeps its own turns — but rounds
+            // the UI deleted ahead of the turn (story X) must not ride along
+            // as context, so the record is trimmed in front down to where the
+            // view starts.
+            match view.first() {
+                // The view's first user entry locates that start; rposition
+                // takes the last match (trim less, not more, when an older
+                // round repeats the same text); not found → leave the record
+                // alone (conservative).
+                Some(Message::User(u)) => {
+                    let head = u.text_content();
+                    if let Some(i) = last_user_text_index(&self.session.messages, &head) {
+                        self.session.messages.drain(..i);
+                    }
+                }
+                // Nothing ahead of the turn in the view (an absent or empty
+                // report, or one that assembles to nothing): the baseline
+                // ahead of the turn is empty, so everything ahead of it goes.
+                None => {
+                    if let Some(i) = last_user_text_index(&self.session.messages, prompt) {
+                        self.session.messages.drain(..i);
+                    }
+                }
+                // A view that does not start with a user entry cannot locate
+                // a front to trim: leave the record alone (conservative).
+                Some(_) => {}
             }
-            if !seeded.is_empty() {
+        } else {
+            // Cold shape or a drifted record (D1): the report is the new
+            // baseline — rebuild the transcript from it, so this request and
+            // every later one run on what the UI shows, not on a record the
+            // UI has moved past. Clearing is a no-op in the cold shape; an
+            // empty view clears too (the baseline ahead of the turn is
+            // empty).
+            if !view.is_empty() {
                 log::info!(
                     "[builtin] continue history seed: {} entries -> {} transcript messages",
                     history.len(),
-                    seeded.len()
+                    view.len()
                 );
-                self.session.messages.extend(seeded);
-                search_from = self.session.messages.len();
             }
+            self.session.messages.clear();
+            self.session.messages.extend(view);
+            search_from = self.session.messages.len();
         }
+
+        // Where the attempt starts from — the record the gate aligned. A
+        // failure rolls back to this boundary (see the rollback below).
+        let aligned_len = self.session.messages.len();
 
         let _history_len = self.seed_continue_turn(prompt, prefix, tools, search_from);
 
@@ -686,10 +742,17 @@ impl BuiltinSession {
         if let Some((failure, renew_error)) = failure {
             had_error = true;
             // The resume request failed before producing anything: roll the
-            // whole seeded context back so the next attempt starts clean —
-            // including a history seeded this call, so a retry re-seeds it
-            // from the fresh report instead of stacking onto a half state.
-            self.session.messages.truncate(pre_len);
+            // transcript back to where the attempt started, so the next
+            // attempt starts clean — including a history seeded this call, so
+            // a retry re-seeds it from the fresh report instead of stacking
+            // onto a half state. The boundary is the smaller of the pre-call
+            // length and the aligned length: a record the gate rebuilt or
+            // trimmed must not keep a half-finished turn past its aligned
+            // state (a rebuilt turn with tool steps is longer than what it
+            // replaced, so truncating to `pre_len` alone would cut inside the
+            // turn and strand tool calls without answers), while a cold
+            // re-seed still rolls all the way back to empty.
+            self.session.messages.truncate(pre_len.min(aligned_len));
             self.last_error = Some(failure.summary());
             log::error!("[builtin] continue request failed: {}", failure.summary());
             emit(NormalizedEvent::ApiError {
@@ -1041,6 +1104,15 @@ fn continue_turn_end(messages: &[Message], prompt: &str, search_from: usize) -> 
         }
     }
     Some(idx)
+}
+
+/// The last user turn whose text is exactly `text`, by index — the locate
+/// step behind the continue front-trim in `run_turn_continue` (story X/D1
+/// alignment): the view's first kept round finds where the record must start.
+fn last_user_text_index(messages: &[Message], text: &str) -> Option<usize> {
+    messages
+        .iter()
+        .rposition(|m| matches!(m, Message::User(u) if u.text_content() == text))
 }
 
 /// Append the transcript pair completed tool steps map to: one assistant
@@ -3451,6 +3523,297 @@ mod tests {
         });
     }
 
+    /// D1: a record that lost the turn to continue (the interrupted question
+    /// was dropped as unanswered while the record was seeded) must not get
+    /// the turn appended behind a stale record — the request would carry
+    /// rounds the UI has deleted. The report becomes the new baseline: the
+    /// request is the view plus the reconstructed turn, and a follow-up
+    /// question's request runs on the new baseline too.
+    #[test]
+    fn continue_rebuilds_a_drifted_record_from_the_report() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(
+                vec![Reply::Text(" resumed"), Reply::Text(" follow up")],
+                None,
+            )
+            .await;
+            // The record after the restart: seeded from an older report that
+            // still had the pair the UI has since deleted.
+            let seeded = rig.session.seed_history_if_empty(&[
+                hist_user("kept question"),
+                hist_assistant("kept answer", vec![]),
+                hist_user("deleted question"),
+                hist_assistant("deleted answer", vec![]),
+            ]);
+            assert_eq!(seeded, 4);
+
+            // The view: the deleted pair is gone, and the interrupted
+            // question carries no answer, so the report lacks it too.
+            let history = vec![
+                hist_user("kept question"),
+                hist_assistant("kept answer", vec![]),
+            ];
+            let (final_text, had_error, _events, _streamed) = rig
+                .continue_turn("interrupted question", "partial", &[], &history)
+                .await;
+            assert_eq!(final_text, " resumed");
+            assert!(!had_error);
+
+            // The request is the view plus the reconstructed turn — the
+            // deleted rounds never reach it.
+            let seen = rig.next_request();
+            assert_eq!(
+                roles(&seen.messages),
+                vec!["user", "assistant", "user", "assistant"]
+            );
+            assert_eq!(request_text(&seen.messages[0]), "kept question");
+            assert_eq!(request_text(&seen.messages[1]), "kept answer");
+            assert_eq!(request_text(&seen.messages[2]), "interrupted question");
+            assert_eq!(request_text(&seen.messages[3]), "partial");
+
+            // The new baseline is on the record: the follow-up question's
+            // request carries no deleted rounds either.
+            rig.session
+                .run_turn("follow up question", &[], |_| {})
+                .await
+                .unwrap();
+            let seen = rig.next_request();
+            assert_eq!(request_text(&seen.messages[4]), "follow up question");
+            let all_text = seen
+                .messages
+                .iter()
+                .map(request_text)
+                .collect::<Vec<_>>()
+                .join("|");
+            assert!(
+                !all_text.contains("deleted"),
+                "deleted rounds leaked after the rebuild: {all_text}"
+            );
+
+            rig.cleanup();
+        });
+    }
+
+    /// Story X, the front side: rounds the UI deleted BEFORE the interrupted
+    /// turn must not ride along. A live record that still holds the turn is
+    /// trimmed to where the view starts — in the request and on the record.
+    #[test]
+    fn continue_trims_deleted_rounds_before_the_target() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![Reply::Text(" again")], None).await;
+            // Live record: a round the UI has since deleted, a kept round,
+            // then the interrupted turn with its answered tool work.
+            let mut messages = vec![
+                Message::User(UserMessage::text("deleted question")),
+                Message::Assistant(AssistantMessage {
+                    content: vec![ContentBlock::Text {
+                        text: "deleted answer".into(),
+                    }],
+                    ..AssistantMessage::empty()
+                }),
+                Message::User(UserMessage::text("kept question")),
+                Message::Assistant(AssistantMessage {
+                    content: vec![ContentBlock::Text {
+                        text: "kept answer".into(),
+                    }],
+                    ..AssistantMessage::empty()
+                }),
+            ];
+            messages.extend(interrupted_transcript(&["t1"], &["t1"], "partial"));
+            rig.session.session.messages = messages;
+
+            // The view: the kept round, then the interrupted turn (no
+            // answer, so the report ends there).
+            let history = vec![
+                hist_user("kept question"),
+                hist_assistant("kept answer", vec![]),
+            ];
+            let (final_text, had_error, _events, _streamed) = rig
+                .continue_turn(
+                    "hello",
+                    "partial",
+                    &[continued("t1", "{}", "a.txt", false)],
+                    &history,
+                )
+                .await;
+            assert_eq!(final_text, " again");
+            assert!(!had_error);
+
+            // The request starts at the view: no deleted rounds ahead of the
+            // kept one.
+            let seen = rig.next_request();
+            assert_eq!(
+                roles(&seen.messages),
+                vec![
+                    "user",
+                    "assistant",
+                    "user",
+                    "assistant",
+                    "user",
+                    "assistant"
+                ]
+            );
+            assert_eq!(request_text(&seen.messages[0]), "kept question");
+            assert_eq!(request_text(&seen.messages[1]), "kept answer");
+            assert_eq!(request_text(&seen.messages[2]), "hello");
+            assert_eq!(seen.messages[3]["content"][0]["type"], "tool_use");
+            assert_eq!(request_text(&seen.messages[5]), "partial");
+            let all_text = seen
+                .messages
+                .iter()
+                .map(request_text)
+                .collect::<Vec<_>>()
+                .join("|");
+            assert!(
+                !all_text.contains("deleted"),
+                "deleted round leaked: {all_text}"
+            );
+
+            // The trim landed on the record too, not just the request.
+            let transcript = rig.transcript();
+            assert_eq!(transcript.len(), 6);
+            assert!(matches!(
+                &transcript[0],
+                Message::User(u) if u.text_content() == "kept question"
+            ));
+            assert!(matches!(&transcript[1], Message::Assistant(_)));
+            assert!(matches!(&transcript[2], Message::User(_)));
+            assert!(matches!(&transcript[3], Message::Assistant(_)));
+            assert!(matches!(&transcript[4], Message::ToolResult(_)));
+            let Message::Assistant(a) = &transcript[5] else {
+                panic!("expected merged assistant message");
+            };
+            assert_eq!(a.text_content(), "partial again");
+
+            rig.cleanup();
+        });
+    }
+
+    /// Known boundary, pinned on purpose: the turn to continue is still in a
+    /// live record, but the UI deleted a round BETWEEN two kept rounds. The
+    /// trim only cuts ahead of the view's first entry, so a middle deletion
+    /// still rides along in the continue request. Closing this hole needs
+    /// record-rewrite semantics beyond this change (PO 裁定：只钉现状).
+    #[test]
+    fn known_boundary_middle_deletions_still_sent_on_continue() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![Reply::Text(" again")], None).await;
+            // Live record: kept round A, a round the UI deleted (B) sitting
+            // between A and kept round C, then the interrupted turn.
+            let mut messages = vec![
+                Message::User(UserMessage::text("kept a question")),
+                Message::Assistant(AssistantMessage {
+                    content: vec![ContentBlock::Text {
+                        text: "kept a answer".into(),
+                    }],
+                    ..AssistantMessage::empty()
+                }),
+                Message::User(UserMessage::text("deleted b question")),
+                Message::Assistant(AssistantMessage {
+                    content: vec![ContentBlock::Text {
+                        text: "deleted b answer".into(),
+                    }],
+                    ..AssistantMessage::empty()
+                }),
+                Message::User(UserMessage::text("kept c question")),
+                Message::Assistant(AssistantMessage {
+                    content: vec![ContentBlock::Text {
+                        text: "kept c answer".into(),
+                    }],
+                    ..AssistantMessage::empty()
+                }),
+            ];
+            messages.extend(interrupted_transcript(&["t1"], &["t1"], "partial"));
+            rig.session.session.messages = messages;
+
+            // The view: A and C kept, B gone.
+            let history = vec![
+                hist_user("kept a question"),
+                hist_assistant("kept a answer", vec![]),
+                hist_user("kept c question"),
+                hist_assistant("kept c answer", vec![]),
+            ];
+            let (final_text, had_error, _events, _streamed) = rig
+                .continue_turn(
+                    "hello",
+                    "partial",
+                    &[continued("t1", "{}", "a.txt", false)],
+                    &history,
+                )
+                .await;
+            assert_eq!(final_text, " again");
+            assert!(!had_error);
+
+            // Current behavior: the record still holds the turn, so the live
+            // path runs and the middle deletion rides along.
+            let seen = rig.next_request();
+            assert_eq!(
+                roles(&seen.messages),
+                vec![
+                    "user",
+                    "assistant",
+                    "user",
+                    "assistant",
+                    "user",
+                    "assistant",
+                    "user",
+                    "assistant",
+                    "user",
+                    "assistant"
+                ]
+            );
+            assert_eq!(request_text(&seen.messages[0]), "kept a question");
+            assert_eq!(request_text(&seen.messages[2]), "deleted b question");
+            assert_eq!(request_text(&seen.messages[3]), "deleted b answer");
+            assert_eq!(request_text(&seen.messages[4]), "kept c question");
+            assert_eq!(request_text(&seen.messages[6]), "hello");
+            let all_text = seen
+                .messages
+                .iter()
+                .map(request_text)
+                .collect::<Vec<_>>()
+                .join("|");
+            assert!(
+                all_text.contains("deleted b answer"),
+                "boundary expectation broken (middle deletion no longer sent): {all_text}"
+            );
+
+            // The record keeps the deleted round too; only the turn's tail is
+            // merged.
+            let transcript = rig.transcript();
+            assert_eq!(transcript.len(), 10);
+            assert!(matches!(
+                &transcript[0],
+                Message::User(u) if u.text_content() == "kept a question"
+            ));
+            assert!(matches!(
+                &transcript[2],
+                Message::User(u) if u.text_content() == "deleted b question"
+            ));
+            let Message::Assistant(a) = &transcript[9] else {
+                panic!("expected merged assistant message");
+            };
+            assert_eq!(a.text_content(), "partial again");
+
+            rig.cleanup();
+        });
+    }
+
     /// A cold session (transcript rebuilt empty, e.g. after a process restart)
     /// reconstructs the whole turn from what the UI reports: prompt, tool call
     /// with its arguments, the tool's answer, then the prefix.
@@ -3551,6 +3914,237 @@ mod tests {
                 }
                 assert_eq!(got, want);
             }
+
+            rig.cleanup();
+        });
+    }
+
+    /// The turn to continue opens the conversation: the UI has no rounds
+    /// ahead of it to report, so the report arrives empty — and a restarted
+    /// record that kept later rounds must not keep them as context either.
+    /// The baseline ahead of the turn is empty; the record is rebuilt down
+    /// to it (the X3 shape).
+    #[test]
+    fn continue_first_message_target_rebuilds_an_empty_view_record() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![Reply::Text(" resumed")], None).await;
+            // The record after the restart: the first question was dropped
+            // as unanswered, only the second round survived the seed.
+            rig.session.seed_history_if_empty(&[
+                hist_user("second question"),
+                hist_assistant("second answer", vec![]),
+            ]);
+
+            // The UI: the interrupted first question is the conversation's
+            // first message — nothing ahead of it to report.
+            let (final_text, had_error, _events, _streamed) = rig
+                .continue_turn("first question", "partial", &[], &[])
+                .await;
+            assert_eq!(final_text, " resumed");
+            assert!(!had_error);
+
+            // The request is just the turn: no second-round context.
+            let seen = rig.next_request();
+            assert_eq!(roles(&seen.messages), vec!["user", "assistant"]);
+            assert_eq!(request_text(&seen.messages[0]), "first question");
+            assert_eq!(request_text(&seen.messages[1]), "partial");
+            let all_text = seen
+                .messages
+                .iter()
+                .map(request_text)
+                .collect::<Vec<_>>()
+                .join("|");
+            assert!(
+                !all_text.contains("second"),
+                "rounds ahead of a first-message turn leaked: {all_text}"
+            );
+
+            // The new baseline is on the record: the stale rounds are gone.
+            let transcript = rig.transcript();
+            assert_eq!(transcript.len(), 2);
+            assert!(matches!(
+                &transcript[0],
+                Message::User(u) if u.text_content() == "first question"
+            ));
+            let Message::Assistant(a) = &transcript[1] else {
+                panic!("expected merged assistant message");
+            };
+            assert_eq!(a.text_content(), "partial resumed");
+
+            rig.cleanup();
+        });
+    }
+
+    /// The turn to continue is live in the record, but the UI deleted the
+    /// only round ahead of it: the report arrives empty, and the empty view
+    /// means the baseline ahead of the turn is empty — the record is
+    /// trimmed in front right down to the turn (the X4 shape).
+    #[test]
+    fn continue_empty_view_trims_the_live_record_to_the_turn() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![Reply::Text(" again")], None).await;
+            // Live record: a round the UI has since deleted, then the
+            // interrupted turn with its answered tool work.
+            let mut messages = vec![
+                Message::User(UserMessage::text("deleted question")),
+                Message::Assistant(AssistantMessage {
+                    content: vec![ContentBlock::Text {
+                        text: "deleted answer".into(),
+                    }],
+                    ..AssistantMessage::empty()
+                }),
+            ];
+            messages.extend(interrupted_transcript(&["t1"], &["t1"], "partial"));
+            rig.session.session.messages = messages;
+
+            // The UI deleted the round ahead of the turn — nothing to
+            // report.
+            let (final_text, had_error, _events, _streamed) = rig
+                .continue_turn(
+                    "hello",
+                    "partial",
+                    &[continued("t1", "{}", "a.txt", false)],
+                    &[],
+                )
+                .await;
+            assert_eq!(final_text, " again");
+            assert!(!had_error);
+
+            // The request starts at the turn: no deleted round ahead of it.
+            let seen = rig.next_request();
+            assert_eq!(
+                roles(&seen.messages),
+                vec!["user", "assistant", "user", "assistant"]
+            );
+            assert_eq!(request_text(&seen.messages[0]), "hello");
+            assert_eq!(seen.messages[1]["content"][0]["type"], "tool_use");
+            assert_eq!(request_text(&seen.messages[3]), "partial");
+            let all_text = seen
+                .messages
+                .iter()
+                .map(request_text)
+                .collect::<Vec<_>>()
+                .join("|");
+            assert!(
+                !all_text.contains("deleted"),
+                "deleted round leaked ahead of the turn: {all_text}"
+            );
+
+            // The trim landed on the record too.
+            let transcript = rig.transcript();
+            assert_eq!(transcript.len(), 4);
+            assert!(matches!(
+                &transcript[0],
+                Message::User(u) if u.text_content() == "hello"
+            ));
+            let Message::Assistant(a) = &transcript[3] else {
+                panic!("expected merged assistant message");
+            };
+            assert_eq!(a.text_content(), "partial again");
+
+            rig.cleanup();
+        });
+    }
+
+    /// A failed continue on a record the gate rebuilt rolls back to the
+    /// replayed view itself — not to the pre-call length, which the replay
+    /// moved (a rebuilt turn with tool steps is longer than the record it
+    /// replaced, so cutting at the pre-call length would strand a
+    /// half-finished turn with unanswered tool calls). A retry then runs on
+    /// the clean view.
+    #[test]
+    fn continue_failure_on_a_rebuilt_record_rolls_back_to_the_view() {
+        let (_guard, _clean) = fresh();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut rig = on_gateway_key(vec![REJECTED, Reply::Text(" ok")], None).await;
+            // The record after the restart: seeded from a stale report that
+            // still had a pair the UI has since deleted; the interrupted
+            // turn is not in it.
+            rig.session.seed_history_if_empty(&[
+                hist_user("kept question"),
+                hist_assistant("kept answer", vec![]),
+                hist_user("deleted question"),
+                hist_assistant("deleted answer", vec![]),
+            ]);
+
+            // The view: only the kept round.
+            let history = vec![
+                hist_user("kept question"),
+                hist_assistant("kept answer", vec![]),
+            ];
+            let (final_text, had_error, events, _streamed) = rig
+                .continue_turn(
+                    "interrupted question",
+                    "partial",
+                    &[continued("t1", "{}", "a.txt", false)],
+                    &history,
+                )
+                .await;
+            assert!(had_error);
+            assert_eq!(final_text, "");
+            assert!(api_error_of(&events).is_some());
+
+            // The rollback lands on the replayed view exactly: no deleted
+            // rounds, no half turn, no tool call without its answer.
+            let transcript = rig.transcript();
+            assert_eq!(transcript.len(), 2);
+            assert!(matches!(
+                &transcript[0],
+                Message::User(u) if u.text_content() == "kept question"
+            ));
+            assert!(matches!(&transcript[1], Message::Assistant(_)));
+
+            // A retry succeeds from the same view, and no deleted text
+            // rides.
+            let (final_text, had_error, _events, _streamed) = rig
+                .continue_turn(
+                    "interrupted question",
+                    "partial",
+                    &[continued("t1", "{}", "a.txt", false)],
+                    &history,
+                )
+                .await;
+            assert_eq!(final_text, " ok");
+            assert!(!had_error);
+            let seen = rig.next_request();
+            assert_eq!(
+                roles(&seen.messages),
+                vec![
+                    "user",
+                    "assistant",
+                    "user",
+                    "assistant",
+                    "user",
+                    "assistant"
+                ]
+            );
+            assert_eq!(request_text(&seen.messages[2]), "interrupted question");
+            assert_eq!(seen.messages[3]["content"][0]["type"], "tool_use");
+            assert_eq!(request_text(&seen.messages[5]), "partial");
+            let all_text = seen
+                .messages
+                .iter()
+                .map(request_text)
+                .collect::<Vec<_>>()
+                .join("|");
+            assert!(
+                !all_text.contains("deleted"),
+                "deleted round leaked after the retry: {all_text}"
+            );
 
             rig.cleanup();
         });
