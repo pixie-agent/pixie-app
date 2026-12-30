@@ -1557,13 +1557,18 @@ export function useChat(engineModelConfigs: EngineModelConfigs) {
 
       await invoke("set_active_workspace", { path: wsId }).catch(() => {});
 
+      // 目标问题是会话第一条时,它前面没有可上报的历史——仍显式带上空数组:
+      // 「继续」永远上报自己的视图(为空也是视图),后端据此把续写基线对齐到空,
+      // 记录里残存的更早轮次不会跟着进请求(故事 X/D1 补口)。
+      const historyParam = historyReport ?? (promptIdx === 0 ? [] : undefined);
+
       try {
         const result: string | null = await invoke("continue_message", {
           conversationId: convId,
           prompt,
           prefix,
           tools,
-          ...(historyReport ? { history: historyReport } : {}),
+          ...(historyParam ? { history: historyParam } : {}),
           model: conv.model || null,
         });
         // agent-done 事件已定向结算过时(target 已注销),这里不再覆写;
