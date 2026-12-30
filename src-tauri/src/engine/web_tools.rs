@@ -1546,7 +1546,10 @@ mod tests {
         );
         // No envelope at all (empty body, plain text noise).
         assert_code(classify_search_failure(""), SEARCH_UPSTREAM_ERROR);
-        assert_code(classify_search_failure(" Gateway Timeout "), SEARCH_UPSTREAM_ERROR);
+        assert_code(
+            classify_search_failure(" Gateway Timeout "),
+            SEARCH_UPSTREAM_ERROR,
+        );
     }
 
     #[tokio::test]
@@ -1575,8 +1578,7 @@ mod tests {
         // The body-read half of category 8 is the same mapping; pin its
         // payload shape directly (device cell for this segment was
         // withdrawn — only unit tests pin it).
-        let payload: Value =
-            serde_json::from_str(&search_transport_failed().to_string()).unwrap();
+        let payload: Value = serde_json::from_str(&search_transport_failed().to_string()).unwrap();
         assert_eq!(payload["ok"], false);
         assert_eq!(payload["code"], SEARCH_NETWORK);
         assert_eq!(payload["message"]["zh"], S_SEARCH_NETWORK.zh);
