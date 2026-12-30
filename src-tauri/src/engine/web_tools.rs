@@ -106,8 +106,10 @@ const S_QUOTA_DAILY: Sentence = Sentence {
     en: "Today's web search quota has been used up. You can search again tomorrow.",
     ja: "本日のWeb検索枠を使い切りました。明日また利用できます。",
 };
-/// Category 7 (websearch only): no key at all, key disabled/expired, or the
-/// key's model token quota gone — search stops with the key.
+/// Category 7 (websearch only): no key configured locally — the request never
+/// leaves the app. A key the gateway rejects (disabled/expired) arrives as a
+/// bare 401 with no envelope code and falls back to category 5 like any
+/// other uncoded reply (PO 定稿：不在 APP 按状态码开例外).
 const S_NO_GATEWAY_KEY: Sentence = Sentence {
     zh: "联网需要网关钥匙，当前不可用。可改回网关模型、续期钥匙或等额度恢复后再试",
     en: "Web access needs a gateway key and is currently unavailable. Switch back \
@@ -512,35 +514,26 @@ fn quota_variant_is_daily(body: &str) -> bool {
     msg.to_ascii_lowercase().contains("daily") || msg.to_ascii_lowercase().contains("key")
 }
 
-/// Map a non-2xx gateway reply to its frozen failure class.
-fn classify_search_failure(status: u16, body: &str) -> anyhow::Error {
-    let wire = wire_error_code(body);
-    match status {
-        // Route not deployed on this gateway.
-        404 => bail_failure(SEARCH_UNAVAILABLE, &S_SEARCH_UNAVAILABLE),
-        // Key disabled / expired (the local "no key at all" case is handled
-        // before the request is built).
-        401 | 403 => bail_failure(SEARCH_NO_GATEWAY_KEY, &S_NO_GATEWAY_KEY),
-        429 => classify_search_429(wire.as_deref(), body),
-        // Gateway has no search key configured.
-        503 => bail_failure(SEARCH_UNAVAILABLE, &S_SEARCH_UNAVAILABLE),
-        504 => bail_failure(SEARCH_TIMEOUT, &S_SEARCH_RETRY_LATER),
-        502 => bail_failure(SEARCH_UPSTREAM_ERROR, &S_SEARCH_RETRY_LATER),
-        // 400 (bad query, e.g. a `SEARCH_INVALID_PARAMS` that slips past the
-        // client-side 400-character cap) and anything else: generic search
-        // failure.
-        _ => bail_failure(SEARCH_UPSTREAM_ERROR, &S_SEARCH_RETRY_LATER),
-    }
-}
-
-/// A 429 can mean three different things: the search provider is rate
-/// limited, the search quota is exhausted (monthly budget / daily per-key
-/// cap) — both carry a `SEARCH_*` code — or the key's model token quota is
-/// gone, which the gateway answers as a plain 429 (`rate_limit_error`, no
-/// search code): category 7, search stops with the key.
-fn classify_search_429(wire: Option<&str>, body: &str) -> anyhow::Error {
-    match wire {
+/// Map a failed (non-2xx) search exchange to its frozen failure class.
+///
+/// PO 定稿原则（2026-12-30）：分类只认网关封套里的 `error.code`（经
+/// [`wire_error_code`] 归一化）。封套解析不出、码不认识、HTML 错误页、裸状
+/// 态码——一律第 5 类兜底；HTTP 状态码不进本函数（签名里没有），网关给每
+/// 类搜索失败都配了码（feat-search-endpoint `src/search.js`），无码即代理/
+/// CDN 杂音，按状态码猜类只会把杂音钉进错误的说法。第 1 类因此收缩为「我
+/// 们确定不可用」：封套认码说不可用；本地没配钥匙走第 7 类（请求前拦截）。
+/// 码表不收 `search_invalid_params`：请求形状由本文件固定，出现即 app bug，
+/// 按原则落第 5 类。
+fn classify_search_failure(body: &str) -> anyhow::Error {
+    match wire_error_code(body) {
+        // Category 1: the gateway says search itself is unavailable —
+        // provider not configured, or its stored provider credential was
+        // rejected (the gateway wires both to this same code).
+        Some("provider_not_configured") => bail_failure(SEARCH_UNAVAILABLE, &S_SEARCH_UNAVAILABLE),
+        // Category 3: the search provider is rate limited.
         Some("provider_rate_limited") => bail_failure(SEARCH_RATE_LIMITED, &S_SEARCH_RETRY_LATER),
+        // Category 4: search quota exhausted — monthly budget vs per-key
+        // daily cap, told apart by detail/message.
         Some("quota_exhausted") => {
             if quota_variant_is_daily(body) {
                 bail_failure(SEARCH_QUOTA_EXHAUSTED, &S_QUOTA_DAILY)
@@ -548,11 +541,19 @@ fn classify_search_429(wire: Option<&str>, body: &str) -> anyhow::Error {
                 bail_failure(SEARCH_QUOTA_EXHAUSTED, &S_QUOTA_MONTHLY)
             }
         }
-        // Plain 429 without a search code: the key's model quota is exhausted.
-        None => bail_failure(SEARCH_NO_GATEWAY_KEY, &S_NO_GATEWAY_KEY),
-        // A search code we don't recognise yet: not one of the table's
-        // 429-classes, so generic search failure (category 5).
-        Some(_) => bail_failure(SEARCH_UPSTREAM_ERROR, &S_SEARCH_RETRY_LATER),
+        // Category 6: the gateway timed out against its provider.
+        Some("timeout") => bail_failure(SEARCH_TIMEOUT, &S_SEARCH_RETRY_LATER),
+        // Category 5 (explicit row): upstream trouble — same code and
+        // sentence as the fallback below; kept in the table for legibility.
+        Some("upstream_error") => bail_failure(SEARCH_UPSTREAM_ERROR, &S_SEARCH_RETRY_LATER),
+        // The fallback IS category 5: unparseable envelope, unrecognized
+        // code (incl. `search_invalid_params`), HTML error pages, bare
+        // status codes (404 route/switch off, 401 key rejected, plain 429
+        // model-quota, 432/433 middle-layer noise — the gateway translates
+        // Tavily's 432/433 into a coded 429 before they leave, so bare
+        // 432/433 here is never a real quota event). No status-code
+        // exceptions.
+        _ => bail_failure(SEARCH_UPSTREAM_ERROR, &S_SEARCH_RETRY_LATER),
     }
 }
 
@@ -600,34 +601,61 @@ impl AgentTool for WebSearchTool {
             .bearer_auth(&gw.key)
             .json(&json!({ "query": query }));
 
-        // Send AND read the body inside the same deadline and cancellation:
-        // a gateway that responds and then drips the body cannot hold the
-        // tool past its 15 s budget, and the stop button keeps working
-        // through the whole exchange.
-        let (status, body_bytes) = with_deadline(
-            cancel,
-            SEARCH_TIMEOUT_SECS,
-            async {
-                let response = request
-                    .send()
-                    .await
-                    .map_err(|_| bail_failure(SEARCH_NETWORK, &S_SEARCH_NETWORK))?;
-                let status = response.status();
-                let (body, _) = read_body_capped(response, FETCH_MAX_BYTES)
-                    .await
-                    .map_err(|_| bail_failure(SEARCH_NETWORK, &S_SEARCH_NETWORK))?;
-                Ok((status, body))
-            },
-            || bail_failure(SEARCH_TIMEOUT, &S_SEARCH_RETRY_LATER),
-        )
-        .await?;
+        // Send AND read the body inside one deadline; transport failures are
+        // category 8, the local deadline category 6 (see below).
+        let (status, body_bytes) =
+            send_search_request(request, cancel, SEARCH_TIMEOUT_SECS).await?;
         let body = String::from_utf8_lossy(&body_bytes);
 
         if status.is_success() {
             return parse_search_success(&query, &body);
         }
-        Err(classify_search_failure(status.as_u16(), &body))
+        Err(classify_search_failure(&body))
     }
+}
+
+/// Category 8: the exchange itself failed at the transport layer (send or
+/// body read) — the gateway's answer never arrived, so there is no envelope
+/// and the payload stays a bare failure (never fabricated results).
+fn search_transport_failed() -> anyhow::Error {
+    bail_failure(SEARCH_NETWORK, &S_SEARCH_NETWORK)
+}
+
+/// Category 6's local half: the app-side deadline fired. Same frozen code and
+/// sentence a gateway-side 504 (`search_timeout`) gets; only the origin
+/// differs (app timer vs gateway reply).
+fn search_deadline_hit() -> anyhow::Error {
+    bail_failure(SEARCH_TIMEOUT, &S_SEARCH_RETRY_LATER)
+}
+
+/// Send the search request and read the body inside one deadline and
+/// cancellation: a gateway that responds and then drips the body cannot hold
+/// the tool past its budget, and the stop button keeps working through the
+/// whole exchange. Split out of `execute` so the wiring is unit-testable
+/// offline (the QA device cell for this segment was withdrawn; only unit
+/// tests pin it).
+async fn send_search_request(
+    request: reqwest::RequestBuilder,
+    cancel: CancellationToken,
+    timeout_secs: u64,
+) -> anyhow::Result<(reqwest::StatusCode, Vec<u8>)> {
+    with_deadline(
+        cancel,
+        timeout_secs,
+        async {
+            let response = request
+                .send()
+                .await
+                .map_err(|_| search_transport_failed())?;
+            let status = response.status();
+            let (body, _) = read_body_capped(response, FETCH_MAX_BYTES)
+                .await
+                .map_err(|_| search_transport_failed())?;
+            Ok((status, body))
+        },
+        search_deadline_hit,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1320,34 +1348,78 @@ mod tests {
         // A gateway error body that (hypothetically) echoes key material must
         // not leak into the payload: the classifier only reads code/detail.
         let body = r#"{"error":{"type":"rate_limit_error","code":"SEARCH_PROVIDER_RATE_LIMITED","message":"quota gone for gw_super_secret_key"}}"#;
-        let text = classify_search_failure(429, body).to_string();
+        let text = classify_search_failure(body).to_string();
         assert!(!text.contains("gw_super_secret_key"), "{text}");
         assert!(!text.contains("quota gone"), "{text}");
     }
 
     #[test]
-    fn search_status_codes_map_to_frozen_classes() {
-        assert_code(classify_search_failure(404, ""), SEARCH_UNAVAILABLE);
-        assert_code(classify_search_failure(503, ""), SEARCH_UNAVAILABLE);
-        assert_code(classify_search_failure(502, ""), SEARCH_UPSTREAM_ERROR);
-        assert_code(classify_search_failure(500, ""), SEARCH_UPSTREAM_ERROR);
-        assert_code(classify_search_failure(504, ""), SEARCH_TIMEOUT);
-        assert_code(classify_search_failure(401, ""), SEARCH_NO_GATEWAY_KEY);
-        assert_code(classify_search_failure(403, ""), SEARCH_NO_GATEWAY_KEY);
+    fn search_envelope_codes_map_to_frozen_classes() {
+        // PO 定稿原则：分类只认封套码，HTTP 状态码不进签名（状态码优先的
+        // 旧表已删）。每类一行钉码。
+        // Category 1's only network trigger: the provider-not-configured
+        // code (gateway 503, and its provider-credential-rejected case —
+        // the gateway wires both to this one code).
         assert_code(
-            classify_search_failure(400, r#"{"error":{"code":"SEARCH_INVALID_PARAMS"}}"#),
+            classify_search_failure(
+                r#"{"error":{"code":"SEARCH_PROVIDER_NOT_CONFIGURED","message":"Search provider is not configured"}}"#,
+            ),
+            SEARCH_UNAVAILABLE,
+        );
+        // Category 3.
+        assert_code(
+            classify_search_failure(r#"{"error":{"code":"SEARCH_PROVIDER_RATE_LIMITED"}}"#),
+            SEARCH_RATE_LIMITED,
+        );
+        // Category 4 (monthly; the daily split lives in the 429 test below).
+        assert_code(
+            classify_search_failure(
+                r#"{"error":{"code":"SEARCH_QUOTA_EXHAUSTED","detail":"monthly"}}"#,
+            ),
+            SEARCH_QUOTA_EXHAUSTED,
+        );
+        // Category 6.
+        assert_code(
+            classify_search_failure(r#"{"error":{"code":"SEARCH_TIMEOUT"}}"#),
+            SEARCH_TIMEOUT,
+        );
+        // Category 5's explicit row (same code and sentence as the fallback).
+        assert_code(
+            classify_search_failure(r#"{"error":{"code":"SEARCH_UPSTREAM_ERROR"}}"#),
+            SEARCH_UPSTREAM_ERROR,
+        );
+        // A recognized code decides wherever the gateway puts it: the old
+        // table would have judged this a 404 (route not deployed → category
+        // 1); that status-first path is gone with the status parameter
+        // (PO 12:56：404 不留状态码例外).
+        assert_code(
+            classify_search_failure(
+                r#"{"error":{"code":"SEARCH_QUOTA_EXHAUSTED","detail":"daily"}}"#,
+            ),
+            SEARCH_QUOTA_EXHAUSTED,
+        );
+        // Codes NOT collected — `search_invalid_params` (an app bug if it
+        // ever fires; the request shape is fixed here) and anything
+        // unrecognized — fall back to category 5.
+        assert_code(
+            classify_search_failure(r#"{"error":{"code":"SEARCH_INVALID_PARAMS"}}"#),
+            SEARCH_UPSTREAM_ERROR,
+        );
+        assert_code(
+            classify_search_failure(r#"{"error":{"code":"SEARCH_SOMETHING_NEW"}}"#),
             SEARCH_UPSTREAM_ERROR,
         );
     }
 
     #[test]
     fn local_search_timeout_and_gateway_504_share_code_and_sentence() {
-        // The app-side 15 s abort and a gateway-side 504 land on the same
-        // frozen code and sentence; only the origin differs (local timer vs
-        // gateway reply). QA drills the local side with the fake gateway's
-        // `hang` scenario.
+        // The app-side 15 s abort and a gateway-side coded 504 land on the
+        // same frozen code and sentence; only the origin differs (local
+        // timer vs gateway reply). QA drills the local side with the fake
+        // gateway's `hang` scenario. A bare 504 (no code) is middle-layer
+        // noise and falls back to category 5 like any uncoded reply.
         let local = bail_failure(SEARCH_TIMEOUT, &S_SEARCH_RETRY_LATER).to_string();
-        let remote = classify_search_failure(504, "").to_string();
+        let remote = classify_search_failure(r#"{"error":{"code":"SEARCH_TIMEOUT"}}"#).to_string();
         assert_eq!(local, remote);
         assert!(local.contains("\"code\":\"search_timeout\""));
         assert!(local.contains(S_SEARCH_RETRY_LATER.zh));
@@ -1357,45 +1429,125 @@ mod tests {
     fn search_429_wire_codes_split_the_quota_shapes() {
         assert_code(
             classify_search_failure(
-                429,
                 r#"{"error":{"code":"SEARCH_PROVIDER_RATE_LIMITED","message":"Search provider is rate limited; retry later"}}"#,
             ),
             SEARCH_RATE_LIMITED,
         );
         // Monthly variant: budget wording, monthly sentence.
         let err = classify_search_failure(
-            429,
             r#"{"error":{"code":"SEARCH_QUOTA_EXHAUSTED","message":"Monthly search budget exhausted; availability restores after a gateway-side budget increase or the month rolls over"}}"#,
         );
         assert_code(err, SEARCH_QUOTA_EXHAUSTED);
         let err = classify_search_failure(
-            429,
             r#"{"error":{"code":"SEARCH_QUOTA_EXHAUSTED","message":"Monthly search budget exhausted; availability restores after a gateway-side budget increase or the month rolls over"}}"#,
         );
         assert!(err.to_string().contains(S_QUOTA_MONTHLY.zh));
         // Daily variant: per-key wording, daily sentence.
         let err = classify_search_failure(
-            429,
             r#"{"error":{"code":"SEARCH_QUOTA_EXHAUSTED","message":"This key reached its daily search limit"}}"#,
         );
         assert!(err.to_string().contains(S_QUOTA_DAILY.zh));
-        // Model token quota gone: plain 429, no search code → the no-key
-        // sentence (category 7).
+        // Model token quota gone: the gateway answers a plain 429
+        // (`rate_limit_error`, no search code). PO 定稿：无码＝码表外，归
+        // 第 5 类兜底，不再按状态码认作钥匙问题（裸 401 同理）。
         assert_code(
             classify_search_failure(
-                429,
                 r#"{"error":{"type":"rate_limit_error","message":"这把钥匙的额度用完了"}}"#,
             ),
-            SEARCH_NO_GATEWAY_KEY,
+            SEARCH_UPSTREAM_ERROR,
         );
-        // Any plain 429 without a search code is category 7.
-        assert_code(classify_search_failure(429, "{}"), SEARCH_NO_GATEWAY_KEY);
+        // Any plain 429 without a search code is category 5.
+        assert_code(classify_search_failure("{}"), SEARCH_UPSTREAM_ERROR);
         // An unrecognised search code is upstream trouble (category 5), not
         // a rate limit the user could retry around.
         assert_code(
-            classify_search_failure(429, r#"{"error":{"code":"SEARCH_SOMETHING_NEW"}}"#),
+            classify_search_failure(r#"{"error":{"code":"SEARCH_SOMETHING_NEW"}}"#),
             SEARCH_UPSTREAM_ERROR,
         );
+    }
+
+    #[test]
+    fn error_pages_and_bare_statuses_fall_back_to_upstream_error() {
+        // PO 定稿：封套解析不出、码不认识、错误页、裸状态码——一律第 5 类
+        // 兜底。Cloudflare 风格 403 页、429 无码页、网关钥匙被拒的裸 401、
+        // 路由/总开关关闭的裸 404：都不再按状态码开例外（PO：例外一开，
+        // 403/429 明天都会来要）。
+        assert_code(
+            classify_search_failure(
+                "<html><head><title>403 Forbidden</title></head>\
+                 <body>Sorry, you have been blocked</body></html>",
+            ),
+            SEARCH_UPSTREAM_ERROR,
+        );
+        assert_code(
+            classify_search_failure("<html><body>429 Too Many Requests</body></html>"),
+            SEARCH_UPSTREAM_ERROR,
+        );
+        // A key the gateway rejects arrives with `authentication_error` but
+        // no code — category 5, not a key sentence invented from the status.
+        assert_code(
+            classify_search_failure(
+                r#"{"error":{"type":"authentication_error","message":"Invalid or disabled API key"}}"#,
+            ),
+            SEARCH_UPSTREAM_ERROR,
+        );
+        // No envelope at all (bare 404 from the gateway's unknown-route
+        // handler, or an empty body).
+        assert_code(classify_search_failure(""), SEARCH_UPSTREAM_ERROR);
+        assert_code(classify_search_failure(" Gateway Timeout "), SEARCH_UPSTREAM_ERROR);
+    }
+
+    #[tokio::test]
+    async fn search_transport_failure_reports_search_network() {
+        // Category 8 through the real send path: connection refused on a
+        // port-1 loopback address, fully offline. The payload must carry the
+        // frozen code and the category-8 sentence, and must never invent
+        // results.
+        let err = send_search_request(
+            SEARCH_CLIENT.post("http://127.0.0.1:1/v1/search"),
+            CancellationToken::new(),
+            SEARCH_TIMEOUT_SECS,
+        )
+        .await
+        .expect_err("refused connection must fail");
+        let payload: Value =
+            serde_json::from_str(&err.to_string()).expect("failure payload is JSON");
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["code"], SEARCH_NETWORK);
+        assert_eq!(payload["message"]["zh"], S_SEARCH_NETWORK.zh);
+        assert!(payload.get("results").is_none(), "{payload}");
+    }
+
+    #[test]
+    fn search_transport_payload_mapping_is_honest() {
+        // The body-read half of category 8 is the same mapping; pin its
+        // payload shape directly (device cell for this segment was
+        // withdrawn — only unit tests pin it).
+        let payload: Value =
+            serde_json::from_str(&search_transport_failed().to_string()).unwrap();
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["code"], SEARCH_NETWORK);
+        assert_eq!(payload["message"]["zh"], S_SEARCH_NETWORK.zh);
+        assert!(payload.get("results").is_none(), "{payload}");
+    }
+
+    #[tokio::test]
+    async fn search_deadline_reports_search_timeout() {
+        // The local half of category 6 through the actual deadline closure:
+        // a still-pending exchange with a 0 s budget dies as search_timeout,
+        // with the same code and sentence a coded gateway 504 gets.
+        let err = with_deadline(
+            CancellationToken::new(),
+            0,
+            std::future::pending::<anyhow::Result<()>>(),
+            search_deadline_hit,
+        )
+        .await
+        .unwrap_err();
+        let payload: Value = serde_json::from_str(&err.to_string()).unwrap();
+        assert_eq!(payload["code"], SEARCH_TIMEOUT);
+        assert_eq!(payload["message"]["zh"], S_SEARCH_RETRY_LATER.zh);
+        assert!(payload.get("results").is_none(), "{payload}");
     }
 
     #[test]
